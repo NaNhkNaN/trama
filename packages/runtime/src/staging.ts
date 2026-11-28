@@ -680,7 +680,6 @@ export function besideTheProgram(projectDir: string, version: number): { entry: 
  * meets the project as it is now, which its next run will show.)
  */
 export function rollbackTo(projectDir: string, version: number): RolledBack {
-  if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) throw new Error("A version is named by its number: 1 and up.");
   requireProject(projectDir);
   requireVersion(projectDir, version);
   const text = textOfVersion(projectDir, version);

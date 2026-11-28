@@ -33,6 +33,10 @@ if (does === "yield") await ctx.yield("more to do");
 else await ctx.done({ words: String(text.split(" ").length) });
 `;
 
+/** The same, but that it asks a model once before it does anything. */
+const ASKS_FIRST = WORKS.replace("{ ctx, tools }", "{ ctx, agent, tools }")
+  .replace("const text", 'await agent.complete({ messages: [{ role: "user", content: "before" }] });\nconst text');
+
 /**
  * A project that checks: no model in it, so that what it is handed and what becomes of what it does is all a
  * test sees. What it does is said by the file `how.txt` of the copy it is handed ("pass" without one).
@@ -51,6 +55,8 @@ await workspace.write("checked-by.txt", "the checker");
 if (how === "ask") for (const turn of [1, 2]) await agent.complete({ messages: [{ role: "user", content: "turn " + turn }] });
 // (At work for ten minutes: a promise nobody settles would be no work at all, and node would end the program there.)
 if (how === "wait") await new Promise((resolve) => setTimeout(resolve, 600_000));
+// (Slow, and no more: six seconds, and then its verdict.)
+if (how === "slow") await new Promise((resolve) => setTimeout(resolve, 6_000));
 if (how === "fail") throw new Error("the checker has a fault of its own");
 if (how === "yield") await ctx.yield("not now");
 else if (how === "say nothing") await ctx.done({ note: "no verdict here" });
@@ -261,6 +267,35 @@ test("a check is the checked run's own: what its model is asked is counted in th
   const { result } = await held.run({ budget: { calls: 1 } });
   assert.deepEqual([result.status, "ok" in result.check, requests], ["done", false, 1]);
   assert.match(result.check.error, /The project asked for the check failed: [^]*The budget of a run this one is part of is spent: 1 of 1 calls to a model made\./);
+});
+
+test("what a check used is what its checker used: not what the run had used of a model before it was checked", async (t) => {
+  // (In halves of a dollar: sums and differences of them are exact.)
+  const took = (tokens) => ({ model: "p/m", input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, cost: tokens / 1024 });
+  const original = llm.complete;
+  let requests = 0;
+  llm.complete = async (_request, call) => { requests += 1; call.used(took(512)); return { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }; };
+  t.after(() => { llm.complete = original; });
+
+  // A program that asks once; a checker that asks twice.
+  const it = projects(t, "ask", ASKS_FIRST);
+  assert.equal((await it.run({ budget: { tokens: 5000 } })).result.check.ok, true);
+  assert.equal(requests, 3);
+  const [check] = journalsOf(it.projectDir)[0].filter((record) => record.kind === "check");
+  assert.deepEqual(check.used, { calls: 2, tokens: 1024, cost: 1 });
+  const shown = (await captureConsole("log", async () => printJournals(it.projectDir, "it", {}))).messages.join("\n");
+  assert.match(shown, /checked by .*: ok  score 1  six words, as there are  1024 tokens +\$1\.0000$/m);
+  assert.match(shown, /end: done +\(1536 tokens +\$1\.5000 in all\)/);
+});
+
+test("a check has the time of the run it checks: a run that names its time gives its checker that, and not the time a run has where none is named", async (t) => {
+  const home = makeTempDir("trama-check-home-");
+  t.after(() => cleanupTempDir(home));
+  // (Two seconds, where a run names no time: a checker that takes six is in time only by the minute its run was given.)
+  writeJson(join(home, ".trama", "config.json"), { defaultTimeout: 2_000 });
+  const it = projects(t, "slow");
+  const { result } = await withEnv({ HOME: home }, () => it.run({ timeout: 60_000 }));
+  assert.deepEqual([result.status, result.check.ok, result.check.error], ["done", true, undefined]);
 });
 
 test("the run a check is made by is a run for that and nothing more: not itself checked, and stopped with the run it checks", async (t) => {

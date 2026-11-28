@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { join } from "path";
 import { llm } from "./fake-llm.mjs";
 import { createProject, describeProject, runProgram } from "../packages/runtime/dist/index.js";
@@ -182,6 +182,27 @@ test("a project's first program is asked of the project a call names, or the con
   assert.equal(ran.status, "done", ran.reason);
   assert.deepEqual([ran.result.says.parameters, ran.result.says.returns, ran.result.says.description], [{ "add?": "number" }, { n: "number" }, "Says a number."]);
   assert.deepEqual(it.seen().at(-1).meta.parameters, { "add?": "number" });
+});
+
+/** A program that has a project made by a writer it names by a path that is relative to where it is itself. */
+const ASKS_BY_PATH = `import { ctx } from "@trama-dev/runtime";
+import { createProject } from "@trama-dev/runtime/runner";
+import { relative } from "node:path";
+await createProject("asked-by-path", "Say a number.", { createWith: "./" + relative(process.cwd(), (ctx.input.args as any).maker) });
+await ctx.done({ made: true });
+`;
+
+test("a program names who writes a project's first program by a path of its own: said from where the program is, and not from where its runner is", async (t) => {
+  const it = homeWith(t, { maker: { program: MAKER }, asker: { program: ASKS_BY_PATH } });
+  llm.ask = async () => assert.fail("pi's agent was asked for the program");
+  // (Where the writer really is: the path the program then says is "../maker" and no more — one that leads to the
+  // writer from the program's place, and nowhere from the runner's. A path that climbed to the root and came down
+  // again, as one through a link in the way would, leads to it from anywhere, and would show nothing.)
+  assert.equal(existsSync(join(process.cwd(), "..", "maker")), false);
+  const ran = await it.run("asker", { args: { maker: realpathSync(it.at("maker")) } });
+  assert.deepEqual([ran.status, ran.reason], ["done", undefined]);
+  assert.equal(it.program("asked-by-path"), SAYS(1));
+  assert.deepEqual(it.lines("maker").map((line) => [line.for, line.status]), [["create", "done"]]);
 });
 
 test("the command line makes a project by the writer that is named, with what it is to take and give read from a file", async (t) => {

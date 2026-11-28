@@ -19,6 +19,9 @@ const text = await tools.read("data.txt");
 await ctx.done({ words: text.split(" ").lenght.toFixed(0) });
 `;
 const MENDED = BROKEN.replace("lenght", "length");
+/** The same, but that it asks a model once before it fails — and so again when it is mended. */
+const ASKS_FIRST = BROKEN.replace("{ ctx, tools }", "{ ctx, agent, tools }")
+  .replace("const text", 'await agent.complete({ messages: [{ role: "user", content: "before" }] });\nconst text');
 
 /**
  * A project that fixes: no model in it, so that what it is handed and what becomes of what it does is all that
@@ -40,6 +43,8 @@ if (how === "ask") {
 }
 // (At work for ten minutes: a promise nobody settles would be no work at all, and node would end the program there.)
 if (how === "wait") await new Promise((resolve) => setTimeout(resolve, 600_000));
+// (Slow, and no more: six seconds, and then it mends.)
+if (how === "slow") await new Promise((resolve) => setTimeout(resolve, 6_000));
 if (how === "fail") throw new Error("the fixer has a fault of its own");
 if (how === "none") await ctx.done({ unfixable: "what it asks for is nowhere to be had" });
 else if (how === "say nothing") await ctx.done({ note: "no program here" });
@@ -57,10 +62,10 @@ const journalsOf = (projectDir) => {
 };
 
 /** A project that fails, a project that fixes, and what the fixer wrote down each time it was asked. */
-function projects(t, how) {
+function projects(t, how, programSource = BROKEN) {
   const projectDir = makeTempDir("trama-fix-broken-"), fixer = makeTempDir("trama-fix-fixer-"), notes = makeTempDir("trama-fix-seen-");
   t.after(() => { cleanupTempDir(projectDir); cleanupTempDir(fixer); cleanupTempDir(notes); });
-  createProjectFixture(projectDir, { programSource: BROKEN });
+  createProjectFixture(projectDir, { programSource });
   writeFileSync(join(projectDir, "data.txt"), "the heron waits at low tide");
   if (how) writeFileSync(join(projectDir, "how.txt"), how);
   createProjectFixture(fixer, { programSource: FIXER });
@@ -247,6 +252,36 @@ test("a fix by a project is the failing run's own: what its model is asked is co
   assert.equal(readFileSync(join(stopped.projectDir, "program.ts"), "utf-8"), BROKEN);
 });
 
+test("a fix has the time of the run it is for: a run that names its time gives its fixer that, and not the time a run has where none is named", async (t) => {
+  const home = makeTempDir("trama-fix-home-");
+  t.after(() => cleanupTempDir(home));
+  // (Two seconds, where a run names no time: a fixer that takes six is in time only by the minute its run was given.)
+  writeJson(join(home, ".trama", "config.json"), { defaultTimeout: 2_000 });
+  const it = projects(t, "slow");
+  const { result } = await withEnv({ HOME: home }, () => it.run({ timeout: 60_000 }));
+  assert.deepEqual(result, { status: "done", result: { words: "6" } });
+  assert.equal(readFileSync(join(it.projectDir, "program.ts"), "utf-8"), MENDED);
+});
+
+test("what a fix used is what its fixer used: not what the run had used of a model before the fix was asked for", async (t) => {
+  // (In halves of a dollar: sums and differences of them are exact.)
+  const took = (tokens) => ({ model: "p/m", input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, cost: tokens / 1024 });
+  const original = llm.complete;
+  let requests = 0;
+  llm.complete = async (_request, call) => { requests += 1; call.used(took(512)); return { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }; };
+  t.after(() => { llm.complete = original; });
+
+  // A program that asks once and fails; a fixer that asks twice; the program, mended, that asks once again.
+  const it = projects(t, "ask", ASKS_FIRST);
+  assert.equal((await it.run({ budget: { tokens: 5000 } })).result.status, "done");
+  assert.equal(requests, 4);
+  const [fixed] = journalsOf(it.projectDir)[0].filter((record) => record.kind === "fix");
+  assert.deepEqual({ by: fixed.by, used: fixed.used }, { by: it.fixer, used: { calls: 2, tokens: 1024, cost: 1 } });
+  const shown = (await captureConsole("log", async () => printJournals(it.projectDir, "it", {}))).messages.join("\n");
+  assert.match(shown, /fix returned +1024 tokens +\$1\.0000$/m);
+  assert.match(shown, /end: done +\(2048 tokens +\$2\.0000 in all\)/);
+});
+
 test("where what is changed beside the program is not kept, a fixer is told so, and none of it is", async (t) => {
   const home = makeTempDir("trama-fix-home-");
   t.after(() => cleanupTempDir(home));
@@ -272,7 +307,9 @@ const result = await runProgram({ projectDir: broken, repairWith: "./" + relativ
 await ctx.done({ result });
 ` });
   const { result } = await withEnv({ SEEN_BY_FIXER: join(asker, "seen.jsonl") }, () => captureConsole("warn", () =>
-    runProgram({ projectDir: asker, args: { broken: it.projectDir, fixer: it.fixer }, maxRepairAttempts: 0, timeout: 60_000 })));
+    // (Where the fixer really is: the path the program then says leads to it from the program's place, and nowhere
+    // from the runner's. One that climbed to the root and came down again leads to it from anywhere.)
+    runProgram({ projectDir: asker, args: { broken: it.projectDir, fixer: realpathSync(it.fixer) }, maxRepairAttempts: 0, timeout: 60_000 })));
   assert.deepEqual(result, { status: "done", result: { result: { status: "done", result: { words: "6" } } } });
   assert.equal(readFileSync(join(it.projectDir, "program.ts"), "utf-8"), MENDED);
   // The fixer's run is two deep: under the run that failed, which is under the program that asked for it.

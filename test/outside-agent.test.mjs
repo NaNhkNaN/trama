@@ -65,7 +65,9 @@ test("a program has an agent from outside do a piece of work: a prompt in; out, 
   // of tools; the prompt.
   assert.deepEqual(it.methods(), ["initialize", "session/new", "session/prompt"]);
   const [hello] = it.got("initialize");
-  assert.deepEqual([hello.protocolVersion, hello.clientCapabilities, hello.clientInfo.name], [1, {}, "trama"]);
+  // (And who asks: trama, of the runtime's own version.)
+  const ofTheRuntime = JSON.parse(readFileSync(join(REPO_ROOT, "packages", "runtime", "package.json"), "utf-8")).version;
+  assert.deepEqual([hello.protocolVersion, hello.clientCapabilities, hello.clientInfo], [1, {}, { name: "trama", version: ofTheRuntime }]);
   assert.deepEqual(it.got("session/new"), [{ cwd: realpathSync(it.dir), mcpServers: [] }]);
   assert.deepEqual(it.got("session/prompt"), [{ sessionId: result.session, prompt: [{ type: "text", text: "Count the files." }] }]);
   // The agent is gone, and what it started with it: a call leaves nothing running.

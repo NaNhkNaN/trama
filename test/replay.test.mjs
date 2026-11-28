@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
-import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { createServer } from "http";
 import { llm } from "./fake-llm.mjs";
 import { replayAll, replayProgram, runProgram, validateProgram } from "../packages/runtime/dist/runner.js";
 import { createBackend } from "../packages/runtime/dist/runner-backend.js";
-import { REPO_ROOT, cleanupTempDir, createProjectFixture, isAlive, makeTempDir, pidIn, runNodeCommand, waitFor } from "./helpers.mjs";
+import { printJournals } from "../packages/runtime/dist/journal-view.js";
+import { REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, isAlive, makeTempDir, pidIn, runNodeCommand, waitFor } from "./helpers.mjs";
 
 // A replay: a project's program run again with its calls answered from the record of an earlier run, and none of
 // them carried out. Nothing is asked of a model, nothing is written to the project, nothing is spent: what comes of
@@ -119,6 +120,24 @@ test("a run is replayed from its record: every call answered as it was and none 
   await assert.rejects(replay(projectDir, { run: "2020-01-01T00-00-00-000Z-aaaaaa" }), /No journal for run "2020-01-01T00-00-00-000Z-aaaaaa"/);
   const fresh = project(t, WORKS);
   await assert.rejects(replay(fresh), /No run of the project is on record/);
+});
+
+test("a journal is read as far as its records go: a last line cut off in the writing, and a line that is no record, are passed over — by a replay, and by what shows the run", async (t) => {
+  const projectDir = project(t, `import { ctx, tools } from "@trama-dev/runtime";
+const { stdout } = await tools.shell("echo out");
+await ctx.done({ ran: stdout });
+`);
+  assert.deepEqual(await recorded(projectDir), { status: "done", result: { ran: "out\n" } });
+  const [run] = runsOf(projectDir);
+  const shown = async () => (await captureConsole("log", async () => printJournals(projectDir, "it", { run }))).messages.join("\n");
+  const whole = await replay(projectDir), told = await shown();
+  assert.deepEqual([whole.run, whole.sameProgram], [run, true]);
+  assert.match(told, /echo out/);
+
+  // Lines that are JSON and no record of anything — and, last, a record cut off in the writing.
+  appendFileSync(join(journalDir(projectDir), `${run}.jsonl`), 'null\n7\n"a text"\n[1, 2]\n{"at":1,"kind":"ca');
+  assert.deepEqual(await replay(projectDir), whole);
+  assert.equal(await shown(), told);
 });
 
 test("a program that was changed is answered as far as it asks what was asked: where it first asks otherwise it has left the record, and the replay ends there, saying where", async (t) => {

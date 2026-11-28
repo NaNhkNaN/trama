@@ -1577,6 +1577,38 @@ test("taking a version back leaves alone what another run recorded meanwhile", a
   assert.deepEqual(leftovers(projectDir), []);
 });
 
+test("a version whose program cannot take its place is taken back whole: it is on no record, and what the project said of itself is put back", async (t) => {
+  const fs = (await import("node:fs")).default;
+  const { syncBuiltinESMExports } = await import("node:module");
+  const projectDir = makeTempDir("trama-install-");
+  const realRename = fs.renameSync;
+  t.after(() => { fs.renameSync = realRename; syncBuiltinESMExports(); cleanupTempDir(projectDir); });
+  createProjectFixture(projectDir, { programSource: "OLD" });
+  const indexPath = join(projectDir, "history", "index.jsonl"), metaPath = join(projectDir, "meta.json");
+  const reasons = () => (existsSync(indexPath) ? readFileSync(indexPath, "utf-8").split("\n").filter(Boolean).map(line => JSON.parse(line).reason) : []);
+  const versionFiles = () => readdirSync(join(projectDir, "history")).filter(name => /^\d{4}\.ts$/.test(name)).sort();
+  const asItWas = () => [readFileSync(join(projectDir, "program.ts"), "utf-8"), leftovers(projectDir)];
+
+  // The last step fails, and that step alone: the program's. (What the project says of itself takes its place before it.)
+  fs.renameSync = (from, to, ...rest) => {
+    if (String(to).endsWith("program.ts")) throw new Error("cannot take its place");
+    return realRename(from, to, ...rest);
+  };
+  syncBuiltinESMExports();
+
+  // The program alone: the version that was recorded for it is taken off the record again.
+  assert.throws(() => installValidatedProgram(projectDir, { source: "NEW" }, "update", "p"), /cannot take its place/);
+  assert.deepEqual([reasons(), versionFiles(), ...asItWas()], [[], [], "OLD", []]);
+
+  // With what the project is to take and give: its meta.json had taken its place by then, and is put back as it was.
+  const said = readFileSync(metaPath, "utf-8");
+  const says = { text: JSON.stringify({ ...JSON.parse(said), returns: { n: "number" } }, null, 2), held: { returns: { n: "number" } } };
+  assert.throws(() => installValidatedProgram(projectDir, { source: "NEW" }, "update", "p", undefined, says), /cannot take its place/);
+  assert.equal(readFileSync(metaPath, "utf-8"), said);
+  // (The project as it was found was put on record first, and stays there: the version that was to follow it does not.)
+  assert.deepEqual([reasons().includes("update"), versionFiles(), ...asItWas()], [false, ["0001.ts"], "OLD", []]);
+});
+
 test("a version is never recorded over a version file that is already there", (t) => {
   const projectDir = makeTempDir("trama-install-");
   t.after(() => cleanupTempDir(projectDir));

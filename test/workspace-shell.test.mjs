@@ -70,6 +70,9 @@ test("aborting a standalone workspace stops an in-flight shell command, its back
   // Once aborted, a new command is refused without running.
   await assert.rejects(ws.shell("echo ran > ran.txt"), /stopped/);
   assert.equal(existsSync(join(dir, "ran.txt")), false);
+  // ...whatever the command: one that could not have been started is refused like any, and is not answered as a
+  // command that failed to start — nothing of it is begun.
+  await assert.rejects(ws.shell("echo ran", { cwd: "not-there" }), /stopped/);
 });
 
 /** A program that does in its workspace what it is told, and says what came of it. */

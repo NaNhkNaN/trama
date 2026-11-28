@@ -169,6 +169,22 @@ test("an update by a project that a program asked for is that program's run's ow
   assert.deepEqual([it.index("words").length, it.lines("writer").map((line) => line.status)], [2, ["done", "failed"]]);
 });
 
+/** The same asking, of a writer named by a path that is relative to where the asking program is. */
+const ASKS_BY_PATH = ASKS.replace('import { ctx }', 'import { relative } from "node:path";\nimport { ctx }')
+  .replace('updateWith: "writer"', 'updateWith: "./" + relative(process.cwd(), (ctx.input.args as any).writer)');
+
+test("a program names who writes an update by a path of its own: said from where the program is, and not from where its runner is", async (t) => {
+  const it = homeWith(t, { words: { program: ONE }, writer: { program: WRITER }, asker: { program: ASKS_BY_PATH } });
+  await it.run("words");
+  // (Where the writer really is: the path the program then says is "../writer" and no more — one that leads to the
+  // writer from the program's place, and nowhere from the runner's. A path that climbed to the root and came down
+  // again, as one through a link in the way would, leads to it from anywhere, and would show nothing.)
+  assert.equal(existsSync(join(process.cwd(), "..", "writer")), false);
+  const ran = await it.run("asker", { args: { writer: realpathSync(it.at("writer")) } });
+  assert.deepEqual(ran, { status: "done", result: { made: { version: 2 } } });
+  assert.deepEqual(it.lines("writer").map((line) => [line.for, line.status]), [["update", "done"]]);
+});
+
 test("a project may be written by itself: the writer, asked to update the writer — what it writes is validated as any update is, and is the writer from then on", async (t) => {
   const it = homeWith(t, { words: { program: ONE }, writer: { program: WRITER } });
   await it.run("writer");

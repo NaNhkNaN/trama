@@ -296,6 +296,8 @@ test("a version is gone back to by becoming the program again, as a new version:
   // What is no version of the project is none to go back to.
   assert.throws(() => rollbackTo(projectDir, 9), /No version 9 is in the history of .*: `trama history <name>` shows those there are\./);
   for (const wrong of [0, 1.5, -1, "1", NaN]) assert.throws(() => rollbackTo(projectDir, wrong), /A version is named by its number: 1 and up\./, String(wrong));
+  // And where there is no project there is nothing to go back in: that is what is said, and not that a version is missing.
+  assert.throws(() => rollbackTo(join(projectDir, "nowhere"), 1), /^Error: Project not found at .*nowhere\. Run `trama list` to see available projects\.$/);
   // And a program that may not be replaced is not: nothing is put on record for it either.
   chmodSync(join(projectDir, "program.ts"), 0o444);
   try {
