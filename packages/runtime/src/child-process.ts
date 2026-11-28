@@ -1,13 +1,11 @@
 import type { ChildProcess } from "child_process";
 import { StringDecoder } from "string_decoder";
-import { onAbort } from "./abort.js";
+import { MAX_TIMER_MS, onAbort } from "./abort.js";
 import { stopGroups } from "./stopping.js";
 
 const MAX_OUTPUT = 10 * 1024 * 1024; // 10 MB
 /** How long a child's output is waited for once the child itself has exited. */
 const DRAIN_MS = 1000;
-/** The longest delay a timer can be given; a longer one fires at once. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** A string accumulator that stops growing (and says so) once it passes 10MB. */
 export function cappedBuffer() {

@@ -65,6 +65,11 @@ test("trama config: the user's configuration is shown as it holds, and a thing o
   for (const key of ["repairWith", "budget.cost", "maxRepairAttempts"]) assert.equal((await it.trama("config", key, "--unset")).exitCode, 0, key);
   assert.deepEqual(it.file(), { agents: { claude: { command: "npx", args: ["-y", "an-adapter"] } }, model: "another-model" });
   assert.equal((await it.trama("config", "repairWith")).stdout, "");
+  // Prototype properties are not configuration keys.
+  for (const key of ["toString", "constructor", "__proto__", "agents.toString"]) {
+    const proto = await it.trama("config", key);
+    assert.deepEqual([proto.exitCode, proto.stdout, proto.stderr], [0, "", ""], key);
+  }
   const both = await it.trama("config", "model", "x", "--unset");
   assert.equal(both.exitCode, 1);
   assert.match(both.stderr, /--unset takes a thing out: it is given no value\./);
@@ -117,6 +122,7 @@ await ctx.done({ sum: a + b });
   await it.trama("config", "--project", "sum", "model", "its-own-model");
   assert.deepEqual(JSON.parse((await it.trama("config", "--project", "sum")).stdout), { checkWith: "judge", model: "its-own-model", args: { a: 2 } });
   assert.equal((await it.trama("config", "--project", "sum", "args.a")).stdout, "2\n");
+  assert.equal((await it.trama("config", "--project", "sum", "args.toString")).stdout, "");
   // Taken out again: the project is as it was.
   for (const key of ["checkWith", "model", "args.a"]) assert.equal((await it.trama("config", "--project", "sum", key, "--unset")).exitCode, 0, key);
   assert.deepEqual(meta(), META);

@@ -1,5 +1,5 @@
 import type { AgentSession, ExtensionFactory, InlineExtension, ModelRuntime as Models, ResourceLoader, SettingsManager as Settings, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { onAbort, rejectOnAbort, throwIfAborted } from "./abort.js";
+import { MAX_TIMER_MS, onAbort, rejectOnAbort, throwIfAborted, within } from "./abort.js";
 import { messageOf } from "./errors.js";
 import { createAgentHosts } from "./agent-hosts.js";
 import { CutOff, NOT_WAITED_FOR, addReply, atLeast, nothingYet, type AgentBackend, type AgentCall, type AgentUsage, type ModelAsk, type ModelCall, type OwnTool, type Tally, type ToolAnswer } from "./agent-backend.js";
@@ -173,13 +173,6 @@ function notHeld<T>(work: Promise<T>, signal: AbortSignal | undefined, ms: numbe
     };
     work.then(value => { over(); resolve(value); }, err => { over(); reject(err); });
   });
-}
-
-/** Wait for `work`, but no longer than a while. (What becomes of it is not asked.) */
-async function within(work: Promise<unknown>, ms: number): Promise<void> {
-  let giveUp: NodeJS.Timeout | undefined;
-  await Promise.race([work.catch(() => {}), new Promise(resolve => { giveUp = setTimeout(resolve, ms); })]);
-  clearTimeout(giveUp);
 }
 
 /**
@@ -704,7 +697,7 @@ async function leaveExtensions(session: AgentSession, puts: Set<Promise<void>>, 
       if (!atWork && told && !asked?.readying) return done();
       const has = atWork ? models : theirs;
       // (A timer takes no more than this.)
-      clock = has === Infinity ? undefined : setTimeout(done, Math.min(Math.max(0, has), 2 ** 31 - 1));
+      clock = has === Infinity ? undefined : setTimeout(done, Math.min(Math.max(0, has), MAX_TIMER_MS));
     };
     if (asking) asking.changed = look;
     asking?.cut.signal.addEventListener("abort", look, { once: true });
@@ -798,9 +791,6 @@ function answerOf(session: AgentSession, taken = false): string {
  * commands it runs are given, are a process's — and this process is the
  * runner's, whose own are not a run's to change.
  */
-/** How long a provider is waited for, for one request to a model that does not say: as pi's agent waits for one. */
-const MODEL_TIMEOUT_MS = 300_000;
-
 export class PiAdapter implements AgentBackend {
   private config: ModelConfig;
   /** Whether every call is served in a process of its own: where those processes are given variables this one has not. */
@@ -840,7 +830,7 @@ export class PiAdapter implements AgentBackend {
     const events = await relay.ask({
       named, model: { provider: named.slice(0, stroke), id: named.slice(stroke + 1) }, context,
       // (As pi's agent has a provider waited for, where the request does not say.)
-      options: { ...sampled, ...(thinking !== undefined && { reasoning: thinking }), timeoutMs: timeout ?? MODEL_TIMEOUT_MS },
+      options: { ...sampled, ...(thinking !== undefined && { reasoning: thinking }), timeoutMs: timeout ?? REQUEST_MS },
     }, call.signal);
     if (!events) throw new Error("The model could not be asked: pi was not to be had to ask it by.");
     let last: RelayEvent | undefined;

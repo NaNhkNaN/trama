@@ -1,7 +1,7 @@
 // The backend as a runner holds it: the one place that picks what does the
 // LLM work, and where every call of a run is counted and held to its budget.
 
-import { onAbort, rejectOnAbort } from "./abort.js";
+import { onAbort, rejectOnAbort, within } from "./abort.js";
 import type { AgentBackend } from "./agent-backend.js";
 import { createMeter, type Meter } from "./budget.js";
 import { PiAdapter } from "./pi-adapter.js";
@@ -123,14 +123,7 @@ export function createBackend(config: TramaConfig, meter: Meter = createMeter(),
       }
     },
     close: () => backend.close(),
-    async letGo() {
-      let giveUp: NodeJS.Timeout | undefined;
-      await Promise.race([
-        Promise.allSettled(cutOff),
-        new Promise(resolve => { giveUp = setTimeout(resolve, KILL_GRACE_MS); }),
-      ]);
-      clearTimeout(giveUp);
-    },
+    letGo: () => within(Promise.allSettled(cutOff), KILL_GRACE_MS),
   };
 }
 

@@ -3,21 +3,28 @@
 import { randomUUID } from "crypto";
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, statSync, rmSync } from "fs";
 import { join, resolve } from "path";
-import { homedir } from "os";
 import { piVersion } from "./pi-adapter.js";
 import { onAbort, throwIfAborted } from "./abort.js";
-import { createMeter, type Meter } from "./budget.js";
+import { createMeter, usageSince, type Meter, type UsageCount } from "./budget.js";
 import { LATEST_LOG_PATH } from "./context.js";
 import { readProjectMeta } from "./meta.js";
-import { ensureProjectScaffold, loadConfig, loadProjectConfig, loadState, namesAPath, ownProgram, OWN_FIXER, OWN_WRITER, projectNamed } from "./project.js";
-export { setConfig } from "./project.js";
+import {
+  ensureProjectScaffold, isDirectory, loadConfig, loadProjectConfig, loadState, namesAPath,
+  OWN_FIXER, OWN_PROGRAMS, OWN_WRITER, projectNamed, projectsDir, putInProject,
+  resolveProject, resolveRoleProject, validateProjectName,
+} from "./project.js";
+export { projectsDir, resolveProject, setConfig, validateProjectName } from "./project.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import {
-  validateProgram, installValidatedProgram, keepBeside, writtenFrom, writtenBy, META_PUT_BACK,
-  withTempDir, prepareProject, shownPaths, type Prepared, RUNTIME_TYPES, runProgram as runHere, replayProgram as replayHere, replayAll as replayAllHere, rollbackTo, whyNotReplaceable,
+  validateProgram, writtenBy, shownPaths, RUNTIME_TYPES,
+  runProgram as runHere, replayProgram as replayHere, replayAll as replayAllHere,
   inputMarkOf as markHere, standingChecker,
   tagged, failureOf, type AskedToMake, type Making,
 } from "./runner.js";
+import {
+  installValidatedProgram, keepBeside, META_PUT_BACK, prepareProject,
+  rollbackTo, whyNotReplaceable, withTempDir, writtenFrom, type Prepared,
+} from "./staging.js";
 import { createWorkspace as workspaceHere, ensureWorkspaceDir } from "./workspace.js";
 import { parentBridge, remoteWorkspace, withOptions, type Bridge } from "./bridge-client.js";
 import { guardPath, identityOf, realRootOf, sameProjectAs } from "./path-guard.js";
@@ -67,7 +74,6 @@ async function overBridge<T>(bridge: Bridge, endpoint: string, asked: Record<str
   }
 }
 
-/** How this runner makes or changes a project for a program that asks it to (see Making). */
 /**
  * Refuse a making that names what is out of the asking run's reach (see
  * `Beyond`): the project that checks that run, or fixes it, or a run it is
@@ -82,6 +88,11 @@ function withinReach(request: MakeRequest, asked: AskedToMake): void {
   if (does) throw new Error(`Project ${JSON.stringify(request.name)} is the one that ${does} this run, or a run it is part of: what checks a run, or fixes it, is not that run's to change.`);
 }
 
+/** Resolve a role project path relative to this process's cwd before sending it across the bridge (names stay names). */
+const resolvedNamed = (name: string | undefined): string | undefined =>
+  (typeof name === "string" && namesAPath(name) ? projectNamed(name) : name);
+
+/** How this runner makes or changes a project for a program that asks it to (see Making). */
 const making: Making = async (request, asked) =>
   (withinReach(request, asked), request.kind === "rollback") ? rollbackHere(request.name, request.version, asked)
     : request.kind === "version" ? addVersionHere(request.name, request.source, {
@@ -108,9 +119,8 @@ export async function runProgram(options: RunOptions): Promise<ProgramResult> {
     // The runner does not share this program's working directory.
     projectDir: resolve(request.projectDir),
     workspaceDir: request.workspaceDir && resolve(request.workspaceDir),
-    // (A path is this program's to say where it leads. A name is one of the user's projects, wherever it is said.)
-    repairWith: request.repairWith !== undefined && namesAPath(request.repairWith) ? projectNamed(request.repairWith) : request.repairWith,
-    checkWith: request.checkWith !== undefined && namesAPath(request.checkWith) ? projectNamed(request.checkWith) : request.checkWith,
+    repairWith: resolvedNamed(request.repairWith),
+    checkWith: resolvedNamed(request.checkWith),
   }, signal);
 }
 
@@ -346,88 +356,7 @@ export function createWorkspace(dir: string): Workspace {
   return remoteWorkspace(bridge.call, absolute);
 }
 
-// --- Example programs (included in system prompt during create/update) ---
-
-const EXAMPLE_PROGRAMS = `// Example A: Simple — one-shot action, no LLM needed.
-import { ctx, tools } from "@trama-dev/runtime";
-
-const content = "# Hello World\\nGenerated at " + new Date().toISOString();
-await tools.write("hello.md", content);
-await ctx.log("wrote hello.md");
-await ctx.done();
-
-// Example B: Medium — use the LLM once to process data, write the result.
-import { ctx, agent, tools } from "@trama-dev/runtime";
-
-const data = await tools.read(ctx.input.args.file as string);
-const summary = await agent.instruct("Summarize this data concisely:\\n" + data);
-await tools.write("summary.md", summary);
-await ctx.done({ summaryLength: summary.length });
-
-// Example C: Iterative optimization loop.
-// Pattern: propose a change via LLM, evaluate it with a deterministic script,
-// keep the change only if it improves the metric, repeat.
-// ctx.state persists across runs, so the loop keeps there how far it is and can resume after interruption.
-import { ctx, agent, tools } from "@trama-dev/runtime";
-
-let code = (ctx.state.code as string | undefined) ?? await tools.read("target.ts");
-let bestMetric = (ctx.state.bestMetric as number | undefined) ?? Infinity;
-const ROUNDS = 20;
-
-for (let i = (ctx.state.round as number | undefined) ?? 0; i < ROUNDS; i++) {
-  const proposal = await agent.generate<{ reasoning: string; newCode: string }>({
-    prompt: "Analyze this code and propose ONE specific improvement:\\n" + code,
-    schema: { reasoning: "string: why this change helps", newCode: "string: complete improved code" },
-  });
-
-  await tools.write("candidate.ts", proposal.newCode);
-  const bench = await tools.shell("node benchmark.mjs candidate.ts");
-
-  if (bench.exitCode !== 0) {
-    await ctx.log("benchmark failed", { stderr: bench.stderr });
-    continue;
-  }
-
-  const metric = parseFloat(bench.stdout.trim());
-  if (metric < bestMetric) {
-    code = proposal.newCode;
-    bestMetric = metric;
-    await ctx.log("improved", { round: i, metric, reasoning: proposal.reasoning });
-  }
-  ctx.state = { code, bestMetric, round: i + 1 };
-  await ctx.checkpoint();
-}
-
-await tools.write("target.ts", code);
-await ctx.done({ finalMetric: Number.isFinite(bestMetric) ? bestMetric : null });
-
-// Example D: Long-running server.
-// Call ctx.ready() only after the server is actually listening.
-// Handle SIGTERM/SIGINT so smoke validation can shut it down cleanly.
-import { ctx } from "@trama-dev/runtime";
-import { createServer } from "node:http";
-
-const server = createServer((_req, res) => {
-  res.end("ok");
-});
-
-await new Promise<void>((resolve, reject) => {
-  server.once("error", reject);
-  server.listen(3000, "127.0.0.1", () => resolve());
-});
-
-await ctx.ready({ url: "http://127.0.0.1:3000" });
-
-process.on("SIGTERM", () => {
-  server.close();
-  process.exit(0);
-});
-process.on("SIGINT", () => {
-  server.close();
-  process.exit(0);
-});
-
-await new Promise<void>(() => {});`;
+// --- Example programs (shared with the bundled program-writer) ---
 
 /**
  * What whoever writes a program themselves is to know, and a writer that is
@@ -436,6 +365,7 @@ await new Promise<void>(() => {});`;
  * gives is written, the runtime's API, and programs to go by. (`trama api`.)
  */
 export function programGuide(): string {
+  const examples = readFileSync(join(OWN_PROGRAMS, "program-writer", "example-programs.txt"), "utf-8").trimEnd();
   return (
     `A project is a directory — ${projectsDir()}/<name> — with its program (program.ts) and what it says of itself (meta.json).\n\n` +
     `A program is TypeScript, run as it is. What it has of the runtime it imports from "@trama-dev/runtime" (ctx, agent, tools, workspace): what a run was started with is ctx.input.args, and what the run gives is what the program hands to ctx.done(result), which ends it. Where what was asked cannot be done — an argument that is no good, a model that could not be asked — the program ends the run with ctx.fail(reason): the run has failed with those words, and no fix of the program is asked for, as one is where a program throws.\n\n` +
@@ -448,7 +378,7 @@ export function programGuide(): string {
     `A program you wrote yourself is made a project by trama create <name> "<what it is for>" --program <file> (with --contract and --arg, as it needs them): it is validated as it is, and is the project's first version — and one that is there is given a version more by trama add-version <name> <file>. A program does the same of its runner: createProject(name, prompt, { program }), addVersion(name, source).\n\n` +
     `Whole programs to start from — a harness, the loop that improves a project, a judge of a run — come with the command line: trama examples.\n\n` +
     `The runtime's API:\n${RUNTIME_TYPES}\n\n` +
-    `Programs, for what one looks like:\n${EXAMPLE_PROGRAMS}`
+    `Programs, for what one looks like:\n${examples}`
   );
 }
 
@@ -501,7 +431,6 @@ function fitsItsOwn(projectDir: string, meta: ProjectMeta): void {
   }
 }
 
-/** Where a user's projects are: each a directory there, by its name. */
 // --- What stands where a command says nothing: the user's configuration, and a project's own (`trama config`) ---
 
 /** The user's configuration as it holds: what its file says, over what holds where it says nothing. */
@@ -549,36 +478,13 @@ export function setForProject(name: string, key: string, text?: string): void {
   } else {
     throw new Error(`${JSON.stringify(key)} names nothing of a project's that is set here: checkWith, model, provider, and an argument of its own (args.<name>).`);
   }
-  writeFileSync(guardPath(projectDir, "meta.json"), JSON.stringify(next, null, 2));
-}
-
-export function projectsDir(): string {
-  return join(homedir(), ".trama", "projects");
-}
-
-export function validateProjectName(name: string): void {
-  // (One line of text, too: a name is shown, in a line of its own making, wherever its project is spoken of.)
-  if (!name || /[\/\\\x00-\x1f\x7f]/.test(name) || name === "." || name === "..") {
-    throw new Error(`Invalid project name: ${JSON.stringify(name)}. Must be a simple directory name without path separators.`);
-  }
-}
-
-/** Whether a project is at a path: a directory, reached however the path reaches it. */
-const isProject = (dir: string): boolean => statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
-
-export function resolveProject(name: string): string {
-  validateProjectName(name);
-  const dir = join(projectsDir(), name);
-  if (!isProject(dir)) {
-    throw new Error(`Project "${name}" not found. Run \`trama list\` to see available projects.`);
-  }
-  return dir;
+  putInProject(projectDir, "meta.json", JSON.stringify(next, null, 2));
 }
 
 // --- Helpers ---
 
 /** Who wrote a candidate — the project that was asked — and what that took of a model, by the count it was made under. */
-type Written = { by: string; used: { calls: number; tokens: number; cost: number }; run?: string; journal?: string; what?: "create" | "update" };
+type Written = { by: string; used: UsageCount; run?: string; journal?: string; what?: "create" | "update" };
 
 /**
  * Leave on a project's record that a program was asked for it and nothing
@@ -646,11 +552,7 @@ const meterFor = (config: TramaConfig, asked: Asked): Meter => createMeter(budge
  * (see `ownProgram`). Nobody, where a candidate is not to be fixed.
  */
 function fixerOf(config: TramaConfig, attempts: number, say: (line: string) => void): string | undefined {
-  if (attempts <= 0) return undefined;
-  if (config.repairWith === undefined) return ownProgram(OWN_FIXER, say);
-  const fixer = projectNamed(config.repairWith);
-  if (!existsSync(join(fixer, "meta.json"))) throw new Error(`repairWith names no project: there is none at ${fixer}`);
-  return fixer;
+  return attempts <= 0 ? undefined : resolveRoleProject("repairWith", config.repairWith, { own: OWN_FIXER, say });
 }
 
 /** Carry what the agent made beside a program into the project the program is now in, and say what that was. */
@@ -798,8 +700,7 @@ async function writeValidateInstall(projectDir: string, how: {
         }, { ...asked, signal, meter, spent: saysSpent(asked, meter), writing: (run, journal) => { if (run) writing = { run, journal }; asked.writing?.(run, journal); } }, how.reason);
       } finally {
         // What it took is said whatever came of it, and is for the record: with the candidate's validation, or by itself.
-        const now = meter.counted();
-        by = { by: writer.project, used: { calls: now.calls - before.calls, tokens: now.tokens - before.tokens, cost: now.cost - before.cost }, ...(writing && { ...writing, what: how.reason }) };
+        by = { by: writer.project, used: usageSince(meter, before), ...(writing && { ...writing, what: how.reason }) };
         if (by.used.tokens > 0) shownUnder(asked.label).log(`[trama] writing the program used ${by.used.tokens} tokens  $${by.used.cost.toFixed(4)}`);
       }
     }
@@ -879,7 +780,7 @@ export async function createProject(
   if (!bridge) return createHere(name, prompt, options);
   const { signal, ...asked } = options ?? {};
   // (A path a program names is named from where the program is: the runner does not share its working directory.)
-  if (typeof asked.createWith === "string" && namesAPath(asked.createWith)) asked.createWith = projectNamed(asked.createWith);
+  if (asked.createWith !== undefined) asked.createWith = resolvedNamed(asked.createWith);
   await overBridge(bridge, "/project/create", withOptions({ name, prompt }, asked), signal);
 }
 
@@ -914,7 +815,7 @@ export async function updateProject(
   if (!bridge) return updateHere(name, prompt, options);
   const { signal, ...asked } = options ?? {};
   // (A path a program names is named from where the program is: the runner does not share its working directory.)
-  if (typeof asked.updateWith === "string" && namesAPath(asked.updateWith)) asked.updateWith = projectNamed(asked.updateWith);
+  if (asked.updateWith !== undefined) asked.updateWith = resolvedNamed(asked.updateWith);
   return overBridge(bridge, "/project/update", withOptions({ name, prompt }, asked), signal);
 }
 
@@ -1017,9 +918,8 @@ async function createHere(
   // Who writes it: the project the call names, or the configuration — or, with neither, the runtime's own writer, a
   // project among the user's (put there where it is not: see `ownProgram`). Nobody, where the program is handed
   // over — whoever the configuration names. Found before anything is made.
-  const named = handed !== undefined ? undefined : options?.createWith ?? config.createWith;
-  const writer = handed !== undefined ? undefined : named === undefined ? ownProgram(OWN_WRITER, say.log) : projectNamed(named);
-  if (writer !== undefined && !existsSync(join(writer, "meta.json"))) throw new Error(`createWith names no project: there is none at ${writer}`);
+  const writer = handed !== undefined ? undefined
+    : resolveRoleProject("createWith", options?.createWith ?? config.createWith, { own: OWN_WRITER, say: say.log });
 
   mkdirSync(projectsDir(), { recursive: true });
   try {
@@ -1132,9 +1032,7 @@ async function updateHere(
     // Who writes it: the project the call names, or the configuration — or, with neither, the runtime's own writer, a
     // project among the user's (see `ownProgram`). What the project says it takes and gives, its first prompt, its
     // state: whoever writes has them in the copy it works in, and what it tells a model of them is its own to say.
-    const named = options?.updateWith ?? config.updateWith;
-    const writer = named === undefined ? ownProgram(OWN_WRITER, say.log) : projectNamed(named);
-    if (!existsSync(join(writer, "meta.json"))) throw new Error(`updateWith names no project: there is none at ${writer}`);
+    const writer = resolveRoleProject("updateWith", options?.updateWith ?? config.updateWith, { own: OWN_WRITER, say: say.log });
 
     say.log(`Updating "${name}"...`);
     version = await writeValidateInstall(projectDir, {
@@ -1165,7 +1063,7 @@ export async function listProjects(): Promise<void> {
 
   // (What can be run by its name is listed by it: a project reached through a link among them.)
   const entries = readdirSync(dir, { withFileTypes: true })
-    .filter(e => isProject(join(dir, e.name)));
+    .filter(e => isDirectory(join(dir, e.name)));
 
   if (entries.length === 0) {
     console.log("No projects found.");

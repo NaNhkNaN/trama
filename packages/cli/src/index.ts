@@ -237,11 +237,7 @@ cli
     const args = parseArgs(opts.arg);
     const budget = parseBudget(opts.budget);
     const projectDir = resolveProject(name);
-    let version: number | undefined;
-    if (opts.atVersion !== undefined) {
-      version = Number(opts.atVersion);
-      if (!Number.isSafeInteger(version) || version < 1) throw new Error(`--at-version takes a version's number: 1 and up (got "${opts.atVersion}")`);
-    }
+    const version = versionOf("--at-version", opts.atVersion);
     // (As it is given: from where the command is run. What is not there is not made — a run that was to work somewhere would then work in nothing.)
     const workspaceDir = opts.workspace === undefined ? undefined : resolve(opts.workspace);
     if (workspaceDir !== undefined && !isDirectory(workspaceDir)) throw new Error(`--workspace takes a directory, and there is none at ${workspaceDir}`);
@@ -404,7 +400,7 @@ cli
     }
     // (Shown as it holds: of yours, what the file says over what holds where it says nothing.)
     let shown: unknown = opts.project !== undefined ? projectSettings(opts.project) : configuration();
-    for (const part of key?.split(".") ?? []) shown = shown !== null && typeof shown === "object" ? (shown as Record<string, unknown>)[part] : undefined;
+    for (const part of key?.split(".") ?? []) shown = shown !== null && typeof shown === "object" && Object.hasOwn(shown, part) ? (shown as Record<string, unknown>)[part] : undefined;
     if (shown !== undefined) console.log(typeof shown === "string" ? shown : JSON.stringify(shown, null, 2));
   }));
 

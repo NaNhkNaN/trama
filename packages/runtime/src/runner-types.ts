@@ -52,9 +52,9 @@ export interface RunOptions {
    * the project's history: where it is not the program as it is. The
    * project is as it is — its state, its files — and the program is not
    * touched. Such a run is not fixed where it fails: a fix would be a
-   * version nobody asked for. (The version's program is started from its
-   * own file in history/: one that imports a file beside itself by a
-   * relative path does not find it there.)
+   * version nobody asked for. (The version's text is placed beside program.ts
+   * for the run and removed when it ends, so relative imports resolve as
+   * they do from program.ts.)
    */
   version?: number;
   maxRepairAttempts?: number;
@@ -308,7 +308,6 @@ export type MakeRequest =
 /** A version that was made: its number in the project's history. */
 export interface VersionMade { version: number }
 
-/** What going back to a version came to: the new version it was made, and which it is of — or that the program was that already. */
 /**
  * What a rollback came to: the version the program now is, and the one gone
  * back to — or that the project was that already. `contract`: what the

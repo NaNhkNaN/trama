@@ -11,7 +11,7 @@
 // seen where everything a program is told is seen.
 
 import { IMAGE_KINDS, NOT_WAITED_FOR, type OwnTool, type ToolAnswer, type ToolImage } from "./agent-backend.js";
-import { argumentsOf } from "./schema.js";
+import { argumentsOf, schemaErrorReason } from "./schema.js";
 import { onAbort } from "./abort.js";
 import { messageOf } from "./errors.js";
 import { describeJson, isJsonObject } from "./serializable.js";
@@ -38,7 +38,7 @@ export function imagesOf(given: unknown): ToolImage[] | undefined {
   if (given == null) return undefined;
   const isImage = (image: unknown) => isJsonObject(image) && Object.keys(image).length === 2
     && typeof image.mimeType === "string" && IMAGES.has(image.mimeType)
-    && typeof image.data === "string" && image.data !== "" && /^[A-Za-z0-9+/]*={0,2}$/.test(image.data);
+    && typeof image.data === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(image.data);
   if (!Array.isArray(given) || !given.every(isImage)) {
     throw new Error(`Invalid field: images (expected a list of images, each its mimeType — ${[...IMAGES].join(", ")} — and its data, in base64)`);
   }
@@ -168,7 +168,7 @@ export function createToolAsks(): ToolAsks {
           try {
             args = held(given);
           } catch (err) {
-            return resolve({ text: `The tool ${JSON.stringify(tool.name)} was called with what its parameters do not allow: ${messageOf(err).replace(/^Schema validation failed: /, "")}`, failed: true });
+            return resolve({ text: `The tool ${JSON.stringify(tool.name)} was called with what its parameters do not allow: ${schemaErrorReason(err)}`, failed: true });
           }
           const key = String(++way.uses);
           const answered = record(id, tool.name, args);

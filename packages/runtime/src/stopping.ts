@@ -18,7 +18,7 @@
 // started and what has ended. When the pipe closes — the runner is gone,
 // however it went — the watchdog stops whatever is still on its list and
 // deletes what is left of the directories. One runner carries every run of a
-// session, so one list covers the whole tree.
+// tree, so one list covers all of them.
 //
 // Nothing here listens for a signal or for the process exiting: the process
 // that hosts a runner keeps its own way of handling both.

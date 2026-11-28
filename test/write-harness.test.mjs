@@ -3,7 +3,7 @@ import test from "node:test";
 import { cpSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { llm } from "./fake-llm.mjs";
-import { createProject, describeProject, runProgram, updateProject } from "../packages/runtime/dist/index.js";
+import { createProject, describeProject, programGuide, runProgram, updateProject } from "../packages/runtime/dist/index.js";
 import { REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, readJson, withEnv, writeJson } from "./helpers.mjs";
 
 // The writer that is in the repository to begin from (examples/write-by-harness): a program that has a harness
@@ -141,4 +141,11 @@ test("at a project's making the writer has the harness write its first program, 
   // An update's task has no programs to go by: there is one.
   await it.inHome(() => updateProject("made", "Say more.", { updateWith: "write-by-harness", install: false })).catch(() => {});
   assert.doesNotMatch(it.taskOf(it.requests.at(-1)), /Programs, for what one looks like/);
+});
+
+test("the example programs shown by write-by-harness, program-writer, and programGuide stay identical", () => {
+  const bundled = readFileSync(join(REPO_ROOT, "packages", "runtime", "programs", "program-writer", "example-programs.txt"), "utf-8");
+  const example = readFileSync(join(WRITER, "example-programs.txt"), "utf-8");
+  assert.equal(example, bundled);
+  assert.ok(programGuide().endsWith(bundled.trimEnd()));
 });

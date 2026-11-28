@@ -21,12 +21,11 @@
 // The bridge asks it for each call (ipc-server.ts); the runner runs the
 // program so (`replayProgram`, in runner.ts).
 
-import { readFileSync } from "fs";
 import { dirname } from "path";
-import { journalDirOf, journalIn, runsIn, stillBeingWritten } from "./journal.js";
+import { journalDirOf, journalIn, readJournalRecords, runsIn, stillBeingWritten } from "./journal.js";
 import { projectAt } from "./path-guard.js";
 import { requestsWhole } from "./journal-view.js";
-import { isJsonObject } from "./serializable.js";
+import { canonicalJson, isJsonObject } from "./serializable.js";
 import type { ProgramResult } from "./runner-types.js";
 import type { OwnTool } from "./agent-backend.js";
 
@@ -86,18 +85,12 @@ export const besideTheRecord = (endpoint: string): boolean => endpoint.startsWit
  * own). Both are read as the project's own place before they are held
  * against each other.
  */
-export function placed(value: unknown, from: string, to: string): unknown {
+function placed(value: unknown, from: string, to: string): unknown {
   if (typeof value === "string") return value.includes(from) ? value.split(from).join(to) : value;
   if (Array.isArray(value)) return value.map((item) => placed(item, from, to));
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, held]) => [key, placed(held, from, to)]));
   return value;
 }
-
-/** The records of a journal, as far as they can be read. (A line that is no record — the last of a journal cut off in the writing — is passed over.) */
-const recordsIn = (path: string): Array<Record<string, any>> =>
-  readFileSync(path, "utf-8").split("\n").filter(Boolean).flatMap((line) => {
-    try { return [JSON.parse(line)]; } catch { return []; }
-  });
 
 /**
  * The runs of a project that a replay may be made from without one being
@@ -111,7 +104,7 @@ export function runsToReplay(projectDir: string): string[] {
   return runsIn(dir).filter((run) => {
     const path = journalIn(dir, run);
     try {
-      return !stillBeingWritten(path) && recordsIn(path)[0]?.purpose === "run";
+      return !stillBeingWritten(path) && readJournalRecords(path)[0]?.purpose === "run";
     } catch {
       return false; // (gone since it was listed, or not to be read)
     }
@@ -132,7 +125,7 @@ export function readRecording(projectDir: string, run?: string): Recording {
   }
   run ??= runsToReplay(projectDir).at(-1);
   if (run === undefined) throw new Error("No run of the project is on record: there is nothing to replay.");
-  const records = recordsIn(journalIn(dir, run));
+  const records = readJournalRecords(journalIn(dir, run));
 
   const head = records[0] ?? {};
   const from = records.map((record) => record.kind).lastIndexOf("attempt");
@@ -199,8 +192,7 @@ export function readRecording(projectDir: string, run?: string): Recording {
 }
 
 /** A value as text, whatever order its fields were written in: two that say the same are the same text. */
-const said = (value: unknown): string => JSON.stringify(value, (_key, held) => (held && typeof held === "object" && !Array.isArray(held)
-  ? Object.fromEntries(Object.entries(held).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : held)) ?? "undefined";
+const said = (value: unknown): string => canonicalJson(value) ?? "undefined";
 
 /** Whether two values say the same. */
 export const saysTheSame = (a: unknown, b: unknown): boolean => said(a) === said(b);
@@ -208,7 +200,7 @@ export const saysTheSame = (a: unknown, b: unknown): boolean => said(a) === said
 const shown = (value: unknown): string => { const text = said(value); return text.length > 140 ? `${text.slice(0, 140)}… (${text.length} characters)` : text; };
 
 /** Where what was asked first differs from what was recorded: the way to it, and what each has there. Nothing, where they say the same. */
-export function firstDifference(asked: unknown, recorded: unknown, path = ""): string | undefined {
+function firstDifference(asked: unknown, recorded: unknown, path = ""): string | undefined {
   if (saysTheSame(asked, recorded)) return undefined;
   if (typeof asked === "object" && asked !== null && typeof recorded === "object" && recorded !== null && Array.isArray(asked) === Array.isArray(recorded)) {
     for (const key of new Set([...Object.keys(asked), ...Object.keys(recorded)])) {

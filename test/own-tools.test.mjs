@@ -387,6 +387,8 @@ for (const body of [
   { text: "", images: [{ ...image, mimeType: "text/html" }] },
   { text: "", images: [{ ...image, data: "<not base64>" }] },
   { text: "", images: [{ ...image, data: "" }] },
+  { text: "", images: [{ ...image, data: "=" }] },
+  { text: "", images: [{ ...image, data: "==" }] },
   { text: "", images: [{ ...image, more: true }] },
   { text: "", images: [image.data] },
   { error: "it failed", images: [image] },
@@ -403,7 +405,7 @@ await ctx.done({ answers });`);
   assert.deepEqual(result.answers, [
     "400 A tool's answer is its text, or the error it failed with: one of the two",
     "400 A tool's answer is its text, or the error it failed with: one of the two",
-    images, images, images, images, images, images,
+    images, images, images, images, images, images, images, images,
     "400 Invalid field: images (a tool that failed has its error, and no images)",
     "400 Unknown field: extra (this call takes: of, key, text, images, error)",
     '200 {"result":null}', '200 {"result":null}', '200 {"result":null}',

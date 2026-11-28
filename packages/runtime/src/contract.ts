@@ -14,13 +14,12 @@
 // A project that says none of it is held to nothing, as it was.
 
 import { createHash } from "crypto";
-import { existsSync, readdirSync, statSync } from "fs";
-import { homedir } from "os";
+import { existsSync, readdirSync } from "fs";
 import { basename, join } from "path";
 import { messageOf } from "./errors.js";
 import { readProjectMeta, type ProjectMeta } from "./meta.js";
-import { projectNamed } from "./project.js";
-import { conform, jsonSchemaOf, shapeOf, type Shape } from "./schema.js";
+import { hasProjectMeta, isDirectory, projectNamed, projectsDir } from "./project.js";
+import { conform, jsonSchemaOf, schemaErrorReason, shapeOf, type Shape } from "./schema.js";
 import { isJsonObject } from "./serializable.js";
 
 export interface Contract {
@@ -74,12 +73,6 @@ export function contractOf(projectDir: string, meta: ProjectMeta = readProjectMe
   return contract;
 }
 
-const FAILED = "Schema validation failed: ";
-const why = (err: unknown): string => {
-  const message = messageOf(err);
-  return message.startsWith(FAILED) ? message.slice(FAILED.length) : message;
-};
-
 /**
  * What a run of a project is started with: the arguments it was asked with,
  * laid over those the project's own meta.json says — and, where the project
@@ -131,7 +124,7 @@ export function fitted(projectDir: string, args?: Record<string, unknown>, meta:
     return { args: held, leftOut, asked: { ...given, ...held }, takes };
   } catch (err) {
     const left = leftOut.length > 0 ? ` Not taken, and left out: ${leftOut.map((name) => JSON.stringify(name)).join(", ")}.` : "";
-    throw new Error(`The arguments do not fit what ${projectDir} takes — ${why(err)}.${left} It takes: ${takes}.`);
+    throw new Error(`The arguments do not fit what ${projectDir} takes — ${schemaErrorReason(err)}.${left} It takes: ${takes}.`);
   }
 }
 
@@ -176,7 +169,7 @@ export function heldResult(projectDir: string, contract: Contract, result: unkno
     const gives = fields ? fields.fields.map(([name]) => (fields.mayBeAbsent.includes(name) ? `${name}?` : name)).join(", ") || "nothing" : JSON.stringify(declared);
     return { given, leftOut: undeclared(result, shape), gives };
   } catch (err) {
-    throw new Error(`The result does not fit what ${projectDir} gives — ${why(err)}.`);
+    throw new Error(`The result does not fit what ${projectDir} gives — ${schemaErrorReason(err)}.`);
   }
 }
 
@@ -205,7 +198,7 @@ export const markOfHeld = (projectDir: string, held: Held): string | undefined =
   contractMark(contractOf(projectDir, { input: {}, ...heldIn(held) } as ProjectMeta));
 
 /** A mark of a contract: the same for the same, and absent where the project says nothing of what it takes or gives. */
-export function contractMark(contract: Contract): string | undefined {
+function contractMark(contract: Contract): string | undefined {
   if (!contract.parameters && !contract.returns) return undefined;
   return createHash("sha256").update(JSON.stringify([contract.parameters?.declared ?? null, contract.returns?.declared ?? null])).digest("hex");
 }
@@ -233,16 +226,16 @@ function described(projectDir: string): ProjectDescription {
  */
 export function describeProject(named: string): ProjectDescription {
   const projectDir = projectNamed(named);
-  if (!existsSync(join(projectDir, "meta.json"))) throw new Error(`There is no project at ${projectDir}.`);
+  if (!hasProjectMeta(projectDir)) throw new Error(`There is no project at ${projectDir}.`);
   return described(projectDir);
 }
 
 /** The user's projects, by name, and what each says of itself. (One whose meta.json cannot be read so has its name, and no more.) */
 export function describeProjects(): ProjectDescription[] {
-  const dir = join(homedir(), ".trama", "projects");
+  const dir = projectsDir();
   if (!existsSync(dir)) return [];
   return readdirSync(dir).sort()
-    .filter((name) => statSync(join(dir, name), { throwIfNoEntry: false })?.isDirectory() === true && existsSync(join(dir, name, "meta.json")))
+    .filter((name) => isDirectory(join(dir, name)) && hasProjectMeta(join(dir, name)))
     .map((name) => {
       try {
         return described(join(dir, name));

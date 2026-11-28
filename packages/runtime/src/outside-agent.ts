@@ -15,7 +15,7 @@
 // client needs six of the protocol's methods, and they are here.
 
 import { spawn, type ChildProcess } from "child_process";
-import { existsSync, readFileSync } from "fs";
+import { existsSync } from "fs";
 import { createInterface } from "readline";
 import { onAbort } from "./abort.js";
 import { checkedEnv } from "./child-process.js";
@@ -25,7 +25,7 @@ import type { AgentResult, OutsideAgent } from "./types.js";
 
 const PROTOCOL = 1;
 /** How long a call may take where it does not say: ten minutes. An agent is slow before it does anything. */
-export const DEFAULT_AGENT_TIMEOUT = 600_000;
+const DEFAULT_AGENT_TIMEOUT = 600_000;
 /** How long an agent told to stop is given to do so; how long one that is done is given to go by itself; how long what it last wrote is waited for. */
 const CANCEL_GRACE_MS = 5000, LEAVE_GRACE_MS = 2000, DRAIN_MS = 1000;
 /** How much of what an agent wrote to stderr goes into the message of a failure: its end. */
@@ -33,16 +33,8 @@ const STDERR_KEPT = 2000;
 /** The protocol's codes: a login is wanted; there is no such method. */
 const NEEDS_LOGIN = -32000, NO_SUCH_METHOD = -32601;
 
-const VERSION: string = (() => {
-  try {
-    return String(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf-8")).version);
-  } catch {
-    return "0";
-  }
-})();
-
 /** What starts an agent, held to what that is — or an error saying what of it is not. */
-export function checkedAgent(agent: unknown): OutsideAgent {
+function checkedAgent(agent: unknown): OutsideAgent {
   if (!isJsonObject(agent)) throw new TypeError("expected what starts it — { command, args?, env? }");
   const other = Object.keys(agent).find(name => !["command", "args", "env"].includes(name));
   if (other !== undefined) throw new TypeError(`${JSON.stringify(other)} is nothing an agent is started with (command, args, env)`);
@@ -123,6 +115,8 @@ export interface AskedWith {
   /** List the agent's process group as the run's, to be stopped with it. Returns what stops it for good and takes it off the list. */
   listed(pgid: number): () => Promise<void>;
   said?: Said;
+  /** The runtime's version, reported in ACP `initialize` clientInfo (defaults to `"0"`). */
+  clientVersion?: string;
 }
 
 /** An error the agent answered a request with. */
@@ -313,7 +307,7 @@ export async function askOutside(asked: AskedOfAgent & { cwd: string }, how: Ask
 
   const wrote = () => (errors.trim() ? `\nWhat it wrote as it went:\n${errors.trim()}` : "");
   try {
-    const hello = await request("initialize", { protocolVersion: PROTOCOL, clientCapabilities: {}, clientInfo: { name: "trama", version: VERSION } });
+    const hello = await request("initialize", { protocolVersion: PROTOCOL, clientCapabilities: {}, clientInfo: { name: "trama", version: how.clientVersion ?? "0" } });
     answered = true;
     const capabilities = isJsonObject(hello?.agentCapabilities) ? hello.agentCapabilities : {};
     const ofSessions = isJsonObject(capabilities.sessionCapabilities) ? capabilities.sessionCapabilities : {};

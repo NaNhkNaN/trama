@@ -162,7 +162,7 @@ export function parentBridge(): Bridge | null {
 
 /**
  * A workspace reached over a bridge: the directory `dir`, or — without one —
- * the workspace of the session the calling program is running in.
+ * the workspace of the run the calling program is running in.
  */
 export function remoteWorkspace(call: Bridge["call"], dir?: string): Workspace {
   return {

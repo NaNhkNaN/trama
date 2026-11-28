@@ -1,3 +1,6 @@
+/** The longest delay a timer can be given; a longer one fires at once. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /**
  * Run `fn` once if `signal` is already aborted or when it aborts, and return
  * a cleanup function that detaches the listener.
@@ -30,4 +33,11 @@ export function rejectOnAbort<T>(work: Promise<T>, signal?: AbortSignal): Promis
       err => { off(); reject(err); },
     );
   });
+}
+
+/** Wait for `work`, but no longer than `ms`. (What becomes of it is not asked.) */
+export async function within(work: Promise<unknown>, ms: number): Promise<void> {
+  let giveUp: NodeJS.Timeout | undefined;
+  await Promise.race([work.catch(() => {}), new Promise(resolve => { giveUp = setTimeout(resolve, ms); })]);
+  clearTimeout(giveUp);
 }

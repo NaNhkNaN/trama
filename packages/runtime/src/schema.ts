@@ -13,7 +13,16 @@
 // These are JSON's kinds, and the notation says no more than a kind: nothing
 // that narrows a value within one (not which words, not how large a number).
 
+import { messageOf } from "./errors.js";
 import { isJsonObject } from "./serializable.js";
+
+const SCHEMA_ERROR_PREFIX = "Schema validation failed: ";
+
+/** A schema error's reason without its standard prefix, for callers that frame the failure in their own words. */
+export function schemaErrorReason(err: unknown): string {
+  const message = messageOf(err);
+  return message.startsWith(SCHEMA_ERROR_PREFIX) ? message.slice(SCHEMA_ERROR_PREFIX.length) : message;
+}
 
 const PRIMITIVES = ["string", "number", "boolean"] as const;
 type SchemaPrimitive = (typeof PRIMITIVES)[number];

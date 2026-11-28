@@ -24,12 +24,11 @@ export function assertSerializable(value: unknown, path: string): void {
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++) check(value[i], `${path}[${i}]`);
     } else {
-      const proto = Object.getPrototypeOf(value);
-      if (proto !== Object.prototype && proto !== null) {
+      if (!isPlainObject(value)) {
         const name = (value as object).constructor?.name ?? "unknown";
         throw new TypeError(`${path} is not a plain object (${name})`);
       }
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) check(v, `${path}.${k}`);
+      for (const [k, v] of Object.entries(value)) check(v, `${path}.${k}`);
     }
     ancestors.delete(value);
   };
@@ -42,6 +41,21 @@ export const describeJson = (value: unknown): string =>
 
 export const isJsonObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Whether a value is a plain object (created by `{}` or `Object.create(null)`). */
+export const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (!isJsonObject(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
+/** JSON text with object keys in deterministic code-unit order, so equal values produce identical text. */
+export const canonicalJson = (value: unknown): string | undefined =>
+  JSON.stringify(value, (_key, held) => (
+    isJsonObject(held)
+      ? Object.fromEntries(Object.entries(held).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : held
+  ));
 
 /**
  * Log data as a log line will hold it: what JSON makes of it — or, where JSON

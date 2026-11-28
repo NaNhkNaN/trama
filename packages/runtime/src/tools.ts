@@ -3,10 +3,12 @@ import type { Writable } from "stream";
 import { accessSync, constants, readFileSync, statSync, writeFileSync } from "fs";
 import { delimiter, resolve, dirname } from "path";
 import type { AgentResult, OutsideAgent, Tools, ShellResult } from "./types.js";
+import { onAbort } from "./abort.js";
 import { askOutside, checkedAsk, type AskedOfAgent, type Said } from "./outside-agent.js";
 import { guardPath, makeDirsIn, projectAt, realRootOf } from "./path-guard.js";
-import { checkedEnv, superviseChild } from "./child-process.js";
+import { checkedEnv, superviseChild, type ChildExit } from "./child-process.js";
 import { messageOf } from "./errors.js";
+import { runtimeVersion } from "./project.js";
 import { signalGroup, stopGroups, stopWithThisProcess } from "./stopping.js";
 
 const MAX_FETCH_BODY = 10 * 1024 * 1024; // 10 MB
@@ -104,11 +106,9 @@ export function createTools(projectDir: string, signal?: AbortSignal, env?: Reco
   };
 
   // Shell commands run here do not get the bridge's address or the init file
-  // (which holds its secret). A runner normally has neither in its
-  // environment; it does when it is working inside a program — which create
-  // and update still do when a program calls them. (This covers tools.shell
-  // only: what the agent backend runs on its own takes its environment from
-  // this process.)
+  // (which holds its secret), even if this runner process inherited them from
+  // a parent environment. (This covers tools.shell only: what the agent
+  // backend runs on its own takes its environment from this process.)
   const { TRAMA_PORT: _port, TRAMA_INIT: _init, ...runnersOwn } = process.env;
   const shellEnv = { ...runnersOwn, ...env };
 
@@ -170,6 +170,7 @@ export function createTools(projectDir: string, signal?: AbortSignal, env?: Reco
     async shellIn(root, command, options = {}): Promise<ShellResult> {
       const cwd = options.cwd ? guardPath(root, options.cwd) : root;
       const env = options.env == null ? shellEnv : { ...shellEnv, ...checkedEnv(options.env) };
+      if (signal?.aborted) throw new Error("The shell command was stopped");
       // The shell is started from where the runner finds it, and is `sh` to itself and to whoever it tells of
       // itself, as it was when the system did the finding: in "$0", in what it says of a command it cannot find,
       // and in what is said of a shell that could not be started.
@@ -199,19 +200,27 @@ export function createTools(projectDir: string, signal?: AbortSignal, env?: Reco
       go?.on("error", () => {});
       go?.end("\n");
 
+      let exit: ChildExit;
       try {
-        const exit = await superviseChild(child, { timeout: options.timeout ?? DEFAULT_SHELL_TIMEOUT });
-        if (pgid) markShellExited(pgid);
-        return {
-          exitCode: exit.timedOut ? 1 : (exit.code ?? 1),
-          stdout: exit.stdout,
-          stderr: exit.timedOut ? exit.stderr + "\ntimeout" : exit.stderr,
-          ...(exit.timedOut && { timedOut: true as const }),
-        };
+        exit = await superviseChild(child, { timeout: options.timeout ?? DEFAULT_SHELL_TIMEOUT, stopSignal: signal });
       } catch (spawnError) {
         // Failed to start (e.g. cwd does not exist) — a result, not an exception.
         return notStarted(spawnError);
       }
+      if (exit.stopped) {
+        if (pgid) {
+          await stopGroups([pgid]);
+          untrack(pgid);
+        }
+        throw new Error("The shell command was stopped");
+      }
+      if (pgid) markShellExited(pgid);
+      return {
+        exitCode: exit.timedOut ? 1 : (exit.code ?? 1),
+        stdout: exit.stdout,
+        stderr: exit.timedOut ? exit.stderr + "\ntimeout" : exit.stderr,
+        ...(exit.timedOut && { timedOut: true as const }),
+      };
     },
 
     agent: async (prompt, options) => made.askAgent(made.agentAsked(prompt, options)),
@@ -226,6 +235,7 @@ export function createTools(projectDir: string, signal?: AbortSignal, env?: Reco
         env: shellEnv,
         signal,
         said,
+        clientVersion: runtimeVersion(),
         // Its process group is tracked as a shell command's is, from when it is started until it is stopped for good.
         listed(pgid) {
           groups.set(pgid, { shellExited: false, forget: stopWithThisProcess(pgid) });
@@ -282,5 +292,8 @@ export function createTools(projectDir: string, signal?: AbortSignal, env?: Reco
       return { status: response.status, body, headers };
     }
   };
+  // When the owner's signal aborts (a standalone workspace or an ending run), stop
+  // any shell groups still alive — including background children left by earlier commands.
+  onAbort(signal, () => { void made.stopActiveShells(); });
   return made;
 }

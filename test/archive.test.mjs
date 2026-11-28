@@ -133,10 +133,17 @@ test("a run is of the version it names: that version's program, with the project
   await run();
   assert.deepEqual([it.lines("words").at(-1).version, (await it.history("words")).current, it.index("words").length], [1, 1, 4]);
 
-  // By the command line: --at-version.
+  // By the command line: --at-version (accepts a leading v, and refuses non-integer forms).
   const cli = await runNodeCommand([join(REPO_ROOT, "packages", "cli", "dist", "index.js"), "run", "words", "--at-version", "2", "--arg", "add=1"], { env: { ...process.env, HOME: it.fakeHome } });
   assert.equal(cli.code ?? cli.exitCode ?? 0, 0, cli.stderr);
   assert.deepEqual([it.lines("words").at(-1).version, it.journals("words").at(-1).find((record) => record.kind === "call" && record.endpoint === "/ctx/done").request.result], [2, { n: 3 }]);
+  const withV = await runNodeCommand([join(REPO_ROOT, "packages", "cli", "dist", "index.js"), "run", "words", "--at-version", "v2", "--arg", "add=1"], { env: { ...process.env, HOME: it.fakeHome } });
+  assert.equal(withV.exitCode, 0, withV.stderr);
+  for (const bad of ["2.0", "1e1"]) {
+    const refused = await runNodeCommand([join(REPO_ROOT, "packages", "cli", "dist", "index.js"), "run", "words", "--at-version", bad], { env: { ...process.env, HOME: it.fakeHome } });
+    assert.equal(refused.exitCode, 1, bad);
+    assert.match(refused.stderr, /--at-version takes a version's number: 1 and up/, bad);
+  }
 
   // A run of a version says nothing of the program: one changed by hand since, and on no record, is on none after it.
   writeFileSync(join(it.at("words"), "program.ts"), SAYS(9));

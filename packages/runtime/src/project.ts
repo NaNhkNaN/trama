@@ -4,7 +4,7 @@
 
 import {
   readFileSync, writeFileSync, mkdirSync, existsSync, cpSync, lstatSync, readdirSync,
-  symlinkSync, rmSync, renameSync, readlinkSync, accessSync, constants,
+  statSync, symlinkSync, rmSync, renameSync, readlinkSync, accessSync, constants,
 } from "fs";
 import { createHash, randomBytes } from "crypto";
 import { join, dirname, resolve, sep } from "path";
@@ -24,11 +24,71 @@ import { messageOf } from "./errors.js";
 /** The installed @trama-dev/runtime package — this file lives in its dist/. */
 const RUNTIME_PACKAGE_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 
+let cachedRuntimeVersion: string | undefined;
+
 /**
- * The @trama-dev packages a program.ts can import, and where they are
- * installed: the runtime.
+ * The runtime's own version, as its package says it (cached once read) — or
+ * undefined where its `package.json` cannot be read.
  */
-const IMPORTABLE_PACKAGES: Record<string, string> = { runtime: RUNTIME_PACKAGE_DIR };
+export function runtimeVersion(): string | undefined {
+  if (cachedRuntimeVersion !== undefined) return cachedRuntimeVersion;
+  try {
+    const version = JSON.parse(readFileSync(join(RUNTIME_PACKAGE_DIR, "package.json"), "utf-8")).version;
+    if (version != null) cachedRuntimeVersion = String(version);
+  } catch { /* unreadable package.json: caller decides whether to stay silent or fall back */ }
+  return cachedRuntimeVersion;
+}
+
+/** Where the user's trama data lives (`~/.trama`). */
+const tramaDir = (): string => join(homedir(), ".trama");
+
+/** Where the user's projects live (`~/.trama/projects`), each a directory by its name. */
+export const projectsDir = (): string => join(tramaDir(), "projects");
+
+/** Whether `dir` holds a project's `meta.json`. */
+export const hasProjectMeta = (dir: string): boolean => existsSync(join(dir, "meta.json"));
+
+/** Whether a directory exists at `dir` (following symlinks). */
+export const isDirectory = (dir: string): boolean => statSync(dir, { throwIfNoEntry: false })?.isDirectory() === true;
+
+export function validateProjectName(name: string): void {
+  // (One line of text, too: a name is shown, in a line of its own making, wherever its project is spoken of.)
+  if (!name || /[\/\\\x00-\x1f\x7f]/.test(name) || name === "." || name === "..") {
+    throw new Error(`Invalid project name: ${JSON.stringify(name)}. Must be a simple directory name without path separators.`);
+  }
+}
+
+export function resolveProject(name: string): string {
+  validateProjectName(name);
+  const dir = join(projectsDir(), name);
+  if (!isDirectory(dir)) {
+    throw new Error(`Project "${name}" not found. Run \`trama list\` to see available projects.`);
+  }
+  return dir;
+}
+
+/** Assert that a project exists at `projectDir`. */
+export function requireProject(projectDir: string): void {
+  if (!hasProjectMeta(projectDir)) {
+    throw new Error(
+      `Project not found at ${projectDir}. ` +
+      `Run \`trama list\` to see available projects.`
+    );
+  }
+}
+
+/** Write a JSON file atomically via a sibling temp file and rename. */
+function writeJsonAtomic(path: string, data: unknown): void {
+  const coming = `${path}.${randomBytes(6).toString("hex")}`;
+  mkdirSync(dirname(path), { recursive: true });
+  try {
+    writeFileSync(coming, JSON.stringify(data, null, 2) + "\n");
+    renameSync(coming, path);
+  } catch (err) {
+    rmSync(coming, { force: true });
+    throw err;
+  }
+}
 
 // --- Project scaffolding ---
 //
@@ -103,7 +163,7 @@ function linkPackage(projectDir: string, name: string, target: string): void {
  * file, as it always was: there is no other way to it there, and a project
  * kept so is still one that can be run.
  */
-function putInProject(projectDir: string, relativePath: string, content: string): void {
+export function putInProject(projectDir: string, relativePath: string, content: string): void {
   const place = guardPath(projectDir, relativePath);
   if (existsSync(place)) accessSync(place, constants.W_OK);
   try {
@@ -165,7 +225,7 @@ export function ensureProjectScaffold(projectDir: string): void {
   mkdirSync(guardPath(projectDir, "logs"), { recursive: true });
   ensureModulePackageJson(projectDir);
   ensureGitignore(projectDir);
-  for (const [name, target] of Object.entries(IMPORTABLE_PACKAGES)) linkPackage(projectDir, name, target);
+  linkPackage(projectDir, "runtime", RUNTIME_PACKAGE_DIR);
 }
 
 // --- Config & state loaders ---
@@ -179,7 +239,7 @@ const CONFIG_DEFAULTS: TramaConfig = {
   journalRuns: 20,
   agentChanges: "keep",
 };
-const configPath = (): string => join(homedir(), ".trama", "config.json");
+const configPath = (): string => join(tramaDir(), "config.json");
 
 /** The user's configuration file as it is written: an object — an empty one, where there is no file. */
 function writtenConfig(): Record<string, unknown> {
@@ -258,18 +318,9 @@ export function setConfig(key: string, text?: string): void {
   }
   const held = configOf(written);
   for (const role of ROLES) {
-    const named = top === role ? held[role] : undefined;
-    if (named !== undefined && !existsSync(join(projectNamed(named), "meta.json"))) throw new Error(`${role} names no project: there is none at ${projectNamed(named)}`);
+    if (top === role && held[role] !== undefined) resolveRoleProject(role, held[role]);
   }
-  const coming = `${configPath()}.${randomBytes(6).toString("hex")}`;
-  mkdirSync(dirname(configPath()), { recursive: true });
-  try {
-    writeFileSync(coming, JSON.stringify(written, null, 2) + "\n");
-    renameSync(coming, configPath());
-  } catch (err) {
-    rmSync(coming, { force: true });
-    throw err;
-  }
+  writeJsonAtomic(configPath(), written);
 }
 
 /** A config that holds what the runtime can work with — or an error naming what does not, and where it came from. */
@@ -283,14 +334,10 @@ function checkedConfig(merged: TramaConfig, source: string): TramaConfig {
     [Number.isInteger(merged.journalRuns) && merged.journalRuns >= 0, `"journalRuns" must be a non-negative integer (got ${merged.journalRuns})`],
     [merged.agentChanges === "keep" || merged.agentChanges === "discard", `"agentChanges" must be "keep" or "discard" (got ${JSON.stringify(merged.agentChanges)})`],
   ];
-  if (merged.repairWith !== undefined) {
-    checks.push([s(merged.repairWith), `"repairWith" must be a project — its name, or a path to it (got ${JSON.stringify(merged.repairWith)})`]);
-  }
-  if (merged.createWith !== undefined) {
-    checks.push([s(merged.createWith), `"createWith" must be a project — its name, or a path to it (got ${JSON.stringify(merged.createWith)})`]);
-  }
-  if (merged.updateWith !== undefined) {
-    checks.push([s(merged.updateWith), `"updateWith" must be a project — its name, or a path to it (got ${JSON.stringify(merged.updateWith)})`]);
+  for (const role of ROLES) {
+    if (merged[role] !== undefined) {
+      checks.push([s(merged[role]), `"${role}" must be a project — its name, or a path to it (got ${JSON.stringify(merged[role])})`]);
+    }
   }
   for (const [ok, msg] of checks) {
     if (!ok) throw new Error(`Invalid ${source}: ${msg}`);
@@ -306,18 +353,43 @@ function checkedConfig(merged: TramaConfig, source: string): TramaConfig {
 /**
  * Where a project is, that is named as `repairWith` names one: by a path —
  * what has a stroke in it, or begins with a dot or with "~" for the user's
- * home — or else by its name among the user's projects.
+ * home — or else by its name among the user's projects. With `baseDir`, a
+ * relative path is resolved from there rather than the current directory.
  */
-export function projectNamed(given: string): string {
+export function projectNamed(given: string, baseDir?: string): string {
   if (given === "~" || given.startsWith("~/")) return join(homedir(), given.slice(2));
-  if (namesAPath(given)) return resolve(given);
-  return join(homedir(), ".trama", "projects", given);
+  if (namesAPath(given)) return baseDir !== undefined ? resolve(baseDir, given) : resolve(given);
+  return join(projectsDir(), given);
+}
+
+type RoleName = (typeof ROLES)[number] | "checkWith";
+type OwnFallback = { own: typeof OWN_WRITER | typeof OWN_FIXER; say: (line: string) => void; baseDir?: string };
+
+/**
+ * Resolve a role project (`createWith`, `updateWith`, `repairWith`, `checkWith`)
+ * by name/path — throwing if it does not exist — or fall back to one of the
+ * runtime's bundled programs (`ownProgram`) when `named` is undefined.
+ */
+export function resolveRoleProject(role: RoleName, named: string, options?: { baseDir?: string }): string;
+export function resolveRoleProject(role: RoleName, named: string | undefined, options: OwnFallback): string;
+export function resolveRoleProject(
+  role: RoleName,
+  named: string | undefined,
+  options?: { own?: typeof OWN_WRITER | typeof OWN_FIXER; say?: (line: string) => void; baseDir?: string },
+): string {
+  if (named === undefined) {
+    if (!options?.own || !options.say) throw new Error(`${role} names no project`);
+    return ownProgram(options.own, options.say);
+  }
+  const dir = projectNamed(named, options?.baseDir);
+  if (!hasProjectMeta(dir)) throw new Error(`${role} names no project: there is none at ${dir}`);
+  return dir;
 }
 
 // --- The programs that come with the runtime ---
 
 /** Where the runtime's own programs are: with the package, beside its dist/. */
-const OWN_PROGRAMS = join(RUNTIME_PACKAGE_DIR, "programs");
+export const OWN_PROGRAMS = join(RUNTIME_PACKAGE_DIR, "programs");
 
 /**
  * Who writes a project's program, and who fixes one that failed, where
@@ -344,10 +416,9 @@ const DOES = {
  * is laid over it.
  */
 export function ownProgram(name: typeof OWN_WRITER | typeof OWN_FIXER, say: (line: string) => void): string {
-  const projects = join(homedir(), ".trama", "projects"), dir = join(projects, name);
+  const projects = projectsDir(), dir = join(projects, name);
   const [does, whoElse] = DOES[name];
-  const there = (): boolean => existsSync(join(dir, "meta.json"));
-  if (there()) {
+  if (hasProjectMeta(dir)) {
     anotherSaid(name, dir, does, say);
     return dir;
   }
@@ -361,17 +432,17 @@ export function ownProgram(name: typeof OWN_WRITER | typeof OWN_FIXER, say: (lin
     renameSync(coming, dir);
   } catch (err) {
     rmSync(coming, { recursive: true, force: true });
-    if (there()) return dir;
+    if (hasProjectMeta(dir)) return dir;
     throw new Error(`${name} ${does} where nobody else is named, and could not be put among your projects (${dir}): ${messageOf(err)}`);
   }
-  const came = { runtime: runtimeVersion(), mark: ownMark(name) };
-  noteOf(name, { came, seen: came });
+  const version = runtimeVersion();
+  if (version !== undefined) {
+    const came = { runtime: version, mark: ownMark(name) };
+    noteOf(name, { came, seen: came });
+  }
   say(`[trama] ${name} is among your projects (${dir}): it ${does} where nobody else is named, and is yours to change.`);
   return dir;
 }
-
-/** The runtime's own version, as its package says it. */
-const runtimeVersion = (): string => String(JSON.parse(readFileSync(join(RUNTIME_PACKAGE_DIR, "package.json"), "utf-8")).version);
 
 /**
  * What tells one of the runtime's own programs from another: the files the
@@ -395,7 +466,7 @@ type Came = { runtime: string; mark: string };
 type Note = { came?: Came; seen?: Came };
 
 /** Where that is noted: beside the user's projects, and in none of them — it is the runtime's account, and the projects are the user's. */
-const notesPath = (): string => join(homedir(), ".trama", "came-with.json");
+const notesPath = (): string => join(tramaDir(), "came-with.json");
 function notes(): Record<string, Note> {
   try {
     const parsed: unknown = JSON.parse(readFileSync(notesPath(), "utf-8"));
@@ -406,10 +477,7 @@ function notes(): Record<string, Note> {
 }
 function noteOf(name: string, note: Note): void {
   try {
-    const path = notesPath(), coming = `${path}.${randomBytes(6).toString("hex")}`;
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(coming, JSON.stringify({ ...notes(), [name]: note }, null, 2) + "\n");
-    renameSync(coming, path);
+    writeJsonAtomic(notesPath(), { ...notes(), [name]: note });
   } catch { /* (Not noted: what there is to say is said again another time.) */ }
 }
 
@@ -424,10 +492,12 @@ function noteOf(name: string, note: Note): void {
  */
 function anotherSaid(name: string, dir: string, does: string, say: (line: string) => void): void {
   const had = notes()[name];
+  const version = runtimeVersion();
+  if (version === undefined) return; // (What cannot be looked at is not spoken of.)
   let now: Came, theirs: string;
   try {
-    if (had?.seen?.runtime === runtimeVersion()) return;
-    now = { runtime: runtimeVersion(), mark: ownMark(name) };
+    if (had?.seen?.runtime === version) return;
+    now = { runtime: version, mark: ownMark(name) };
     theirs = ownMark(name, dir);
   } catch {
     return; // (What cannot be looked at is not spoken of.)

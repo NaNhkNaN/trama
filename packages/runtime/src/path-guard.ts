@@ -1,19 +1,17 @@
 import { lstatSync, mkdirSync, readlinkSync, statSync, type BigIntStats } from "fs";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "path";
 
-/**
- * Keep file access inside a bounded root directory (a project directory or a
- * session workspace) — rejecting escapes via ".." segments or symlinks.
- *
- * A path is read the way the system reads it: one step at a time, each link
- * followed where it stands, ".." taken from where the walk has got to. It is
- * never tidied up as text first — "dir/../file" is "file" only if "dir" is a
- * directory that is not a link, and the text cannot know.
- *
- * Not a security sandbox — just a footgun guard against malicious shared
- * projects where files like state.json or .gitignore are symlinks pointing
- * outside the project directory.
- */
+// Keep file access inside a bounded root directory (a project directory or a
+// workspace) — rejecting escapes via ".." segments or symlinks.
+//
+// A path is read the way the system reads it: one step at a time, each link
+// followed where it stands, ".." taken from where the walk has got to. It is
+// never tidied up as text first — "dir/../file" is "file" only if "dir" is a
+// directory that is not a link, and the text cannot know.
+//
+// Not a security sandbox — just a footgun guard against malicious shared
+// projects where files like state.json or .gitignore are symlinks pointing
+// outside the project directory.
 
 /**
  * The most links followed on the way to one path. More than this is a loop —

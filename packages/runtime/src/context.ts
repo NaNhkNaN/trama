@@ -88,9 +88,8 @@ export function createContext(
   // can change what is there while it runs. Asked here too, so that a project that will not
   // do is refused before its program is started.
   const logsPath = () => guardPath(projectDir, LATEST_LOG_PATH);
-  const statePath = () => guardPath(projectDir, "state.json");
   logsPath();
-  statePath();
+  guardPath(projectDir, "state.json");
   const meta = options?.says ? withHeld(readProjectMeta(projectDir), options.says) : readProjectMeta(projectDir);
   // What the project takes and gives, as it says it when the run begins: the run is held to that.
   const contract = contractOf(projectDir, meta);

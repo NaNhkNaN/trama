@@ -6,7 +6,7 @@ import { createWorkspace } from "../packages/runtime/dist/workspace.js";
 import { heldTo } from "../packages/runtime/dist/schema.js";
 import { runProgram } from "../packages/runtime/dist/runner.js";
 import { printJournals } from "../packages/runtime/dist/journal-view.js";
-import { captureConsole, cleanupTempDir, createProjectFixture, makeTempDir } from "./helpers.mjs";
+import { captureConsole, cleanupTempDir, createProjectFixture, isAlive, makeTempDir, pidIn, waitFor } from "./helpers.mjs";
 
 // What a program that works in a directory not its own has there: a shell, beside reading and writing — and, for
 // a program that runs tools a model calls, a way to hold what the model called them with to what they declared.
@@ -36,6 +36,40 @@ test("a workspace has a shell: a command runs in it, or in a directory of it —
   await assert.rejects(ws.shell("pwd", { cwd: outside }), /escapes/);
   symlinkSync(outside, join(dir, "way-out"));
   await assert.rejects(ws.shell("pwd", { cwd: "way-out" }), /escapes/);
+});
+
+test("aborting a standalone workspace stops an in-flight shell command, its background children, and refuses later commands", async (t) => {
+  const dir = makeTempDir("trama-ws-shell-abort-");
+  t.after(() => cleanupTempDir(dir));
+
+  const stop = new AbortController();
+  const ws = createWorkspace(dir, stop.signal);
+
+  // A background child left behind by an earlier command that already exited.
+  const bgPidFile = join(dir, "bg.pid");
+  const earlier = await ws.shell(`nohup sh -c 'echo $$ > bg.pid; sleep 30' >/dev/null 2>&1 &`);
+  assert.equal(earlier.exitCode, 0);
+  await waitFor(() => pidIn(bgPidFile), "background shell child to write its pid");
+  const bgPid = pidIn(bgPidFile);
+  t.after(() => { try { process.kill(bgPid, "SIGKILL"); } catch {} });
+  assert.equal(isAlive(bgPid), true);
+
+  // An in-flight shell command running a long command.
+  const fgPidFile = join(dir, "fg.pid");
+  const pending = ws.shell("echo $$ > fg.pid; exec sleep 30", { timeout: 60_000 });
+  await waitFor(() => pidIn(fgPidFile), "in-flight shell command to write its pid");
+  const fgPid = pidIn(fgPidFile);
+  t.after(() => { try { process.kill(fgPid, "SIGKILL"); } catch {} });
+  assert.equal(isAlive(fgPid), true);
+
+  stop.abort();
+  await assert.rejects(pending, /stopped/);
+  assert.equal(isAlive(fgPid), false, "in-flight shell process is already gone when shell() rejects");
+  await waitFor(() => !isAlive(bgPid), "background child left by earlier command to be stopped");
+
+  // Once aborted, a new command is refused without running.
+  await assert.rejects(ws.shell("echo ran > ran.txt"), /stopped/);
+  assert.equal(existsSync(join(dir, "ran.txt")), false);
 });
 
 /** A program that does in its workspace what it is told, and says what came of it. */

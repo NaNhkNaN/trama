@@ -65,6 +65,15 @@ export function heldOfVersion(projectDir: string, version: number): { mark?: str
 }
 
 /**
+ * What a version was made under, where that is on record and differs from what
+ * the project says now — undefined otherwise (the project's own contract holds).
+ */
+export function contractForVersion(projectDir: string, version: number): Held | undefined {
+  const madeUnder = heldOfVersion(projectDir, version);
+  return madeUnder.held !== undefined && heldNow(projectDir)?.mark !== madeUnder.mark ? madeUnder.held : undefined;
+}
+
+/**
  * Add a version to a project's history: its text as history/NNNN.ts, and a
  * line in index.jsonl saying why (after `notes`, lines that belong with it).
  * Either all of it is written or none of it. Returns how to take it back, for

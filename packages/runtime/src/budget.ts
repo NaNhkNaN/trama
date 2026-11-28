@@ -8,7 +8,7 @@
 // to could find other ways to a model.
 
 import type { AgentUsage } from "./agent-backend.js";
-import { describeJson, isJsonObject } from "./serializable.js";
+import { describeJson, isJsonObject, isPlainObject } from "./serializable.js";
 
 /** A cap on what is asked of a model. What is not named is not capped. */
 export interface Budget {
@@ -43,7 +43,7 @@ function shown(value: unknown): string {
  */
 export function checkedBudget(given: unknown, what = "budget"): Budget {
   // (A plain object: what holds its caps some other way — a Map, an object that has them from another — would be read as holding none.)
-  if (!isJsonObject(given) || ![Object.prototype, null].includes(Object.getPrototypeOf(given))) {
+  if (!isPlainObject(given)) {
     throw new Error(`${what} is an object of caps (${CAPS.join(", ")}): got ${isJsonObject(given) ? "an object that is not a plain one" : describeJson(given)}`);
   }
   const budget: Budget = {};
@@ -93,6 +93,19 @@ export interface Account {
   close(): void;
 }
 
+/** What a meter counts: calls taken on, total tokens, and cost in US dollars. */
+export interface UsageCount {
+  calls: number;
+  tokens: number;
+  cost: number;
+}
+
+/** What a meter has added since an earlier reading (`before`). */
+export function usageSince(meter: Meter, before: UsageCount): UsageCount {
+  const now = meter.counted();
+  return { calls: now.calls - before.calls, tokens: now.tokens - before.tokens, cost: now.cost - before.cost };
+}
+
 export interface Meter {
   /** The caps it holds a run to, as they were given. */
   readonly limit: Budget;
@@ -107,14 +120,14 @@ export interface Meter {
   /** Add to the count, here and above: calls taken on, and what calls used — more than was said of them before, or less. */
   count(calls: number, cost: number, tokens: number): void;
   /** What it has counted so far: the calls taken on, and what they have said they used. */
-  counted(): { calls: number; cost: number; tokens: number };
+  counted(): UsageCount;
   /**
    * Say which model a call's count is of, here and above: no part of what is
    * held to a cap — that is `count` — but the same, told apart by who served.
    */
   attribute(model: string, calls: number, cost: number, tokens: number): void;
   /** What it has counted, by the model that served: of the calls that said which. */
-  byModel(): Record<string, { calls: number; cost: number; tokens: number }>;
+  byModel(): Record<string, UsageCount>;
 }
 
 /**
@@ -127,7 +140,7 @@ export function createMeter(limit: Budget = {}, above?: Meter): Meter {
   // What the calls taken on have used, as far as each has said, and how many they are.
   let cost = 0, tokens = 0, calls = 0;
   // The same, of the calls that said which model served them, by that model.
-  const models = new Map<string, { calls: number; cost: number; tokens: number }>();
+  const models = new Map<string, UsageCount>();
 
   /** A cap on what calls use that has been reached. */
   const used = (): string | undefined => {

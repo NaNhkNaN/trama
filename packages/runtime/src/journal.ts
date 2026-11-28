@@ -11,9 +11,9 @@
 // journal says what had happened by the time of its last line: a run that died
 // has no "end", and a call nobody was left to answer has no "result".
 //
-// It records. Nothing reads it back to change what a run does.
+// A live run only appends here; `journal-view.ts` and `replay.ts` read it back.
 
-import { closeSync, constants, fstatSync, openSync, readSync, readdirSync, renameSync, rmSync, writeSync } from "fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeSync } from "fs";
 import { createHash, randomBytes } from "crypto";
 import { join } from "path";
 import { guardPath, identityIn, identityOf, makeDirsIn, realRootOf } from "./path-guard.js";
@@ -49,6 +49,26 @@ const EXT = ".jsonl";
 export const journalIn = (dir: string, run: string) => join(dir, `${run}${EXT}`);
 /** The run a file of a journal directory is named for: none, where it is not named as a journal is. */
 const runNamed = (name: string): string => (name.endsWith(EXT) ? name.slice(0, -EXT.length) : "");
+
+/** One JSONL record from a journal file. */
+export type JournalRecord = { kind: string; at: number } & Record<string, any>;
+
+/**
+ * Read the JSON object records of a journal file as far as it goes. A line
+ * that is not a whole JSON object — the last line if the runner died writing
+ * it — is skipped.
+ */
+export function readJournalRecords(path: string): JournalRecord[] {
+  const records: JournalRecord[] = [];
+  for (const line of readFileSync(path, "utf-8").split("\n")) {
+    if (!line) continue;
+    try {
+      const record: unknown = JSON.parse(line);
+      if (isJsonObject(record)) records.push(record as JournalRecord);
+    } catch { /* not a whole record */ }
+  }
+  return records;
+}
 
 /** How a journal begins: the record of its run, which names the run and the process that writes it. */
 const FIRST_RECORD = /^\{"at":\d+,"kind":"run","v":\d+,"run":"([^"]+)","pid":(\d+)[,}]/;

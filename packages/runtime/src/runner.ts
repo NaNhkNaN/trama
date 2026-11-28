@@ -1,13 +1,9 @@
 import { spawn } from "child_process";
 import {
   readFileSync, writeFileSync,
-  readdirSync, mkdirSync, existsSync, statSync,
-  symlinkSync, rmSync, readlinkSync,
-  mkdtempSync, openSync, closeSync, chmodSync,
-  accessSync, constants,
+  statSync, rmSync, openSync, closeSync,
 } from "fs";
-import { basename, join, dirname, relative, resolve } from "path";
-import { tmpdir } from "os";
+import { join, dirname, relative, resolve } from "path";
 import { createHash, randomBytes } from "crypto";
 import type { OutsideAgent, ShellResult } from "./types.js";
 import type { Beyond, Check, MakeRequest, RunOptions, ProgramResult, ReplayAllResult, ReplayOptions, ReplayResult, RolledBack, VersionMade } from "./runner-types.js";
@@ -15,23 +11,30 @@ import { readProjectMeta } from "./meta.js";
 import { describeProject, describeProjects, fitted, withHeld, type Held } from "./contract.js";
 import { createReplay, readRecording, runsToReplay, saysTheSame, type Recording, type Replay } from "./replay.js";
 import { onAbort, rejectOnAbort, throwIfAborted } from "./abort.js";
-import { checkedBudget, createMeter, type Budget, type Meter } from "./budget.js";
+import { checkedBudget, createMeter, usageSince, type Budget, type Meter, type UsageCount } from "./budget.js";
 import { LATEST_LOG_PATH, appendLogEntry, createContext } from "./context.js";
 import { createAgent } from "./agent.js";
 import { createTools } from "./tools.js";
 import { createWorkspace, type WorkspaceWithAgents } from "./workspace.js";
-import { guardPath, identityOf, projectAt, realRootOf, sameProjectAs, wayTo } from "./path-guard.js";
-import { ITSELF, copyTree, differences, entryAt, pathAsListed, readTree, thingOf, type Thing, type Tree } from "./tree.js";
-import { mergeTree, type Unmerged } from "./merge.js";
-import { stageFile, stageFileInProject, type StagedFile } from "./replace-file.js";
+import { guardPath, identityOf, projectAt, realRootOf, sameProjectAs } from "./path-guard.js";
+import { ITSELF, differences, entryAt, readTree, type Thing } from "./tree.js";
+import { mergeTree } from "./merge.js";
+import { stageFile } from "./replace-file.js";
 import { checkedEnv, createAllowance, superviseChild, type ChildExit } from "./child-process.js";
-import { removeTempDir, removeWithThisProcess, requireWatchdog, stopGroups, stopWithThisProcess } from "./stopping.js";
+import { requireWatchdog, stopGroups, stopWithThisProcess } from "./stopping.js";
 import { createIPCServer, listen, closeServer } from "./ipc-server.js";
-import { journalEntriesOf, openJournal, type Journal } from "./journal.js";
+import { openJournal, type Journal } from "./journal.js";
 import { messageOf } from "./errors.js";
-import { checkedRepairAttempts, checkedTimeout, ensureProjectScaffold, loadProjectConfig, loadState, namesAPath, ownProgram, OWN_FIXER, projectNamed, saveState } from "./project.js";
+import { canonicalJson } from "./serializable.js";
+import { checkedRepairAttempts, checkedTimeout, ensureProjectScaffold, loadProjectConfig, loadState, ownProgram, OWN_FIXER, requireProject, resolveRoleProject, saveState } from "./project.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
-import { copyToHistory, heldNow, heldOfVersion, noteRun, programHashOf, readHistory, recordAsFound, recordVersion, textIsOf, textOfVersion, versionWith, versionsOf } from "./history.js";
+import { contractForVersion, copyToHistory, noteRun, programHashOf, readHistory, recordAsFound, textOfVersion, versionWith } from "./history.js";
+import {
+  besideTheProgram, copyProjectWith, fixIn, inDirOfCopy, META_PUT_BACK, programIn, programParts,
+  putProgram, stageProgram, stageProject, strandedBeside, whyNotReplaceable, withTempDir, writtenFrom,
+  type Staged,
+} from "./staging.js";
+export { installValidatedProgram, rollbackTo } from "./staging.js";
 
 /**
  * tsx lets node run program.ts. Resolved through the module system, so any
@@ -63,247 +66,6 @@ export const RUNTIME_TYPES = [
     "export declare function stripCodeFences(reply: string): string;",
   ].join("\n"),
 ].join("\n\n");
-
-// --- Staging: run against a copy, merge back what worked (see tree.ts) ---
-
-/** Run fn in a temp directory, clean up afterwards regardless of outcome — including this process being stopped. */
-export async function withTempDir<T>(prefix: string, fn: (dir: string) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  const settled = removeWithThisProcess(dir);
-  try {
-    return await fn(dir);
-  } finally {
-    removeTempDir(dir);
-    settled();
-  }
-}
-
-/**
- * Do something in a directory of a copy that may be closed to it: a copy is
- * the runner's to open. The directory is left allowing what it allowed.
- */
-function inDirOfCopy<T>(dir: string, what: () => T): T {
-  const allows = statSync(dir).mode;
-  if ((allows & 0o700) === 0o700) return what();
-  chmodSync(dir, (allows & 0o7777) | 0o700);
-  try {
-    return what();
-  } finally {
-    chmodSync(dir, allows & 0o7777);
-  }
-}
-
-/** The directory a file at `place` is made in — or, if that is still to be made, the one it is made in. */
-function whereMade(place: string): string {
-  let dir = dirname(place);
-  while (!existsSync(dir)) dir = dirname(dir);
-  return dir;
-}
-
-/**
- * Put a program where a copy of a project has its program.ts — whatever the
- * directory it goes in allows: a copy is where programs are tried and
- * replaced. The new file allows what `mode` says or, where that is not said,
- * what the one it takes the place of allows — and its owner to replace it.
- * Throws where a directory is in the place of the program: `root` is the
- * project the copy is of, for saying so.
- */
-function putProgram(copyDir: string, root: string, program: string, mode?: number): void {
-  const place = guardPath(copyDir, "program.ts");
-  const had = statSync(place, { throwIfNoEntry: false });
-  if (had?.isDirectory()) throw new Error(`No program can be tried in a copy of ${root}: its program.ts is a directory.`);
-  inDirOfCopy(whereMade(place), () => stageFile(copyDir, "program.ts", program, mode ?? (had && (had.mode | 0o200))).commit());
-}
-
-/** What is said where a copy's meta.json had been changed by whoever worked in it (see `metaHeld`). */
-export const META_PUT_BACK = "[trama] meta.json was changed in the copy that was worked in: it is put back as it was, and nothing of that is kept — what a project says of itself is not for whoever writes or fixes its program to change.";
-
-/**
- * What a project says of itself — its meta.json: what it is for, what a run
- * of it takes and gives, who checks it — is the project's, and not for
- * whoever writes or fixes its program to change. Such a one works in a copy
- * of the project, with tools; the program it answers with is then tried in
- * that copy, and what it did there is kept with a program that works. So
- * the copy's meta.json is held here as the copy was made: the function
- * returned puts it back as it was — the name, and what is read by it — and
- * says whether it had been changed. Asked before a program is tried in the
- * copy, the program is held to what the project says and not to what its
- * writer made of that; and nothing of it is left to be kept.
- */
-function metaHeld(copy: string): { read(): string | null; putBack(): boolean; hold(text: string): void } {
-  const root = realRootOf(copy), name = join(root, "meta.json");
-  const read = (): Buffer | null => { try { return readFileSync(guardPath(copy, "meta.json")); } catch { return null; } };
-  const nameWas = entryAt(name);
-  let was = read();
-  let allowed: number | undefined;
-  try { allowed = statSync(guardPath(copy, "meta.json"), { throwIfNoEntry: false })?.mode; } catch { /* (None that can be asked.) */ }
-  const sameName = (): boolean => {
-    const nameIs = entryAt(name);
-    return nameIs?.kind === nameWas?.kind && (nameIs?.kind !== "link" || (nameWas?.kind === "link" && nameWas.text === nameIs.text));
-  };
-  /** Have the name be what it was, and what is read by it be `was`. */
-  const put = (): void => inDirOfCopy(root, () => {
-    if (!sameName()) {
-      rmSync(name, { recursive: true, force: true });
-      if (nameWas?.kind === "link") symlinkSync(nameWas.text, name);
-    }
-    if (was === null) return;
-    // (A new file in the place of whatever is there: one that is there may allow no writing, and is not written through.)
-    const place = guardPath(copy, "meta.json");
-    const text = was;
-    inDirOfCopy(whereMade(place), () => {
-      rmSync(place, { recursive: true, force: true });
-      writeFileSync(place, text, { flag: "wx", mode: (allowed ?? 0o644) & 0o7777 });
-    });
-  });
-  return {
-    read: () => read()?.toString("utf-8") ?? null,
-    putBack() {
-      const now = sameName() ? read() : null;
-      if (sameName() && (was === null ? now === null : now !== null && now.equals(was))) return false;
-      put();
-      return true;
-    },
-    // (The project's own has been made this — at its making, see `Prepared.says` — and the copy's is from here on held as this.)
-    hold(text) {
-      was = Buffer.from(text);
-      put();
-    },
-  };
-}
-
-/**
- * All that makes a directory's program.ts lead to its program, as the
- * directory stands: the name, each link and each directory on the way, the
- * file — each by what it is (see Entry), which is asked of the place,
- * whatever its directory lists or allows.
- */
-const programParts = (dir: string): Thing[] => wayTo(dir, "program.ts").flatMap((place) => thingOf(entryAt(place)) ?? []);
-
-/**
- * Have what is beside a project be beside a copy of it: for each name in the
- * directory the project is in, a link of that name, to it, in the directory
- * the copy is in. So ".." leads from the copy to what it leads to from the
- * project — a file beside it that its program reads, a module it imports
- * from there, a project beside it that it runs.
- *
- * What is come to that way is the real thing, not a copy: what is done to it
- * is done. (So is what it comes to in turn — and from a directory beside the
- * project, ".." is the directory the project is in: by its name from there,
- * the project itself, and not the copy.) One step up is all there is: what
- * the directory the project is in is itself beside is not beside the copy.
- * And it is as much as can be found out: a directory that may not be listed
- * has nothing told of it, and a name the copy's own directory will not have
- * beside the copy is left out — the project's own, which is the copy's
- * there, before any.
- *
- * Returns the names put there, and the directory they are names in. A name
- * is not the thing: one that is made beside the copy, or taken away there,
- * is made or taken away in a directory that goes with the copy, and not
- * beside the project (see strandedBeside).
- */
-interface Beside { among: string; names: string[] }
-function standAmong(root: string, privateDir: string): Beside {
-  const among = dirname(root);
-  let names: string[];
-  try {
-    names = readdirSync(among);
-  } catch {
-    return { among, names: [] };
-  }
-  const put = names.filter((name) => {
-    const beside = join(among, name);
-    // (Not the directory all this is made in, where that is beside the project: it would stand beside itself.)
-    if (beside === privateDir) return false;
-    try {
-      symlinkSync(beside, join(privateDir, name));
-      return true;
-    } catch {
-      return false;
-    }
-  });
-  return { among, names: put };
-}
-
-/**
- * What was done beside a copy that is not thereby done beside its project:
- * each name made there, and each of those put there (see standAmong) that is
- * gone, or is something else now — another link among them. Told as what did
- * not arrive is told: the path — from the project — and why.
- */
-function strandedBeside(copy: string, beside: Beside): Unmerged[] {
-  const dir = dirname(realRootOf(copy));
-  const put = new Set(beside.names);
-  const stranded: Unmerged[] = [];
-  /** Whether a name put there is still the link that was put there. */
-  const asPut = (name: string): boolean => {
-    try {
-      return readlinkSync(join(dir, name)) === join(beside.among, name);
-    } catch {
-      return false;
-    }
-  };
-  try {
-    for (const name of readdirSync(dir)) {
-      if (name === basename(copy) || put.has(name)) continue;
-      stranded.push({ path: `../${name}`, why: "it was made beside the copy that was worked in, and goes with it: beside the project there is no such thing" });
-    }
-    for (const name of beside.names) {
-      if (asPut(name)) continue;
-      stranded.push({ path: `../${name}`, why: "it was removed, or something else put there, beside the copy that was worked in: beside the project it is as it was" });
-    }
-  } catch { /* what cannot be looked at has nothing told of it */ }
-  return stranded.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-}
-
-/**
- * Make, in `privateDir`, a copy of a project — to try a program in, or for an
- * agent to look at and work in: what the project is and holds (see copyTree),
- * with `program` as its program.ts where one is given. Returns where the
- * copy is, what the project was when it was copied, and the names put beside
- * the copy for what is beside the project.
- *
- * The copy allows what the project allows, to everybody: so it is made in a
- * directory that is this runner's alone, and is nobody else's to come to. It
- * has the project's name there, and what is beside the project beside it (see
- * standAmong) — nothing else is to be in that directory. Where what is
- * copied is itself a copy of a project — as where a candidate is validated
- * in the project as an agent prepared it — `among` names the project: what
- * is beside the copy is what is beside that, and nothing an agent made
- * beside its own.
- *
- * The project's journals are not carried over: they are the record of its
- * runs, not part of what a run works on, and a copy is where a run is tried.
- *
- * In everything else the copy is as the project is, so that what a program
- * can do in the one it can do in the other: what a run did in a copy is
- * merged back into the project, and must not have been possible only there.
- * The one exception is the program: the one to be tried, in the place of
- * the project's. It allows what the project's allows — and its owner to
- * replace it — and is put there whatever the directory it goes in allows:
- * a copy is where programs are tried and replaced, and whether the project's
- * own may be is said of the project, where one is to take its place (see
- * whyNotReplaceable). A project with a directory where its program should be
- * has no place for one, and is not copied to try one in.
- */
-function copyProjectWith(projectDir: string, privateDir: string, program?: string, among = projectDir): { copy: string; held: Tree; beside: Beside } {
-  const root = projectAt(projectDir);
-  const itsOwn = realRootOf(privateDir);
-  const copyDir = join(itsOwn, basename(root) || "project");
-  mkdirSync(copyDir);
-  const beside = standAmong(projectAt(among), itsOwn);
-  const journals = journalEntriesOf(root);
-  const theCopy = identityOf(copyDir);
-  const held = copyTree(root, copyDir, (at, entry) => {
-    if (entry.kind === "other") return false;
-    if (entry.id === theCopy) {
-      throw new Error(`A copy of ${root} cannot be made inside it, at ${at}. (Is the temp directory in the project?)`);
-    }
-    return journals.has(entry.id);
-  });
-  if (program !== undefined) putProgram(copyDir, root, program);
-  return { copy: copyDir, held, beside };
-}
 
 // --- Single program execution ---
 
@@ -559,9 +321,9 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
     if (!workspace) workspaces.set(dir, workspace = createWorkspace(dir, runEnded.signal, () => tools));
     return workspace;
   };
-  // The workspace of the session this run is part of, if it is part of one.
+  // The workspace this run was given, if any.
   // (In a replay it is not come to: nothing of a workspace is carried out, and none is made where there was none.)
-  const sessionWorkspace = workspaceDir && !options.replaying ? workspaceAt(workspaceDir) : null;
+  const runWorkspace = workspaceDir && !options.replaying ? workspaceAt(workspaceDir) : null;
   const tools = createTools(projectDir, runEnded.signal, options.env, options.agents);
   // As far as a validation goes: the program asks its runner for what would be real — a run, a project
   // made. The call is left unanswered — an answer would only send the program on to do more — until
@@ -583,7 +345,7 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
     // (Its agent works in the project — or, where a call says so, in the workspace the run was given.)
     agent: createAgent(backend, projectDir, runEnded.signal, workspaceDir ? resolve(workspaceDir) : undefined),
     tools,
-    workspace: sessionWorkspace,
+    workspace: runWorkspace,
     workspaceAt,
     journal,
     replaying: options.replaying,
@@ -775,74 +537,6 @@ interface Execution {
  */
 class NoFix extends Error {}
 
-/**
- * A question to ask of a copy an agent has worked in: whether what is at its
- * path is still the directory that was read (`was`). An agent can move its
- * copy away and leave a link there, or nothing: what is done next is done in
- * the copy, not in what a link leads to, nor in a directory made anew.
- */
-const sameCopyAs = (copy: string, was: Tree) => (): void => {
-  const there = entryAt(copy), itself = was.get(ITSELF);
-  if (!(there?.kind === "dir" && itself?.kind === "dir" && there.id === itself.id)) {
-    throw new Error("the copy that was worked in is no longer where it was made: it was moved away, or something else put in its place");
-  }
-};
-
-/** A copy of a project that a fix is asked for in, and then tried in. */
-interface Staged {
-  /** Where the copy is. */
-  copy: string;
-  /** What the project held when it was copied: what its places are compared with when what was done in the copy is merged in. */
-  held: Tree;
-  /** The names put beside the copy, for what is beside the project (see standAmong). */
-  beside: Beside;
-  /** Throws if what is at the copy's path is no longer the copy: moved away, say, with a link left in its place. */
-  intact(): void;
-  /** Puts the copy's meta.json back as it was when the copy was made, and says whether it had been changed (see `metaHeld`). */
-  own(): boolean;
-  /** The copy as it was before anything was done in it. What differs from this afterwards is what was done: by the agent, and by the run of its fix. */
-  before: Tree;
-  /**
-   * The program as the copy had it then: all that made program.ts lead to it
-   * (see programParts), the place it led to — which is the place of the
-   * project's program in the project — as it is and as the copy listed it,
-   * and what the file allowed.
-   */
-  program: { parts: Thing[]; place: string; listed: string | undefined; allowed: number };
-  /** The program that is to be tried, as the copy has it when the trial begins (see fixIn). */
-  fix: FixInPlace;
-  /** The paths, beside the program's own place, at which the copy is other than it was once the agent has worked in it and its fix is in place. */
-  changed?: string[];
-}
-
-/**
- * A program in the copy it is to be tried in: where the copy really is, the
- * name its directory lists for program.ts, what the file allows, and all
- * that makes program.ts lead to it (see programParts).
- */
-interface FixInPlace { root: string; name: string; allowed: number; parts: Thing[] }
-function fixIn(copy: string): FixInPlace {
-  const root = realRootOf(copy);
-  return {
-    root,
-    name: pathAsListed(copy, join(root, "program.ts")) ?? "program.ts",
-    allowed: statSync(guardPath(copy, "program.ts")).mode,
-    parts: programParts(copy),
-  };
-}
-
-/** Make a copy of a project to ask for a fix in, or to try one in: with `program` as its program. */
-function stageProject(projectDir: string, privateDir: string, program: string): Staged {
-  const { copy, held, beside } = copyProjectWith(projectDir, privateDir, program);
-  const place = guardPath(copy, "program.ts");
-  const before = readTree(copy);
-  const fix = fixIn(copy);
-  return {
-    copy, held, beside, before, intact: sameCopyAs(copy, before), own: metaHeld(copy).putBack, fix,
-    program: { parts: fix.parts, place, listed: pathAsListed(copy, place), allowed: fix.allowed },
-  };
-}
-
 /** How many of the paths an agent changed are written down, or shown. */
 const MAX_PATHS_NOTED = 200;
 const MAX_PATHS_SHOWN = 10;
@@ -882,10 +576,9 @@ async function requestRepair(
   // it was asked.
   let fixer = options.repairWith;
   const before = options.meter?.counted();
-  const usedByAProject = (): { by?: string; used?: { calls: number; tokens: number; cost: number } } => {
-    const now = before && options.meter?.counted();
-    return before && now && fixer !== undefined ? { by: fixer, used: { calls: now.calls - before.calls, tokens: now.tokens - before.tokens, cost: now.cost - before.cost } } : {};
-  };
+  const usedByAProject = (): { by?: string; used?: UsageCount } => (
+    before && options.meter && fixer !== undefined ? { by: fixer, used: usageSince(options.meter, before) } : {}
+  );
   const timedOut = new AbortController();
   const limit = createAllowance(options.timeout);
   const signal = options.signal ? AbortSignal.any([timedOut.signal, options.signal]) : timedOut.signal;
@@ -958,12 +651,12 @@ async function fixedBy(
     throw new Error("A project is not asked to fix itself: repairWith names the project that failed.");
   }
   const { journal } = options;
-  const result = await runProgram({
-    projectDir: project,
+  const ended = await runRoleProgram({
+    project,
+    purpose: "fix",
     workspaceDir: asked.copy,
-    maxRepairAttempts: 0,
     timeout: options.timeout,
-    label: options.label ? `${options.label}: fix` : "fix",
+    parentLabel: options.label,
     env: options.env,
     signal,
     args: { program: asked.programSource, error: asked.error, journal: journal.path, kept: asked.kept, types: RUNTIME_TYPES },
@@ -972,12 +665,8 @@ async function fixedBy(
     parent: { run: journal.run, journal: journal.path },
     started: (run, path) => { if (run) journal.note("child", { run, journal: path, purpose: "fix" }); },
     above: options.meter,
-    purpose: "fix",
   });
-  if (result.status !== "done") {
-    throw new Error(`The project asked for the fix ${result.status === "failed" ? "failed" : "did not end its work"}: ${result.reason ?? result.status}`);
-  }
-  const { program, unfixable } = (result.result ?? {}) as { program?: unknown; unfixable?: unknown };
+  const { program, unfixable } = (ended ?? {}) as { program?: unknown; unfixable?: unknown };
   if (typeof unfixable === "string" && program === undefined) throw new NoFix(unfixable.trim() || "no reason was given");
   if (typeof program !== "string") {
     throw new Error("The project asked for the fix answered with no program: its result is to be { program }, the whole of the fixed program — or { unfixable }, why there is no fix.");
@@ -1250,7 +939,7 @@ export async function validateProgram(
     /** The project a fix of the candidate is asked of: the one the configuration names — else the runtime's own fixer. With the count it is made under. */
     repairWith?: string; meter?: Meter;
     /** Who wrote the candidate — the project that was asked — and what that took: said on the validation's record, with which run of that project's it was (`what`: a project's first program, or its next). */
-    writtenBy?: { by: string; used: { calls: number; tokens: number; cost: number }; run?: string; journal?: string; what?: "create" | "update" };
+    writtenBy?: { by: string; used: UsageCount; run?: string; journal?: string; what?: "create" | "update" };
     /**
      * The project's meta.json as it is to be with the candidate, where
      * whoever asked for it says what the project is to take and give from
@@ -1331,7 +1020,7 @@ export async function validateProgram(
  */
 function checkerOf(options: RunOptions): string | undefined {
   const { projectDir } = options;
-  if (options.checkWith != null) return checkerAt(projectDir, projectNamed(options.checkWith));
+  if (options.checkWith != null) return checkerAt(projectDir, options.checkWith);
   const named: unknown = readProjectMeta(projectDir).checkWith;
   return named == null ? undefined : standingChecker(projectDir, named);
 }
@@ -1346,11 +1035,11 @@ export function standingChecker(projectDir: string, named: unknown): string {
     throw new Error(`Malformed meta.json in ${projectDir} — "checkWith" is to name a project: by a path, or by its name among the user's projects.`);
   }
   // (A path the project says is said from where the project is: not from wherever its runner happens to be.)
-  return checkerAt(projectDir, namesAPath(named) && !named.startsWith("~") ? resolve(projectAt(projectDir), named) : projectNamed(named));
+  return checkerAt(projectDir, named, projectAt(projectDir));
 }
 
-function checkerAt(projectDir: string, checker: string): string {
-  if (!existsSync(join(checker, "meta.json"))) throw new Error(`checkWith names no project: there is none at ${checker}`);
+function checkerAt(projectDir: string, named: string, baseDir?: string): string {
+  const checker = resolveRoleProject("checkWith", named, { baseDir });
   if (realRootOf(checker) === realRootOf(projectDir)) throw new Error("A project is not asked to check itself: checkWith names the project that is run.");
   return checker;
 }
@@ -1403,20 +1092,20 @@ async function checkedBy(
     found = await withTempDir("trama-check-", async (privateDir) => {
       // (A copy, and its own: what the checker does there — tests put in, a build — is thrown away with it.)
       const { copy } = copyProjectWith(projectDir, privateDir);
-      const ended = await runProgram({
-        projectDir: checker,
+      // What the run was started with, as its program had it: the project's own arguments under the run's.
+      // And where it worked, where that was not its project: a run that had a workspace left its work there, and the
+      // copy the checker has is of the project. (The place itself, as the run's record is: a checker that would change
+      // something there makes a copy of its own.)
+      // And what the run had used of a model when its check began, by the runner's own count — the one a budget is
+      // held by: a record may be cut short, or not kept at all, and what the check itself uses is no part of the work.
+      const ended = await runRoleProgram({
+        project: checker,
+        purpose: "check",
         workspaceDir: copy,
-        maxRepairAttempts: 0,
         timeout: run.timeout,
-        label: run.label ? `${run.label}: check` : "check",
+        parentLabel: run.label,
         env: run.env,
         signal,
-        // What the run was started with, as its program had it: the project's own arguments under the run's.
-        // And where it worked, where that was not its project: a run that had a workspace left its work there, and the
-        // copy the checker has is of the project. (The place itself, as the run's record is: a checker that would change
-        // something there makes a copy of its own.)
-        // And what the run had used of a model when its check began, by the runner's own count — the one a budget is
-        // held by: a record may be cut short, or not kept at all, and what the check itself uses is no part of the work.
         args: {
           result: result.result, args: argumentsOf(projectDir, run.args, run.says), journal: journal.path, run: journal.run,
           used: { calls: before.calls, tokens: before.tokens, cost: before.cost },
@@ -1427,20 +1116,15 @@ async function checkedBy(
         parent: { run: journal.run, journal: journal.path },
         started: (started, path) => { if (started) journal.note("child", { run: started, journal: path, purpose: "check" }); },
         above: run.meter,
-        purpose: "check",
       });
-      if (ended.status !== "done") {
-        throw new Error(`The project asked for the check ${ended.status === "failed" ? "failed" : "did not end its work"}: ${ended.reason ?? ended.status}`);
-      }
-      return verdictOf(ended.result);
+      return verdictOf(ended);
     });
   } catch (err) {
     found = { error: signal?.aborted ? STOPPED_CHECK : messageOf(err) };
   }
   // What the checker asked of a model is counted in this run's count, and is on record in the checker's own
   // journal: it is said here too, with the check, as what a project asked for a fix used is said with the fix.
-  const now = run.meter.counted();
-  const used = { calls: now.calls - before.calls, tokens: now.tokens - before.tokens, cost: now.cost - before.cost };
+  const used = usageSince(run.meter, before);
   journal.note("check", { ...by, ms: Math.round(performance.now() - began), ...(used.calls > 0 && { used }), ...found });
   const inALine = (text: string) => { const line = text.replace(/\s+/g, " ").trim(); return line.length > 200 ? `${line.slice(0, 200)}…` : line; };
   console.log(tagged(run.label, "error" in found
@@ -1470,7 +1154,7 @@ function noBackend(): Backend {
  * result.
  */
 export async function replayProgram(options: ReplayOptions): Promise<ReplayResult> {
-  toBeReplayed(options.projectDir);
+  requireProject(options.projectDir);
   return replayOf(readRecording(options.projectDir, options.run), options);
 }
 
@@ -1485,7 +1169,7 @@ export async function replayProgram(options: ReplayOptions): Promise<ReplayResul
  * Throws where the project has no run on record.
  */
 export async function replayAll(options: Omit<ReplayOptions, "run">): Promise<ReplayAllResult> {
-  toBeReplayed(options.projectDir);
+  requireProject(options.projectDir);
   const runs = runsToReplay(options.projectDir);
   if (runs.length === 0) throw new Error("No run of the project is on record: there is nothing to replay.");
   const each: ReplayAllResult["runs"] = [];
@@ -1506,13 +1190,6 @@ export async function replayAll(options: Omit<ReplayOptions, "run">): Promise<Re
 
 const STOPPED_REPLAY = "The replay was stopped before it finished.";
 
-/** A replay is of a project that is there. */
-function toBeReplayed(projectDir: string): void {
-  if (!existsSync(join(projectDir, "meta.json"))) {
-    throw new Error(`Project not found at ${projectDir}. Run \`trama list\` to see available projects.`);
-  }
-}
-
 /** Replay one recording of the project (see `replayProgram`). */
 async function replayOf(recording: Recording, options: Omit<ReplayOptions, "run">): Promise<ReplayResult> {
   const { projectDir } = options;
@@ -1530,8 +1207,7 @@ async function replayOf(recording: Recording, options: Omit<ReplayOptions, "run"
     let ofItsVersion: string | undefined, says: Held | undefined;
     if (recording.version !== undefined) {
       if (options.program === undefined) { try { ofItsVersion = textOfVersion(projectDir, recording.version); } catch { /* (Not to be had.) */ } }
-      const madeUnder = heldOfVersion(projectDir, recording.version);
-      if (madeUnder.held !== undefined && heldNow(projectDir)?.mark !== madeUnder.mark) says = madeUnder.held;
+      says = contractForVersion(projectDir, recording.version);
     }
     const { copy } = copyProjectWith(projectDir, privateDir, options.program ?? ofItsVersion);
     place.from = dirname(copy);
@@ -1581,298 +1257,6 @@ async function replayOf(recording: Recording, options: Omit<ReplayOptions, "run"
     sameEnd,
     same: !left && answered === recorded && other.length === 0 && sameEnd,
   };
-}
-
-/**
- * A copy of a project for the agent that writes its program to work in: to
- * look at what the program is to work with, and to make what the program
- * needs beside it — a package installed, a module, a file. `keep` carries
- * what the agent made there into the project, and returns what did not
- * arrive, with the paths it made or changed: it is for when the program has
- * been found to work in a copy of this one, and is in the project.
- *
- * The program is no part of that: it is what the agent answers with,
- * validated and installed as that, and what the agent left at program.ts —
- * the name, each link it led through, and the file it led to — stays in its
- * copy. So that the answer is validated where it will be installed, `ready`
- * has the name program.ts be, in the copy, what it was before the agent
- * worked: a link the agent put there is taken away, and one it took away is
- * put back. Where the way from the name is then still not what it was — a
- * link further along made to lead elsewhere, a directory on it replaced —
- * the copy is no place to validate the answer in, and `ready` says so.
- */
-export interface Prepared {
-  /** Where the copy is. */
-  copy: string;
-  /**
-   * Make the copy what a candidate can be validated in a copy of (see above).
-   * Throws if it cannot be: what is at the copy's path is no longer the copy
-   * (moved away, say, with a link left in its place), or program.ts does not
-   * lead there where it led.
-   */
-  ready(): void;
-  /**
-   * Put the copy's meta.json back as it was when the copy was made (see
-   * `metaHeld`), and say whether it had been changed: asked once whoever
-   * writes has worked, before anything is tried in the copy. Throws, as
-   * `ready` does, where what is at the copy's path is no longer the copy.
-   */
-  own(): boolean;
-  /**
-   * The copy's meta.json as whoever wrote left it — or null, where none can
-   * be read: at a project's making, what its writer says there of what the
-   * project takes and gives is the project's contract (see `createProject`).
-   * Asked before `own`. Throws where the copy is no longer the copy.
-   */
-  said(): string | null;
-  /** The project's meta.json has been made `text`: the copy's is made the same, and is held as that from here on. */
-  says(text: string): void;
-  keep(): { changed: string[]; unmerged: Unmerged[] };
-}
-
-export function prepareProject(projectDir: string, privateDir: string, program?: string): Prepared {
-  // (With `program`: the copy's program is that text — a version of the project's that is to be written from, which is not the program as it is.)
-  const { copy, held, beside } = copyProjectWith(projectDir, privateDir, program);
-  const before = readTree(copy);
-  const intact = sameCopyAs(copy, before);
-  const root = realRootOf(copy);
-  const name = join(root, "program.ts");
-  /** The paths of the copy that are its program's, as it stands: the name, and what it leads through and to — but for directories, which hold other things too. */
-  const programAt = (): string[] => [name, ...wayTo(copy, "program.ts")]
-    .flatMap((place) => (entryAt(place)?.kind === "dir" ? [] : pathAsListed(copy, place) ?? []));
-  /**
-   * The way from the name to the program, as it stands: each place on it, and
-   * what kind of thing is there — but that a file, or nothing yet, is all one:
-   * either is a place a program can be put. (What a link says is not asked:
-   * where it leads is the places that follow.)
-   */
-  const way = (): string => [name, ...wayTo(copy, "program.ts")].map((place) => {
-    const there = entryAt(place);
-    return `${relative(root, place)} ${there === undefined || there.kind === "file" ? "" : there.kind}`;
-  }).join("\n");
-  // What the name was, the way from it, and the program's places: before the agent worked, and as the agent left them.
-  const nameWas = entryAt(name);
-  const wayWas = way();
-  const places = programAt();
-  const meta = metaHeld(copy);
-  return {
-    copy,
-    // (Only in the copy itself: where it was moved away and something else put in its place, nothing is read or written
-    // there — and nothing of it is tried or kept either, see `ready`.)
-    own() {
-      intact();
-      return meta.putBack();
-    },
-    said() {
-      intact();
-      return meta.read();
-    },
-    says(text) {
-      intact();
-      meta.hold(text);
-    },
-    ready() {
-      intact();
-      places.push(...programAt());
-      const nameIs = entryAt(name);
-      const asItWas = nameIs?.kind === "link" ? nameWas?.kind === "link" && nameWas.text === nameIs.text : nameWas?.kind !== "link";
-      if (!asItWas) {
-        inDirOfCopy(root, () => {
-          rmSync(name, { force: true });
-          if (nameWas?.kind === "link") symlinkSync(nameWas.text, name);
-        });
-      }
-      if (way() !== wayWas) throw new Error("program.ts does not lead, in the copy that was worked in, where it led before: a program validated there would not be the program where it is installed");
-    },
-    keep() {
-      intact();
-      // (With what is closed opened for the reading: a copy was made of this one to validate in, but not of all
-      // of it — what is left out of a copy, a directory of journals, was not looked into.)
-      const after = readTree(copy, true);
-      // At the program's places — where they were, where the agent left them, and where they are now that the
-      // name is as it was (which a directory may list in other letters than it did) — the copy is taken to have
-      // been as it is: nothing was done there that is to arrive.
-      // And at meta.json, which is the project's (see `metaHeld`): whatever is there, nothing of it is to arrive.
-      const says = pathAsListed(copy, join(root, "meta.json"));
-      for (const path of [...places, ...programAt(), ...(says === undefined ? [] : [says])]) {
-        const there = after.get(path);
-        if (there) before.set(path, there);
-        else before.delete(path);
-      }
-      return { changed: differences(before, after), unmerged: [...mergeTree(copy, projectDir, before, held), ...strandedBeside(copy, beside)] };
-    },
-  };
-}
-
-/** A project's program text — null if it has none. Throws if what is in its place is no file. */
-function programIn(projectDir: string): string | null {
-  // (What the guard lets through is a file, a directory, or nothing yet: reading it waits on nothing.)
-  const place = guardPath(projectDir, "program.ts");
-  try {
-    return readFileSync(place, "utf-8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return null;
-    if (code === "EISDIR") throw new Error(`${place} is a directory, not a program.`);
-    throw err;
-  }
-}
-
-/**
- * Why a project's program cannot be given a successor — or null if it can.
- *
- * A program is replaced by a new file taking its place, which the system
- * allows whatever the old file's permissions say. So the old file is asked: a
- * program its owner has made read-only is not replaced. A directory in its
- * place is no program, and no file takes the place of one. And the new file
- * has to be made beside it, in a directory that is there or can be made.
- *
- * This is the rule stageProgram enforces. It is also asked before work whose
- * only use is a new program — an update, a repair — is begun.
- */
-export function whyNotReplaceable(projectDir: string): string | null {
-  // A program is a project's: where no project is, none is put.
-  let place: string;
-  let there: ReturnType<typeof statSync>;
-  try {
-    projectAt(projectDir);
-    place = guardPath(projectDir, "program.ts");
-    there = statSync(place, { throwIfNoEntry: false });
-  } catch (err) {
-    return `The program cannot be replaced: ${messageOf(err)}`;
-  }
-  const allows = (path: string, what: number) => {
-    try { accessSync(path, what); return true; } catch { return false; }
-  };
-  if (there?.isDirectory()) return `The program cannot be replaced: ${place} is a directory.`;
-  if (there && !allows(place, constants.W_OK)) return `The program cannot be replaced: ${place} is read-only.`;
-  const dir = whereMade(place);
-  if (!allows(dir, constants.W_OK | constants.X_OK)) return `The program cannot be replaced: nothing can be created in ${dir}.`;
-  return null;
-}
-
-/**
- * Get a program ready to become a project's program.ts: written beside the
- * one that is there, to take its place in one move — so program.ts is never
- * half a program, whatever happens in the middle of writing it.
- *
- * It is a new file that takes the place: the old one's permissions are carried
- * over, but not a second hard link to it, or its owner.
- */
-function stageProgram(projectDir: string, source: string): StagedFile {
-  const refusal = whyNotReplaceable(projectDir);
-  if (refusal) throw Object.assign(new Error(refusal), { code: "EACCES" });
-  return stageFileInProject(projectDir, "program.ts", source);
-}
-
-/**
- * Make a validated program the project's program.ts and record it as a new
- * version. A repair made while validating is not a version of its own — it is
- * noted in the history index only.
- */
-export function installValidatedProgram(
-  projectDir: string,
-  validated: { source: string; repairedError?: string },
-  reason: "create" | "update",
-  prompt: string,
-  /** The version an update was written from, where its caller knows: else it is the version the program is. */
-  parent?: number | null,
-  /**
-   * What the project is to take and give with this program, where whoever
-   * asked for the update says: its meta.json as it is then to be (`text`),
-   * and what of it a version is made under (`held`). The two are made the
-   * project's together, or neither is.
-   */
-  says?: { text: string; held: Held },
-): number {
-  // Three steps, ordered so that a failure at any of them leaves the project
-  // as it was: the new program is written beside the old one (nothing else is
-  // touched if even that cannot be done), the version is recorded, and only
-  // then does the new program take the old one's place — in one move, so
-  // program.ts is never half-written, and never a program that is not on record.
-  // What an update is written from: the version the program is, while it is still that — or no version, where it is on no record.
-  // (Where what the project takes and gives is to be replaced, the project as it is, is put on record first, where it
-  // is not: what it took and gave may have been written by hand, and nothing is lost by it.)
-  if (says) recordAsFound(projectDir);
-  // (By its text: what a program was written from is a program, whatever the project took and gave.)
-  const from = reason === "update" ? { parent: parent !== undefined ? parent : textIsOf(projectDir) ?? null } : {};
-  const program = stageProgram(projectDir, validated.source);
-  let unrecord = () => {}, meta: StagedFile | undefined, was: Buffer | undefined, replaced = false;
-  try {
-    if (says) {
-      was = readFileSync(guardPath(projectDir, "meta.json"));
-      meta = stageFileInProject(projectDir, "meta.json", says.text);
-    }
-    unrecord = recordVersion(projectDir, validated.source, reason, prompt, validated.repairedError
-      ? [{ reason: `${reason}-repair`, timestamp: new Date().toISOString(), error: validated.repairedError }]
-      : [], from, says?.held);
-    meta?.commit();
-    replaced = meta !== undefined;
-    program.commit();
-  } catch (err) {
-    unrecord();
-    program.discard();
-    // (What the project says is what it said, where its program is the one it was.)
-    if (replaced && was) { try { stageFileInProject(projectDir, "meta.json", was).commit(); } catch { /* (Not to be put back: said by what is thrown.) */ } } else meta?.discard();
-    throw err;
-  }
-  return (unrecord as { version?: number }).version!;
-}
-
-/**
- * Put a validated program on record as a version of the project, beside
- * the program: program.ts is not touched, and nothing else of the project
- * is. It is a version like any — it can be run by its number, and gone to
- * — that the program was never made. Returns its number.
- */
-export function keepBeside(
-  projectDir: string,
-  validated: { source: string; repairedError?: string },
-  detail: string | undefined,
-  parent: number | null,
-  /** What it was made under, where that is not what the project says: it is on record under that, and the project's is not touched. */
-  under?: Held,
-): number {
-  return recordVersion(projectDir, validated.source, "update", detail, validated.repairedError
-    ? [{ reason: "update-repair", timestamp: new Date().toISOString(), error: validated.repairedError }]
-    : [], { parent, aside: true }, under).version;
-}
-
-/**
- * The version a new one is written from, where it is to be kept beside the
- * program: the one that is named — which is to be there — or the program as
- * it is, put on record first where it is not (nothing is lost by it).
- */
-export function writtenFrom(projectDir: string, named?: number): number | null {
-  if (named === undefined) {
-    recordAsFound(projectDir);
-    return readHistory(projectDir).current ?? null;
-  }
-  if (typeof named !== "number" || !Number.isSafeInteger(named) || named < 1) throw new Error("A version is named by its number: 1 and up.");
-  if (!versionsOf(projectDir).some((one) => one.version === named)) {
-    throw new Error(`No version ${named} is in the history of ${projectDir}: \`trama history <name>\` shows those there are.`);
-  }
-  return named;
-}
-
-/**
- * The program of a run that is of a version: that version's text, in a file
- * of the run's own in the project's directory — where the project's program
- * is, so that what is beside the program is beside it: a module it imports
- * by a relative path, a file it reads by where its own is. (Started from its
- * file in the history, a version that had been found to work where the
- * program is could not be run.) The project's program is not touched, and
- * the file is taken away when the run is over: `remove`.
- */
-function besideTheProgram(projectDir: string, version: number): { entry: string; remove(): void } {
-  const entry = `.trama-run-${randomBytes(6).toString("hex")}.ts`;
-  const place = guardPath(projectDir, entry);
-  try {
-    writeFileSync(place, textOfVersion(projectDir, version), { flag: "wx" });
-  } catch (err) {
-    throw new Error(`Version ${version} could not be put beside the program of ${projectDir} to be run: ${messageOf(err)}`);
-  }
-  return { entry, remove: () => rmSync(place, { force: true }) };
 }
 
 // --- Core execution ---
@@ -1930,6 +1314,45 @@ interface AskedFor {
 }
 
 /**
+ * Run a policy project (fixer, checker, or writer) as a sub-run of the current
+ * operation: in a throwaway copy (`workspaceDir`), never auto-repaired, under
+ * the caller's budget, environment, and stop signal, and verified to finish as
+ * `"done"`.
+ */
+async function runRoleProgram(
+  role: {
+    project: string;
+    purpose: NonNullable<AskedFor["purpose"]>;
+    asking?: string;
+    workspaceDir: string;
+    args: Record<string, unknown>;
+    timeout?: number;
+    parentLabel?: string;
+    env?: Record<string, string>;
+    signal?: AbortSignal;
+    beforeFail?: () => void;
+  },
+  askedFor: Omit<AskedFor, "purpose">,
+): Promise<unknown> {
+  const result = await runProgram({
+    projectDir: role.project,
+    workspaceDir: role.workspaceDir,
+    maxRepairAttempts: 0,
+    ...(role.timeout !== undefined && { timeout: role.timeout }),
+    label: role.parentLabel ? `${role.parentLabel}: ${role.purpose}` : role.purpose,
+    env: role.env,
+    signal: role.signal,
+    args: role.args,
+  }, { ...askedFor, purpose: role.purpose });
+  if (result.status !== "done") {
+    role.beforeFail?.();
+    const asking = role.asking ?? role.purpose;
+    throw new Error(`The project asked for the ${asking} ${result.status === "failed" ? "failed" : "did not end its work"}: ${result.reason ?? result.status}`);
+  }
+  return result.result;
+}
+
+/**
  * Ask a project for a program: the one an update names to write it (see
  * `updateProject`'s `updateWith`), or the runtime's own writer: its program is run
  * with the copy of the project that is being updated as its workspace —
@@ -1966,31 +1389,30 @@ export async function writtenBy(
   what: "create" | "update" = "update",
 ): Promise<string> {
   const asking = what === "create" ? "program" : "update";
-  const result = await runProgram({
-    projectDir: writer,
+  const ended = await runRoleProgram({
+    project: writer,
+    purpose: what,
+    asking,
     workspaceDir: given.copy,
-    maxRepairAttempts: 0,
-    label: asked.label ? `${asked.label}: ${what}` : what,
+    parentLabel: asked.label,
     env: asked.env,
     signal: asked.signal,
     args: { prompt: given.prompt, ...(given.program !== undefined && { program: given.program }), kept: given.kept, types: RUNTIME_TYPES, copy: given.copy },
+    beforeFail: () => {
+      // Why, as the runner knows it first: whoever asked stopped it; or nothing more may be asked of a model under the
+      // count it was made under. Else it is the writer's own failure, in the words its run failed with.
+      throwIfAborted(asked.signal);
+      const spent = asked.meter.spent();
+      if (spent !== undefined) throw new Error(spent);
+    },
   }, {
     depth: asked.depth === undefined ? 0 : asked.depth + 1,
     parent: asked.parent,
     started: (run, path) => asked.writing?.(run, path),
     above: asked.meter,
-    purpose: what,
     ...(asked.spent && { spent: asked.spent }),
   });
-  if (result.status !== "done") {
-    // Why, as the runner knows it first: whoever asked stopped it; or nothing more may be asked of a model under the
-    // count it was made under. Else it is the writer's own failure, in the words its run failed with.
-    throwIfAborted(asked.signal);
-    const spent = asked.meter.spent();
-    if (spent !== undefined) throw new Error(spent);
-    throw new Error(`The project asked for the ${asking} ${result.status === "failed" ? "failed" : "did not end its work"}: ${result.reason ?? result.status}`);
-  }
-  const { program, unwritable } = (result.result ?? {}) as { program?: unknown; unwritable?: unknown };
+  const { program, unwritable } = (ended ?? {}) as { program?: unknown; unwritable?: unknown };
   if (typeof unwritable === "string" && program === undefined) {
     throw new Error(`It was said that there is none to be written: ${unwritable.trim() || "no reason was given"}`);
   }
@@ -2030,13 +1452,7 @@ export async function runProgram(options: RunOptions, askedFor?: AskedFor, makin
 
 async function runProject(options: RunOptions, depth: number, askedFor?: AskedFor, making?: Making): Promise<ProgramResult> {
   const { projectDir } = options;
-
-  if (!existsSync(join(projectDir, "meta.json"))) {
-    throw new Error(
-      `Project not found at ${projectDir}. ` +
-      `Run \`trama list\` to see available projects.`
-    );
-  }
+  requireProject(projectDir);
 
   const config = loadProjectConfig(projectDir);
   const timeout = checkedTimeout(options.timeout ?? config.defaultTimeout);
@@ -2051,13 +1467,11 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   // fixer, a project among the user's (put there where it is not: see `ownProgram`). Found now, and not when the
   // program has failed — a run that could not have been fixed as it was to be is not begun, and what fixes a run is
   // known before the run can do anything. (Where no fix is to be asked for, nobody is looked for.)
-  const namedToFix = options.repairWith ?? config.repairWith;
   const repairWith = maxRepairAttempts <= 0 ? undefined
-    : namedToFix !== undefined ? projectNamed(namedToFix)
-    : ownProgram(OWN_FIXER, (line) => console.log(tagged(options.label, line)));
-  if (repairWith !== undefined && !existsSync(join(repairWith, "meta.json"))) {
-    throw new Error(`repairWith names no project: there is none at ${repairWith}`);
-  }
+    : resolveRoleProject("repairWith", options.repairWith ?? config.repairWith, {
+        own: OWN_FIXER,
+        say: (line) => console.log(tagged(options.label, line)),
+      });
   // Who checks the run, where it is checked: found now as well — a run that could not be checked as it was to be is not begun.
   const checkWith = askedFor?.purpose === "check" ? undefined : checkerOf(options);
   // What is out of the run's reach, by its runner: who checks it and who fixes it — and whatever was out of the
@@ -2071,8 +1485,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   // (What it was handed and does not take is left out, and said below — once the run has a record to say it on.)
   // (A run of a version is held to what that version was made under, where that is on record and is not what the
   // project says now: a version is a program and what it was written to.)
-  const madeUnder = ofVersion === undefined ? undefined : heldOfVersion(projectDir, ofVersion);
-  const says = madeUnder?.held !== undefined && heldNow(projectDir)?.mark !== madeUnder.mark ? madeUnder.held : undefined;
+  const says = ofVersion === undefined ? undefined : contractForVersion(projectDir, ofVersion);
   const { leftOut, takes } = fitted(projectDir, options.args, says && withHeld(readProjectMeta(projectDir), says));
   // Its own budget — the config's, for a run nobody's program asked for and that was given none — under the budgets above it.
   const budget = options.budget != null ? checkedBudget(options.budget) : askedFor ? undefined : config.budget;
@@ -2173,7 +1586,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     const version = ofVersion ?? (beganAs === undefined ? undefined : versionWith(projectDir, beganAs));
     const ended = ofVersion !== undefined || endedAs === undefined || endedAs === beganAs ? undefined : versionWith(projectDir, endedAs);
     const { calls, tokens, cost } = meter.counted();
-    const models = Object.fromEntries(Object.entries(meter.byModel()).map(([model, by]) => [model, { calls: by.calls, tokens: by.tokens, cost: by.cost }]));
+    const models = meter.byModel();
     const { check } = result;
     noteRun(projectDir, {
       ...(journal.run && { run: journal.run }),
@@ -2196,14 +1609,6 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   return result;
 }
 
-/**
- * The mark of what a run of a project is started with, where it is asked
- * for with these arguments: by it the runs on record that were started
- * with the same are found (`input`, on a run's line). It is of what the
- * program is given — the arguments asked with, laid over those the
- * project's own meta.json says: runs asked for with the same arguments are
- * runs of the same only while the project says the same.
- */
 /** What a run was asked with, for whoever checks it: what its program was given, held as the program had it, and what was left out of that beside it. */
 function argumentsOf(projectDir: string, args?: Record<string, unknown>, says?: Held): Record<string, unknown> {
   try {
@@ -2213,73 +1618,19 @@ function argumentsOf(projectDir: string, args?: Record<string, unknown>, says?: 
   }
 }
 
+/**
+ * The mark of what a run of a project is started with, where it is asked
+ * for with these arguments: by it the runs on record that were started
+ * with the same are found (`input`, on a run's line). It is of what the
+ * program is given — the arguments asked with, laid over those the
+ * project's own meta.json says: runs asked for with the same arguments are
+ * runs of the same only while the project says the same.
+ */
 export function inputMarkOf(projectDir: string, args?: Record<string, unknown>): string {
   return inputMark({ ...(readProjectMeta(projectDir).input.args ?? {}), ...args });
 }
 
 /** A mark of some arguments: the same for the same, in whatever order they were written. */
 function inputMark(args: Record<string, unknown> | undefined): string {
-  const ordered = (value: unknown): unknown => (Array.isArray(value) ? value.map(ordered)
-    : value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, held]) => [key, ordered(held)]))
-    : value);
-  return createHash("sha256").update(JSON.stringify(ordered(args ?? {})) ?? "").digest("hex").slice(0, 16);
-}
-
-/**
- * Go back to a version of a project's program: its text becomes program.ts
- * again, as a new version — so history only grows, and a rollback can be
- * gone back on as anything can. The program as it is now is put on record
- * first where it is not: nothing is lost by it.
- *
- * A version is a program and what the project took and gave when it was
- * made: where that is not what the project says now, it is put back with
- * the program (`contract: "back"`) — its meta.json's `parameters` and
- * `returns`, and nothing else of the file — so that the program is held to
- * what it was written to. Where it is on no record (a version from before
- * such texts were kept), the program alone is gone back to, and that is
- * said (`contract: "unknown"`).
- *
- * Nothing is run, and nothing validated: a rollback has no effect but the
- * program's text and what it is held to, and costs nothing. Nor is anything
- * else of the project touched — its state, its files. (So the old program
- * meets the project as it is now, which its next run will show.)
- */
-export function rollbackTo(projectDir: string, version: number): RolledBack {
-  if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) throw new Error("A version is named by its number: 1 and up.");
-  if (!existsSync(join(projectDir, "meta.json"))) {
-    throw new Error(`Project not found at ${projectDir}. Run \`trama list\` to see available projects.`);
-  }
-  const versions = versionsOf(projectDir);
-  if (!versions.some((one) => one.version === version)) {
-    throw new Error(`No version ${version} is in the history of ${projectDir}: \`trama history <name>\` shows those there are.`);
-  }
-  const text = textOfVersion(projectDir, version);
-  // What it was made under: put back with it, where that is not what the project says now and is on record.
-  const now = heldNow(projectDir), then = heldOfVersion(projectDir, version);
-  const other = now !== undefined && now.mark !== then.mark;
-  const back = other ? then.held : undefined;
-  // What is the project already is not gone back to.
-  if (programIn(projectDir) === text && back === undefined) return { unchanged: true, version: versionWith(projectDir, createHash("sha256").update(text).digest("hex")) ?? version };
-  // Asked before anything is put on record: where the program cannot be replaced, there is nothing to prepare for.
-  const refusal = whyNotReplaceable(projectDir);
-  if (refusal) throw new Error(refusal);
-  recordAsFound(projectDir);
-  const program = stageProgram(projectDir, text);
-  let recorded: (() => void) & { version?: number } = () => {}, meta: StagedFile | undefined, was: Buffer | undefined, replaced = false;
-  try {
-    if (back) {
-      was = readFileSync(guardPath(projectDir, "meta.json"));
-      meta = stageFileInProject(projectDir, "meta.json", JSON.stringify(withHeld(JSON.parse(was.toString("utf-8")) as Record<string, unknown>, back), null, 2));
-    }
-    recorded = recordVersion(projectDir, text, "rollback", undefined, [], { from: version }, back);
-    meta?.commit();
-    replaced = meta !== undefined;
-    program.commit();
-  } catch (err) {
-    recorded();
-    program.discard();
-    if (replaced && was) { try { stageFileInProject(projectDir, "meta.json", was).commit(); } catch { /* (Not to be put back: said by what is thrown.) */ } } else meta?.discard();
-    throw err;
-  }
-  return { version: recorded.version!, from: version, ...(other && { contract: back ? "back" as const : "unknown" as const }) };
+  return createHash("sha256").update(canonicalJson(args ?? {}) ?? "").digest("hex").slice(0, 16);
 }

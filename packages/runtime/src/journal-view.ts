@@ -3,29 +3,14 @@
 // This reads what journal.ts writes, and only to show it. A journal is read
 // as far as it goes — a run may still be writing it, or have died doing so.
 
-import { readFileSync } from "fs";
-import { JOURNAL_VERSION, journalDirOf, journalIn, runsIn, stillBeingWritten } from "./journal.js";
-import { isJsonObject } from "./serializable.js";
-
-type JournalRecord = { kind: string; at: number } & Record<string, any>;
+import { JOURNAL_VERSION, journalDirOf, journalIn, readJournalRecords, runsIn, stillBeingWritten, type JournalRecord } from "./journal.js";
 
 /**
- * The records of a journal file. A line that is not a whole record — the last
- * one, if the runner died writing it — is left out, and so is a file that
- * cannot be read at all.
+ * The records of a journal file. A file that cannot be read is shown as a run
+ * with nothing on record.
  */
 function readJournal(path: string): JournalRecord[] {
-  const records: JournalRecord[] = [];
-  let text = "";
-  try { text = readFileSync(path, "utf-8"); } catch { /* shown as a run with nothing on record */ }
-  for (const line of text.split("\n")) {
-    if (!line) continue;
-    try {
-      const record = JSON.parse(line);
-      if (isJsonObject(record)) records.push(record as JournalRecord);
-    } catch { /* not a whole record */ }
-  }
-  return records;
+  try { return readJournalRecords(path); } catch { return []; }
 }
 
 const oneLine = (value: unknown, max: number): string => {
@@ -33,7 +18,6 @@ const oneLine = (value: unknown, max: number): string => {
   return text.length > max ? text.slice(0, max - 1) + "…" : text;
 };
 
-/** The one field of a request that says most about it. */
 /**
  * The requests to a model on a record, each whole, by the position of its
  * call: a journal has of each what it adds to the one before (see
@@ -64,6 +48,7 @@ function lastSaid(messages: unknown[]): string {
   return text ? String(text.text) : parts.length > 0 ? `(${String(parts[0]?.type)})` : "";
 }
 
+/** The one field of a request that says most about it. */
 function gist(request: Record<string, unknown> | undefined): string {
   // A run that was asked for is best known by the name it was given.
   if (typeof request?.label === "string") return oneLine(`${request.label}  (${request.projectDir})`, 60);
@@ -78,7 +63,7 @@ function gist(request: Record<string, unknown> | undefined): string {
 }
 
 /** What reports of usage — `usage` records, or what a backend said — add up to, in a few words: and nothing where there are none. */
-export function spentIn(usage: object[]): string {
+function spentIn(usage: object[]): string {
   if (usage.length === 0) return "";
   const sum = (field: string) => usage.reduce((total, record) => total + (Number((record as Record<string, unknown>)[field]) || 0), 0);
   return `${sum("input") + sum("output") + sum("cacheRead") + sum("cacheWrite")} tokens  $${sum("cost").toFixed(4)}`;
@@ -119,14 +104,14 @@ function saidUsed(records: JournalRecord[], ofOneCall = false): string {
     : [`${tokens} tokens`, ...money].join(", ");
 }
 
+/** What a project asked for a fix used (see the `fix` record), as a report of usage is added up: its tokens are not told apart there. */
+const asUsage = (used: { tokens?: number; cost?: number }) => ({ input: used.tokens ?? 0, cost: used.cost ?? 0 });
+
 /**
  * What a run used, as far as its journal says. That is all of it (`inAll`
  * says so) unless the journal filled up: then it is what is on record, be
  * that nothing, and is said to be.
  */
-/** What a project asked for a fix used (see the `fix` record), as a report of usage is added up: its tokens are not told apart there. */
-const asUsage = (used: { tokens?: number; cost?: number }) => ({ input: used.tokens ?? 0, cost: used.cost ?? 0 });
-
 function spentInAll(records: JournalRecord[], inAll = ""): string {
   // (A fix is part of the run it is for, whoever made it: what a project used for one is counted with the rest.)
   // (And so is a check: what a project asked for one used is counted with the rest.)
