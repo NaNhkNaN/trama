@@ -18,6 +18,7 @@ import { stageFileInProject, stagedNameFor } from "./replace-file.js";
 import { readProjectMeta } from "./meta.js";
 import { describeJson, isJsonObject } from "./serializable.js";
 import { messageOf } from "./errors.js";
+import { notInARun } from "./bridge-client.js";
 
 // --- Locating the runtime itself ---
 
@@ -291,8 +292,11 @@ const ROLES = ["repairWith", "updateWith", "createWith"] as const;
  * where it is an object (an agent, or `agents` or `budget` whole). Written
  * only where what it then comes to is a configuration; and who writes or
  * fixes is to be a project that is there. What else the file says is kept.
+ * From outside a run: in one it is refused (see `notInARun`).
  */
 export function setConfig(key: string, text?: string): void {
+  // (Who writes, who fixes, what a run may use, what an agent from outside is started by: the user's, and no run's to set.)
+  notInARun("what is yours to set (trama config)");
   const [top, part, ...more] = key.split(".");
   if (!HOLDS.includes(top)) throw new Error(`The configuration has no ${JSON.stringify(top)}: it holds ${HOLDS.join(", ")}.`);
   if (more.length > 0 || part === "" || (part !== undefined && top !== "agents" && top !== "budget")) {

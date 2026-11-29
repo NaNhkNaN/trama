@@ -23,6 +23,7 @@ import { stageFile } from "./replace-file.js";
 import { checkedEnv, createAllowance, superviseChild, type ChildExit } from "./child-process.js";
 import { requireWatchdog, stopGroups, stopWithThisProcess } from "./stopping.js";
 import { createIPCServer, listen, closeServer } from "./ipc-server.js";
+import { RUNNER_FILE_VERSION } from "./bridge-client.js";
 import { openJournal, type Journal } from "./journal.js";
 import { messageOf } from "./errors.js";
 import { canonicalJson } from "./serializable.js";
@@ -144,6 +145,14 @@ function tail(text: string, max = 20_000): string {
  */
 export const failureOf = (reason: string | undefined): string => (reason?.startsWith("Program failed") ? reason : `Program failed: ${reason}`);
 
+/** What is said of a check where a run is shown: who checked, the verdict — or why there is none — and why, in a line. */
+export function saidOfCheck(check: Check): string {
+  const inALine = (text: string) => { const line = text.replace(/\s+/g, " ").trim(); return line.length > 200 ? `${line.slice(0, 200)}…` : line; };
+  return check.error !== undefined
+    ? `[trama] not checked by ${check.by}: ${inALine(check.error)}`
+    : `[trama] checked by ${check.by}: ${check.ok ? "ok" : "not ok"}${check.score !== undefined ? ` (score ${check.score})` : ""}${check.notes ? ` — ${inALine(check.notes)}` : ""}`;
+}
+
 /** A line as it is shown for a run: under the run's name, if it has one. */
 export const tagged = (label: string | undefined, line: string) => label ? `[${label}] ${line}` : line;
 
@@ -194,8 +203,8 @@ const describeFailure = (r: ShellResult) =>
  * env vars — no OS size limit, and mode 0600 in an unpredictable directory
  * keeps it (and the bridge secret in it) from other local users.
  */
-function writeInitFile(dir: string, payload: unknown): string {
-  const file = join(dir, "init.json");
+function writeInitFile(dir: string, payload: unknown, name = "init.json"): string {
+  const file = join(dir, name);
   const fd = openSync(file, "w", 0o600);
   try {
     writeFileSync(fd, JSON.stringify(payload));
@@ -325,7 +334,9 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
   // The workspace this run was given, if any.
   // (In a replay it is not come to: nothing of a workspace is carried out, and none is made where there was none.)
   const runWorkspace = workspaceDir && !options.replaying ? workspaceAt(workspaceDir) : null;
-  const tools = createTools(projectDir, runEnded.signal, options.env, options.agents);
+  // Where the file is that tells what the run starts of this runner, and holds the run's other key: there once the bridge listens.
+  let runnerFile: string | undefined;
+  const tools = createTools(projectDir, runEnded.signal, options.env, options.agents, () => runnerFile);
   // As far as a validation goes: the program asks its runner for what would be real — a run, a project
   // made. The call is left unanswered — an answer would only send the program on to do more — until
   // the program, which is being stopped, lets go of it.
@@ -338,13 +349,16 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
   options.replaying?.whenLeft(() => validated.abort());
   // Known only to this run's program, through its init file.
   const token = randomBytes(32).toString("hex");
+  // And the run's other key, for what the run starts: it opens the runner's moves, and nothing of the program's own.
+  const key = randomBytes(32).toString("hex");
   // Whether the program's process has ended. (Nothing is an answer to it after that, and it is no longer there to stop.)
   let programOver = false;
   const server = createIPCServer({
     token,
+    key,
     ctx,
     // (Its agent works in the project — or, where a call says so, in the workspace the run was given.)
-    agent: createAgent(backend, projectDir, runEnded.signal, workspaceDir ? resolve(workspaceDir) : undefined),
+    agent: createAgent(backend, projectDir, runEnded.signal, workspaceDir ? resolve(workspaceDir) : undefined, () => runnerFile),
     tools,
     workspace: runWorkspace,
     workspaceAt,
@@ -428,10 +442,12 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
         resumed: ctx.resumed,
         yieldReason: ctx.yieldReason,
       });
+      // Beside it, and as private: where the runner is and the run's other key, for what the run starts.
+      runnerFile = writeInitFile(initDir, { v: RUNNER_FILE_VERSION, port, key }, "runner.json");
 
       const program = spawn(process.execPath, ["--import", TSX_LOADER, guardPath(projectDir, options.entry ?? "program.ts")], {
         cwd: projectDir,
-        env: { ...process.env, ...options.env, TRAMA_PORT: String(port), TRAMA_INIT: initFile },
+        env: { ...process.env, ...options.env, TRAMA_PORT: String(port), TRAMA_INIT: initFile, TRAMA_RUNNER: runnerFile },
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });
@@ -1127,11 +1143,9 @@ async function checkedBy(
   // journal: it is said here too, with the check, as what a project asked for a fix used is said with the fix.
   const used = usageSince(run.meter, before);
   journal.note("check", { ...by, ms: Math.round(performance.now() - began), ...(used.calls > 0 && { used }), ...found });
-  const inALine = (text: string) => { const line = text.replace(/\s+/g, " ").trim(); return line.length > 200 ? `${line.slice(0, 200)}…` : line; };
-  console.log(tagged(run.label, "error" in found
-    ? `[trama] not checked by ${checker}: ${inALine(found.error)}`
-    : `[trama] checked by ${checker}: ${found.ok ? "ok" : "not ok"}${found.score !== undefined ? ` (score ${found.score})` : ""}${found.notes ? ` — ${inALine(found.notes)}` : ""}`));
-  return { ...by, ...found };
+  const check: Check = { ...by, ...found };
+  console.log(tagged(run.label, saidOfCheck(check)));
+  return check;
 }
 
 // --- Replaying a recorded run (see replay.ts) ---

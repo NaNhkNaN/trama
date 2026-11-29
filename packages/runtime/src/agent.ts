@@ -35,7 +35,7 @@ const asked = (options: Pick<AgentCall, "model" | "thinking" | "tools" | "ownToo
  * `cwd` — or in `workspace`, the run's, where a call says so and the run has
  * one — and cancelled together through `signal`.
  */
-export function createAgent(backend: AgentBackend, cwd: string, signal?: AbortSignal, workspace?: string): RunnerAgent {
+export function createAgent(backend: AgentBackend, cwd: string, signal?: AbortSignal, workspace?: string, runner?: () => string | undefined): RunnerAgent {
   /** Where a call's agent works: in the project — or in the run's workspace, where the call says so. */
   const where = (inWorkspace: unknown): string => {
     if (inWorkspace === undefined || inWorkspace === false) return cwd;
@@ -52,8 +52,10 @@ export function createAgent(backend: AgentBackend, cwd: string, signal?: AbortSi
     if (cutOff !== undefined && cutOff !== "fail" && cutOff !== "keep") {
       throw new Error(`cutOff is "fail" or "keep", not ${JSON.stringify(cutOff)}`);
     }
+    // (Of a run's agent: its commands are told where the run's runner is — see `AgentCall.runner`.)
+    const file = runner?.();
     try {
-      return await backend.ask(prompt, call);
+      return await backend.ask(prompt, file === undefined ? call : { ...call, runner: file });
     } catch (err) {
       if (cutOff === "keep" && err instanceof CutOff && err.text !== "") return err.text;
       throw err;

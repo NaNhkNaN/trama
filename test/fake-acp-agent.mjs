@@ -34,7 +34,7 @@ const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0
 const sessions = () => (told.sessions && existsSync(told.sessions) ? JSON.parse(readFileSync(told.sessions, "utf8")) : {});
 const keep = (id, turn) => { if (told.sessions) writeFileSync(told.sessions, JSON.stringify({ ...sessions(), [id]: [...(sessions()[id] ?? []), turn] })); };
 
-note({ started: { argv: process.argv.slice(2), cwd: process.cwd(), env: Object.fromEntries(["WHOSE", "OF_THE_RUN", "TRAMA_PORT", "TRAMA_INIT"].map((name) => [name, process.env[name] ?? null])) } });
+note({ started: { argv: process.argv.slice(2), cwd: process.cwd(), env: Object.fromEntries(["WHOSE", "OF_THE_RUN", "TRAMA_PORT", "TRAMA_INIT", "TRAMA_RUNNER"].map((name) => [name, process.env[name] ?? null])) } });
 if (told.chatters) { console.log("warming up… (this line is no message)"); console.error("a word on stderr"); }
 if (told.dies === "start") { console.error("fake-agent: no such thing as was asked for"); process.exit(3); }
 if (told.leaves) {

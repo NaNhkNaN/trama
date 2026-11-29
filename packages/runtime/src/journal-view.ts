@@ -70,6 +70,9 @@ function spentIn(usage: object[]): string {
 }
 
 /** How a call, or a use of a tool, was answered — as its record of that says, where it has one. */
+/** How many lines of what an attempt printed are shown: its end. */
+const PRINTED_LINES = 20;
+
 const howAnswered = (answer: JournalRecord | undefined): string =>
   !answer ? "never answered"
     : answer.ok ? `ok  ${answer.ms}ms`
@@ -137,7 +140,8 @@ function printJournal(path: string, records: JournalRecord[]): void {
   }
 
   const results = new Map<number, JournalRecord>();
-  for (const record of records) if (record.kind === "result") results.set(record.seq, record);
+  // (And how what the run's key asked was answered: a kind of its own, with its place among the calls.)
+  for (const record of records) if (record.kind === "result" || record.kind === "answered") results.set(record.seq, record);
   // What a tool of the program's answered, by the call it was used for and which use of a tool that was.
   const answers = new Map<string, JournalRecord>();
   for (const record of records) if (record.kind === "tool-result") answers.set(`${record.seq}/${record.tool}`, record);
@@ -159,6 +163,9 @@ function printJournal(path: string, records: JournalRecord[]): void {
         console.log(`${at}  #${String(record.seq).padEnd(3)} ${record.endpoint.slice(1).padEnd(18)} ${gist(record.request).padEnd(60)}  ${how}${used && `  ${used}`}`);
         break;
       }
+      case "asked":
+        console.log(`${at}  #${String(record.seq).padEnd(3)} ${record.endpoint.slice(1).padEnd(18)} ${gist(record.request).padEnd(60)}  ${howAnswered(results.get(record.seq))}  — asked by the run's key`);
+        break;
       case "tool-call": {
         const how = howAnswered(answers.get(`${record.seq}/${record.tool}`));
         console.log(`${at}  #${String(record.seq).padEnd(3)} ${`  tool ${record.name}`.padEnd(18)} ${oneLine(record.args, 60).padEnd(60)}  ${how}`);
@@ -225,6 +232,16 @@ function printJournal(path: string, records: JournalRecord[]): void {
           : record.outcome?.status === "failed" ? `failed, as its program said: ${oneLine(record.outcome.reason, 100)}`
           : record.outcome ? record.outcome.status : "failed";
         console.log(`${at}  attempt ${record.attempt} over: ${how} → ${verdict}`);
+        // What it printed is part of what it did, and is shown by the runner where the run is, to whoever is there:
+        // here is the end of it for whoever was not — as a command that asked for the run was not.
+        const printed = (text: unknown, as: string): boolean => {
+          if (typeof text !== "string" || text.trim() === "") return false;
+          const lines = text.replace(/\n+$/, "").split("\n"), last = lines.slice(-PRINTED_LINES);
+          console.log(`${" ".repeat(at.length)}    ${as}${lines.length > last.length ? ` (the last ${last.length} lines of ${lines.length} on record)` : ""}:`);
+          for (const line of last) console.log(`${" ".repeat(at.length)}      ${line.length > 200 ? `${line.slice(0, 199)}…` : line}`);
+          return true;
+        };
+        printed(record.stderr, printed(record.stdout, "it printed") ? "and to standard error" : "it printed, to standard error");
         break;
       }
       case "unmerged":

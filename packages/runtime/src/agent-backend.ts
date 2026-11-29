@@ -150,6 +150,15 @@ export interface AgentCall {
    * command of an extension — though the call has skills or extensions.
    */
   asText?: boolean;
+  /**
+   * Where the runner of the run is told of whose call this is: the file
+   * with that run's key (see `IpcBackends.key`). The commands the agent
+   * runs are told where it is, as a command of the run's own shell is — so
+   * that a `trama` the agent starts asks that run's runner, and is the
+   * run's in what it may do and what it uses. A call that is of no run has
+   * none.
+   */
+  runner?: string;
   /** Cancels the call. A cancelled call rejects; it never resolves with a partial answer. */
   signal?: AbortSignal;
   /**

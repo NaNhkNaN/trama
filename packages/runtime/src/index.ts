@@ -27,7 +27,8 @@ import {
   rollbackTo, whyNotReplaceable, withTempDir, writtenFrom, type Prepared,
 } from "./staging.js";
 import { createWorkspace as workspaceHere, ensureWorkspaceDir } from "./workspace.js";
-import { parentBridge, remoteWorkspace, withOptions, type Bridge } from "./bridge-client.js";
+import { notInARun, parentBridge, remoteWorkspace, withOptions, type Bridge } from "./bridge-client.js";
+export { notInARun, withinARun } from "./bridge-client.js";
 import { guardPath, identityOf, realRootOf, sameProjectAs } from "./path-guard.js";
 import { printJournals } from "./journal-view.js";
 import { openJournal } from "./journal.js";
@@ -43,7 +44,7 @@ import { isJsonObject } from "./serializable.js";
 import type { ProjectDescription } from "./contract.js";
 export type { ProjectDescription } from "./contract.js";
 export type { Budget, Check, ProgramResult, RunOptions, ReplayOptions, ReplayResult, ReplayAllResult } from "./runner-types.js";
-export { failureOf } from "./runner.js";
+export { failureOf, saidOfCheck } from "./runner.js";
 export { requestsWhole } from "./journal-view.js";
 import type { ProgramResult, RunOptions, ReplayAllResult, ReplayOptions, ReplayResult, TramaConfig } from "./runner-types.js";
 export type { Workspace, ObserveResult } from "./types.js";
@@ -263,13 +264,16 @@ export async function rollbackProject(name: string, version: number): Promise<Ro
   return overBridge(bridge, "/project/rollback", { name, version });
 }
 
+/** What is said of a going back: what the project is at now, and what of it was put back with the program. */
+export const saidOfRollback = (name: string, went: RolledBack): string => ("unchanged" in went
+  ? `${name} is at version ${went.version} already: nothing was changed.`
+  : `${name} is at version ${went.from} again, as version ${went.version}${went.contract === "back" ? ", and takes and gives what it did when that was made" : ""}.`
+    + (went.contract === "unknown" ? ` What the project took and gave when version ${went.from} was made is on no record: it takes and gives what it did before this.` : "")
+    + ` The program was not run, and nothing else of the project was changed.`);
+
 function rollbackHere(name: string, version: number, asked: Asked = {}): RolledBack {
   const went = rollbackTo(resolveProject(name), version);
-  shownUnder(asked.label).log("unchanged" in went
-    ? `${name} is at version ${went.version} already: nothing was changed.`
-    : `${name} is at version ${went.from} again, as version ${went.version}${went.contract === "back" ? ", and takes and gives what it did when that was made" : ""}.`
-      + (went.contract === "unknown" ? ` What the project took and gave when version ${went.from} was made is on no record: it takes and gives what it did before this.` : "")
-      + ` The program was not run, and nothing else of the project was changed.`);
+  shownUnder(asked.label).log(saidOfRollback(name, went));
   return went;
 }
 
@@ -466,9 +470,13 @@ export function projectSettings(name: string): Record<string, unknown> {
  * its own by its name (args.<name>), as text. An argument is held to what
  * the project says it takes, and kept as what it is read as there; who
  * checks is to be a project that is there, and another than this one.
- * Written only where the project, with it, is one that can be run.
+ * Written only where the project, with it, is one that can be run — and
+ * from outside a run: in one it is refused (see `notInARun`).
  */
 export function setForProject(name: string, key: string, text?: string): void {
+  // (Who checks a project's runs, and what a run of it has where none is given, is read when the run is made — a
+  // checker's, when it checks: set from inside a run, it would be the run's way round what is out of its reach.)
+  notInARun("what is set of a project (trama config --project)");
   const projectDir = resolveProject(name);
   const meta = readProjectMeta(projectDir) as ProjectMeta & Record<string, unknown>;
   const [top, arg, ...more] = key.split(".");

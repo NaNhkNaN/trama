@@ -86,9 +86,14 @@ export interface ToolsWithCleanup extends Tools {
 /**
  * `env` is the variables the run was started with, over the runner's own:
  * every shell command has them. `agents`: the agents from outside that a
- * call may name (the configuration's).
+ * call may name (the configuration's). `runner`: the file that tells of the
+ * run's runner and holds the run's key, once there is one (see
+ * `IpcBackends.key`) — every shell command is told where it is.
  */
-export function createTools(projectDir: string, signal?: AbortSignal, env?: Record<string, string>, agents?: Record<string, OutsideAgent>): ToolsWithCleanup {
+export function createTools(
+  projectDir: string, signal?: AbortSignal, env?: Record<string, string>, agents?: Record<string, OutsideAgent>,
+  runner?: () => string | undefined,
+): ToolsWithCleanup {
   const normalizedProjectDir = resolve(projectDir);
 
   // Each shell command leads its own process group, so background processes it
@@ -107,10 +112,17 @@ export function createTools(projectDir: string, signal?: AbortSignal, env?: Reco
 
   // Shell commands run here do not get the bridge's address or the init file
   // (which holds its secret), even if this runner process inherited them from
-  // a parent environment. (This covers tools.shell only: what the agent
-  // backend runs on its own takes its environment from this process.)
-  const { TRAMA_PORT: _port, TRAMA_INIT: _init, ...runnersOwn } = process.env;
+  // a parent environment. (This covers tools.shell, and an agent from outside:
+  // what pi's agent runs on its own takes its environment from the process
+  // that serves the call — see pi-adapter, which sees to the same there.)
+  const { TRAMA_PORT: _port, TRAMA_INIT: _init, TRAMA_RUNNER: _runner, ...runnersOwn } = process.env;
   const shellEnv = { ...runnersOwn, ...env };
+  // What they do get is where the run's runner is, with the run's other key: a `trama` started there asks that
+  // runner — and is so the run's, in what it may do and what it uses — and can ask nothing of the program's own.
+  const toldOfTheRunner = (given: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
+    const file = runner?.();
+    return file === undefined ? given : { ...given, TRAMA_RUNNER: file };
+  };
 
   const stopSweeping = () => {
     if (sweeper) clearInterval(sweeper);
@@ -169,7 +181,7 @@ export function createTools(projectDir: string, signal?: AbortSignal, env?: Reco
 
     async shellIn(root, command, options = {}): Promise<ShellResult> {
       const cwd = options.cwd ? guardPath(root, options.cwd) : root;
-      const env = options.env == null ? shellEnv : { ...shellEnv, ...checkedEnv(options.env) };
+      const env = toldOfTheRunner(options.env == null ? shellEnv : { ...shellEnv, ...checkedEnv(options.env) });
       if (signal?.aborted) throw new Error("The shell command was stopped");
       // The shell is started from where the runner finds it, and is `sh` to itself and to whoever it tells of
       // itself, as it was when the system did the finding: in "$0", in what it says of a command it cannot find,
@@ -232,7 +244,8 @@ export function createTools(projectDir: string, signal?: AbortSignal, env?: Reco
     async askAgentIn(root, asked, said) {
       const cwd = asked.cwd ? guardPath(root, asked.cwd) : realRootOf(root);
       return askOutside({ ...asked, cwd }, {
-        env: shellEnv,
+        // (An agent from outside has a shell of its own, and what it starts there is the run's as a command of the run's is.)
+        env: toldOfTheRunner(shellEnv),
         signal,
         said,
         clientVersion: runtimeVersion(),

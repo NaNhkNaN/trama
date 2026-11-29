@@ -667,6 +667,54 @@ await ctx.done({ answer: await agent.instruct("what were you given") });
   assert.equal(hostsHere(), 0, "the run being over, its process is gone");
 });
 
+test("the commands a run's agent runs are told of the run's runner, by the run's key, as a command of the run's shell is: a trama started there asks that runner — where the call is served here, and in a process of its own", async (t) => {
+  const CLI_ENTRY = join(REPO_ROOT, "packages", "cli", "dist", "index.js");
+  const home = makeTempDir("trama-host-home-");
+  t.after(() => cleanupTempDir(home));
+  const at = (name) => join(home, ".trama", "projects", name);
+  createProjectFixture(at("other"), { programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ said: "hello" });\n` });
+  createProjectFixture(at("asks"), {
+    metaInput: { prompt: "p", args: {} },
+    programSource: `import { ctx, agent } from "@trama-dev/runtime";
+await ctx.done({ answer: await agent.instruct(String(ctx.input.args.ask ?? "what were you told")), runner: process.env.TRAMA_RUNNER });
+`,
+  });
+  const meta = JSON.parse(readFileSync(join(at("asks"), "meta.json"), "utf-8"));
+  writeFileSync(join(at("asks"), "meta.json"), JSON.stringify({ ...meta, provider: "fake", model: "plain" }));
+  const it = await user(t, (request, stream) => {
+    // Asked what it was told, the model has the agent say so with a command; asked to run another, has it start trama.
+    const asked = JSON.stringify(request.messages);
+    if (request.messages.some((message) => message.role === "tool")) { stream.says({ role: "assistant", content: "hello from the fake" }); stream.says({}, "stop"); }
+    else if (asked.includes("run the other")) stream.calls("bash", { command: `${JSON.stringify(process.execPath)} ${JSON.stringify(CLI_ENTRY)} run other --json` });
+    else stream.calls("bash", { command: 'echo "told: [$TRAMA_RUNNER|$TRAMA_PORT|$TRAMA_INIT] and before it: [$TRAMA_TEST_BEFORE]"' });
+    stream.done();
+  });
+  // (What the user has put before every command of pi's shell is before these too: the shell is pi's own, as the user has it.)
+  it.put(it.agentDir, "settings.json", JSON.stringify({ shellCommandPrefix: "export TRAMA_TEST_BEFORE=every-command" }));
+  const told = () => JSON.stringify(it.requests.at(-1).messages.filter((message) => message.role === "tool"));
+  // (The runner is itself told of a program's bridge here — one that is not there, so that it runs things itself: none of that is its agents' commands'.)
+  const run = (env, args) => withEnv({ ...it.env, HOME: home, TRAMA_PORT: "1", TRAMA_INIT: join(home, "none.json") }, () => captureConsole("log", () => captureConsole("warn", () => runProgram({ projectDir: at("asks"), args, env, maxRepairAttempts: 0, timeout: 60_000 }))));
+  const journalsOf = (dir) => (existsSync(join(dir, "logs", "journal")) ? fs.readdirSync(join(dir, "logs", "journal")) : []).sort().map((name) => readFileSync(join(dir, "logs", "journal", name), "utf-8").split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+
+  for (const env of [undefined, { TRAMA_TEST_GIVEN: "the run's" }]) {
+    // The agent's command has where the run's runner is — the file the run's own program is told of — and nothing of the program's own key.
+    const said = (await run(env)).result.result.result;
+    assert.equal(said.answer, "hello from the fake");
+    assert.ok(typeof said.runner === "string" && said.runner.endsWith("runner.json"), String(said.runner));
+    assert.ok(told().includes(`told: [${said.runner}||] and before it: [every-command]`), told());
+
+    // And the trama it starts there asks that runner: the run is the asking run's own, on its record, and the command has what it gave.
+    const before = journalsOf(at("other")).length;
+    assert.equal((await run(env, { ask: "run the other" })).result.result.result.answer, "hello from the fake");
+    assert.ok(told().includes(String.raw`\"status\": \"done\"`) && told().includes(String.raw`\"said\": \"hello\"`), told());
+    const records = journalsOf(at("asks")).at(-1);
+    assert.deepEqual(records.filter((record) => record.kind === "asked").map((record) => record.endpoint), ["/run/program"]);
+    const below = journalsOf(at("other")).at(-1)[0];
+    assert.deepEqual([journalsOf(at("other")).length, below.depth, below.parent.run], [before + 1, 1, records[0].run]);
+  }
+  assert.equal(hostsHere(), 0, "the runs being over, their processes are gone");
+});
+
 test("a process that waits for its hosts to be gone is held until they are: what comes after the wait comes", async (t) => {
   // A host that is free keeps nobody waiting. One that is being ended is waited for — and whoever waits may have
   // nothing else to wait for: the trama command at the end of a run. A process that nothing holds ends, well and

@@ -112,13 +112,14 @@ export const variableName = (name: string): string => (name.includes("=") ? `${n
  * which, for what is none.
  *
  * Two things given are not taken. One given as undefined is one not given.
- * And the two names by which a program finds its runner are the runner's to
- * give, to each program its own: they are passed over — so that a program
- * can hand on its whole environment (`env: process.env`), which holds them.
+ * And the names by which a program finds its runner, and what a run starts
+ * finds that run's, are the runner's to give, to each run its own: they
+ * are passed over — so that a program can hand on its whole environment
+ * (`env: process.env`), which holds them.
  */
 export function checkedEnv(env: unknown): Record<string, string> {
   if (typeof env !== "object" || env === null || Array.isArray(env)) throw new TypeError("env is an object of variables: each a name, and its text");
-  const given = Object.entries(env).filter(([name, value]) => value !== undefined && name !== "TRAMA_PORT" && name !== "TRAMA_INIT");
+  const given = Object.entries(env).filter(([name, value]) => value !== undefined && name !== "TRAMA_PORT" && name !== "TRAMA_INIT" && name !== "TRAMA_RUNNER");
   for (const [name, value] of given) {
     if (name === "" || /[=\0]/.test(name)) throw new TypeError(`env has a name no variable can have: ${JSON.stringify(variableName(name))}`);
     if (typeof value !== "string" || value.includes("\0")) throw new TypeError(`env gives ${JSON.stringify(name)} what is not text a variable can hold`);

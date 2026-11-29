@@ -27,12 +27,22 @@ import {
   setConfig,
   projectSettings,
   setForProject,
+  notInARun,
+  withinARun,
+  saidOfCheck,
+  saidOfRollback,
 } from "@trama-dev/runtime/runner";
 
-// The trama command is always a runner of its own, even when a program starts
-// it: what it runs it runs here, and shows here. (Code that is part of a
-// program asks that program's runner instead — see runProgram.) So it does not
-// go by a bridge it may have inherited, and neither does anything it starts.
+// The trama command is a runner of its own where it is started in no run.
+// Started in one — in a run's shell, by the model at work there most of all —
+// it asks that run's runner: what it has run, made or changed is then the
+// run's own, under the run's budget, with what the run may do and no more,
+// and on the run's record. It is told of that runner by TRAMA_RUNNER, which
+// names a file with the run's key: a key to the runner's moves and nothing
+// else. It is never a program, and does not go by a program's own bridge
+// should it have inherited one (code that is part of a program does — see
+// runProgram) — nor does anything it starts.
+// To have it be a runner of its own in a run: unset TRAMA_RUNNER.
 delete process.env.TRAMA_PORT;
 delete process.env.TRAMA_INIT;
 
@@ -212,6 +222,8 @@ cli
     const says = opts.contract === undefined ? {} : contractIn(opts.contract);
     const program = opts.program === undefined ? undefined : readFileSync(opts.program === "-" ? 0 : opts.program, "utf-8");
     await stoppable((signal) => createProject(name, prompt, { model: opts.model, args, ...(opts.with !== undefined && { createWith: opts.with }), ...(program !== undefined && { program }), ...says, signal }));
+    // (Made by the run's runner, where this is in a run: what was said as it was made was said there, and this is its answer.)
+    if (withinARun()) console.log(`Created ${name}. Run with: trama run ${name}`);
   }));
 
 cli
@@ -241,12 +253,17 @@ cli
     // (As it is given: from where the command is run. What is not there is not made — a run that was to work somewhere would then work in nothing.)
     const workspaceDir = opts.workspace === undefined ? undefined : resolve(opts.workspace);
     if (workspaceDir !== undefined && !isDirectory(workspaceDir)) throw new Error(`--workspace takes a directory, and there is none at ${workspaceDir}`);
+    // In a run, the run is its runner's to make: shown there as it goes, under its project's name — what it printed
+    // is the run's, and not this command's to print — and what it came to is said here, from the runner's answer.
+    const asked = withinARun();
     // (With --json, from here on: a run that is not begun — no such project, arguments that do not fit — has no document.)
     const say = opts.json ? theResultAlone() : undefined;
-    const result = await stoppable((signal) => runProgram({ projectDir, timeout, args, budget, checkWith: opts.check, ...(opts.fixWith !== undefined && { repairWith: opts.fixWith }), ...(version !== undefined && { version }), ...(workspaceDir !== undefined && { workspaceDir }), ...(opts.making === false && { making: false }), signal }));
+    const result = await stoppable((signal) => runProgram({ projectDir, timeout, args, budget, checkWith: opts.check, ...(opts.fixWith !== undefined && { repairWith: opts.fixWith }), ...(version !== undefined && { version }), ...(workspaceDir !== undefined && { workspaceDir }), ...(opts.making === false && { making: false }), ...(asked && { label: name }), signal }));
     if (say) await say(result);
     // (Without --json: what the run gave, after what was said as it went — for whoever is looking on.)
     else if (result.status === "done" && result.result !== undefined) console.log(JSON.stringify(result.result, null, 2));
+    // (And what its check said, which a runner says as the run goes: here that was said elsewhere.)
+    if (!say && asked && result.check) console.log(saidOfCheck(result.check));
     // (A run that a signal stopped has failed, and is not reported as that: see `command`.)
     if (result.status === "failed") {
       throw new Error(failureOf(result.reason));
@@ -267,9 +284,11 @@ cli
   .action(command(async (name: string, prompt: string, opts: { from?: string; beside?: boolean; with?: string; contract?: string }) => {
     const from = versionOf("--from", opts.from);
     const says = opts.contract === undefined ? {} : contractIn(opts.contract);
-    await stoppable((signal) => updateProject(name, prompt, {
+    const { version } = await stoppable((signal) => updateProject(name, prompt, {
       ...(from !== undefined && { from }), ...(opts.beside && { install: false }), ...(opts.with !== undefined && { updateWith: opts.with }), ...says, signal,
     }));
+    // (As of a making: in a run, this is the answer to what the run's runner did.)
+    if (withinARun()) console.log(opts.beside ? `Version ${version} of ${name} is on record, beside its program. Run with: trama run ${name} --at-version ${version}` : `Updated ${name}. Run with: trama run ${name}`);
   }));
 
 cli
@@ -318,6 +337,8 @@ cli
     }
     // (By its name among them, and by nothing else: a path is no name.)
     if (!there.some((each) => each.name === name)) throw new Error(`There is no example named ${JSON.stringify(name)}: there are ${there.map((each) => each.name).join(", ")}.`);
+    // (A project among the user's that no runner made: not from inside a run, where nothing is changed but by the run's runner.)
+    notInARun("a copy of an example among your projects (trama examples <name>)", "made");
     const as = opts.as ?? name;
     validateProjectName(as);
     const to = join(projectsDir(), as);
@@ -382,7 +403,9 @@ cli
   .description("Go back to a version of a program: it becomes the program again, as a new version. Nothing is run")
   .action(command(async (name: string, version: string) => {
     // (A version is named by its number, as `trama history` shows it — with or without the v.)
-    await rollbackProject(name, Number(/^v?(\d+)$/.exec(version)?.[1] ?? NaN));
+    const went = await rollbackProject(name, Number(/^v?(\d+)$/.exec(version)?.[1] ?? NaN));
+    // (As of a making: in a run, this is the answer to what the run's runner did.)
+    if (withinARun()) console.log(saidOfRollback(name, went));
   }));
 
 cli

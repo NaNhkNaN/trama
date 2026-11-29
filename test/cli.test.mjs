@@ -150,7 +150,7 @@ test("CLI run without --timeout uses config.defaultTimeout instead of a hardcode
   assert.doesNotMatch(result.stderr, /timeout must be a positive integer/i);
 });
 
-test("the trama command started by a program is a runner of its own", async (t) => {
+test("the trama command started by a program asks that program's runner, and has what the run came to — and is a runner of its own, with all a run prints, where the program starts it told of no run", async (t) => {
   const fakeHome = makeTempDir("trama-cli-home-");
   t.after(() => cleanupTempDir(fakeHome));
 
@@ -159,28 +159,39 @@ test("the trama command started by a program is a runner of its own", async (t) 
     scaffold: false,
     programSource: `import { ctx } from "@trama-dev/runtime";
 console.log("printed by the inner program");
-await ctx.done();`,
+await ctx.done({ gave: "by the inner" });`,
   });
-  // The outer program starts the command itself, as it might any other tool,
-  // and reads what it prints. It inherits the outer program's bridge; it must
-  // not hand its run to that bridge's runner, which would print it elsewhere.
+  // The outer program starts the command itself, as it might any other tool, and reads what it prints. The command
+  // is told of the run it was started in (TRAMA_RUNNER), and asks that run's runner for the run: which shows it,
+  // under its name, where the tree is shown — the command has what the run gave. Told of no run, it runs it itself,
+  // and what the run prints is what the command prints. (Either way it does not go by the program's own bridge,
+  // which it inherits too.)
   createProjectFixture(join(projects, "outer"), {
     scaffold: false,
     programSource: `import { ctx, tools } from "@trama-dev/runtime";
 import { execFileSync } from "child_process";
-const printed = execFileSync(process.execPath, [${JSON.stringify(CLI_ENTRY)}, "run", "inner"], { encoding: "utf-8" });
-await tools.write("printed.txt", printed);
+const asked = execFileSync(process.execPath, [${JSON.stringify(CLI_ENTRY)}, "run", "inner"], { encoding: "utf-8" });
+const { TRAMA_RUNNER: _of, ...ofNoRun } = process.env;
+const itself = execFileSync(process.execPath, [${JSON.stringify(CLI_ENTRY)}, "run", "inner"], { encoding: "utf-8", env: ofNoRun });
+await tools.write("asked.txt", asked);
+await tools.write("itself.txt", itself);
 await ctx.done();`,
   });
 
   const result = await runNodeCommand([CLI_ENTRY, "run", "outer"], {
-    cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome },
+    cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome, TRAMA_RUNNER: undefined },
   });
   assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(readFileSync(join(projects, "outer", "asked.txt"), "utf-8"), `${JSON.stringify({ gave: "by the inner" }, null, 2)}\n`);
+  assert.match(result.stdout, /^\[inner\] printed by the inner program$/m, "what the run printed should be shown by the runner that ran it, under its name");
   assert.match(
-    readFileSync(join(projects, "outer", "printed.txt"), "utf-8"), /printed by the inner program/,
+    readFileSync(join(projects, "outer", "itself.txt"), "utf-8"), /printed by the inner program/,
     "the command's output should have reached the program that ran it",
   );
+  // (One run of the two is on the outer run's record, and the other on nobody's but its own.)
+  const journalDir = join(projects, "outer", "logs", "journal");
+  const records = readFileSync(join(journalDir, readdirSync(journalDir).sort().at(-1)), "utf-8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.deepEqual(records.filter((record) => record.kind === "asked").map((record) => record.endpoint), ["/run/program"]);
 });
 
 test("a signal stops `trama run` politely: the program is asked, waited for, and the command dies of the signal", async (t) => {

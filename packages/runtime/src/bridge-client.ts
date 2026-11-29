@@ -1,5 +1,7 @@
 // The program's end of the IPC bridge: how code running inside a program
-// reaches the runner that started it (ipc-server.ts is the other end).
+// reaches the runner that started it (ipc-server.ts is the other end) — and
+// how what a run started reaches that run's runner: a command in its shell,
+// by the run's key.
 
 import { readFileSync } from "fs";
 import { Agent, request } from "http";
@@ -20,6 +22,8 @@ export interface Bridge {
 }
 
 let cached: { port: string; initPath: string; bridge: Bridge | null } | undefined;
+/** The bridge by the run's key, where this process was started in a run and is not its program (see `ofTheRun`). */
+let byKey: { file: string; bridge: Bridge } | undefined;
 
 /** Where the runtime's own code is, as a stack names it: its frames are no part of where a program made a call. */
 const OWN_CODE = [new URL(".", import.meta.url).href, fileURLToPath(new URL(".", import.meta.url))];
@@ -84,6 +88,14 @@ export function withOptions(madeWith: Record<string, unknown>, options?: object 
 }
 
 /**
+ * How what a run starts is told of the run's runner: the version of what
+ * the file says that TRAMA_RUNNER names — `{ v, port, key }`, the runner's
+ * port and the run's key (see `IpcBackends.key`). Whoever reads another
+ * version than its own does not ask.
+ */
+export const RUNNER_FILE_VERSION = 1;
+
+/**
  * @param port - the runner's loopback port (TRAMA_PORT)
  * @param initPath - the file the runner wrote for this program (TRAMA_INIT)
  */
@@ -92,11 +104,21 @@ export function openBridge(port: string, initPath: string): Bridge {
     return cached.bridge;
   }
   const init = JSON.parse(readFileSync(initPath, "utf-8"));
+  const bridge: Bridge = { init, call: callsTo(port, init.token) };
+  cached = { port, initPath, bridge };
+  return bridge;
+}
 
+/**
+ * How calls are made to a runner at `port`, by a key of its bridge.
+ * `unanswered`: what a call fails with where the runner is not reached at
+ * all — and not what the connection said of it.
+ */
+function callsTo(port: string, key: string, unanswered?: (err: Error) => Error): Bridge["call"] {
   // A call lasts as long as the work behind it — an agent run, or the whole
   // run of another program — so this uses node:http, which sets no deadline
   // for the response. (fetch gives up after five minutes without response headers.)
-  const call = (endpoint: string, body: unknown, signal?: AbortSignal): Promise<any> => {
+  return (endpoint: string, body: unknown, signal?: AbortSignal): Promise<any> => {
     // (However the call fails, its error says where the program made it.)
     const failed = madeHere();
     return new Promise((resolve, fail) => {
@@ -112,7 +134,7 @@ export function openBridge(port: string, initPath: string): Bridge {
         headers: {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(payload),
-          "Authorization": `Bearer ${init.token}`,
+          "Authorization": `Bearer ${key}`,
         },
       }, (res) => {
         const chunks: Buffer[] = [];
@@ -130,25 +152,59 @@ export function openBridge(port: string, initPath: string): Bridge {
           }
         });
       });
-      req.on("error", reject);
+      req.on("error", (err) => reject(unanswered && !signal?.aborted ? unanswered(err) : err));
       const off = onAbort(signal, () => req.destroy(new Error(`${endpoint} was given up`)));
       req.on("close", off);
       req.end(payload);
     });
   };
+}
 
-  const bridge: Bridge = { init, call };
-  cached = { port, initPath, bridge };
+/** What is said with every refusal to go by TRAMA_RUNNER: the way to have it otherwise. */
+const OF_ITS_OWN = "(To have trama be a runner of its own here, unset TRAMA_RUNNER.)";
+
+/**
+ * The bridge to the runner of the run this process was started in, by the
+ * run's key: the file TRAMA_RUNNER names says where the runner is and what
+ * the key is. It carries the runner's moves and nothing else (see
+ * `IpcBackends.key`): `init` is the program's, and there is none of it here.
+ *
+ * A file that is not there, or is another trama's, is no reason to run
+ * things here instead — whoever started this process started it in a run,
+ * with that run's budget and what that run may do: it throws, saying so and
+ * how to have it otherwise.
+ */
+function ofTheRun(file: string): Bridge {
+  if (byKey?.file === file) return byKey.bridge;
+  let said: unknown;
+  try {
+    said = JSON.parse(readFileSync(file, "utf-8"));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new Error(`TRAMA_RUNNER names the file of a run's runner, and there is none at ${file}: the run this was started in is over. ${OF_ITS_OWN}`);
+    throw new Error(`TRAMA_RUNNER names the file of a run's runner (${file}), which cannot be read: ${messageOf(err)}. ${OF_ITS_OWN}`);
+  }
+  const { v, port, key } = (said !== null && typeof said === "object" ? said : {}) as Record<string, unknown>;
+  if (v !== RUNNER_FILE_VERSION) {
+    throw new Error(`TRAMA_RUNNER names the file of a run's runner (${file}), which is written as version ${JSON.stringify(v) ?? "none"} of such a file: this trama reads version ${RUNNER_FILE_VERSION}, and is another than the runner's. ${OF_ITS_OWN}`);
+  }
+  if (typeof port !== "number" || typeof key !== "string") throw new Error(`TRAMA_RUNNER names the file of a run's runner (${file}), which does not say where the runner is. ${OF_ITS_OWN}`);
+  const unanswered = (err: Error) => new Error(`The run's runner does not answer (${err.message}): the run this was started in is over. ${OF_ITS_OWN}`);
+  const bridge: Bridge = { init: {}, call: callsTo(String(port), key, unanswered) };
+  byKey = { file, bridge };
   return bridge;
 }
 
 /**
- * The bridge to the runner that started this process as a program — or null
- * when this process is not a program, and so is itself where runs happen.
+ * The bridge to the runner that started this process as a program — or, of
+ * a process that a run started and that is not its program (a command in
+ * its shell), the bridge to that run's runner by the run's key (see
+ * `ofTheRun`, which throws where that runner is not to be had) — or null
+ * when this process is neither, and so is itself where runs happen.
  */
 export function parentBridge(): Bridge | null {
-  const { TRAMA_PORT: port, TRAMA_INIT: initPath } = process.env;
-  if (!port || !initPath) return null;
+  const { TRAMA_PORT: port, TRAMA_INIT: initPath, TRAMA_RUNNER: runnerFile } = process.env;
+  if (!port || !initPath) return runnerFile ? ofTheRun(runnerFile) : null;
   if (cached && cached.port === port && cached.initPath === initPath) {
     return cached.bridge;
   }
@@ -158,6 +214,20 @@ export function parentBridge(): Bridge | null {
     cached = { port, initPath, bridge: null }; // a stale environment: there is no runner to ask
     return null;
   }
+}
+
+/** Whether this process is of a run: its program, or what the run started — so that what it asks of trama is asked of that run's runner. */
+export const withinARun = (): boolean => parentBridge() !== null;
+
+/**
+ * Refuse what would change something and is no move of a runner's, where
+ * this process is of a run. In a run trama changes nothing but by the
+ * run's runner — that is what makes a run's record, its budget, and what is
+ * out of its reach, hold — and what a runner has no move for is not done
+ * round it, by a file written from where the run is.
+ */
+export function notInARun(what: string, done = "set"): void {
+  if (withinARun()) throw new Error(`In a run, trama changes nothing but by the run's runner, and ${what} is no move of a runner's: it is ${done} from outside a run.`);
 }
 
 /**

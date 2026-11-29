@@ -116,7 +116,7 @@ function asPisTool(own: OwnTool): ToolDefinition {
 const warnedUnknownModels = new Set<string>();
 
 /** What a call may ask of its session, beyond where it works and what it is told. */
-type Asked = Pick<AgentCall, "model" | "thinking" | "tools" | "ownTools" | "skills" | "templates" | "extensions" | "asText" | "sofar" | "had" | "used" | "relay">;
+type Asked = Pick<AgentCall, "model" | "thinking" | "tools" | "ownTools" | "skills" | "templates" | "extensions" | "asText" | "sofar" | "had" | "used" | "relay" | "runner">;
 
 const nameOf = (model: { provider: string; id: string }): string => `${model.provider}/${model.id}`;
 
@@ -863,7 +863,7 @@ export class PiAdapter implements AgentBackend {
     // Each step below is given up on the moment the call is cancelled.
     const raceAbort = <T>(step: Promise<T>) => rejectOnAbort(step, signal);
 
-    const { createAgentSession, SessionManager, SettingsManager, DefaultResourceLoader, ModelRuntime, getAgentDir, formatSkillsForPrompt } = await raceAbort(loadPi());
+    const { createAgentSession, createBashToolDefinition, SessionManager, SettingsManager, DefaultResourceLoader, ModelRuntime, getAgentDir, formatSkillsForPrompt } = await raceAbort(loadPi());
     const agentDir = getAgentDir();
     // Skills and prompt templates are pi's for the user and for where the agent works — the
     // project's own, in its .pi directory, among them: and a call has those it chose, and no others.
@@ -989,6 +989,24 @@ export class PiAdapter implements AgentBackend {
       }
     }
 
+    // The commands the agent runs are told where the runner is of the run whose call this is (`runner`): as a
+    // command of that run's own shell is, so that a `trama` started there asks that runner. What they are given is
+    // a process's, and this process serves the calls of more runs than one: so it is given them where a command is
+    // started — by pi's own shell tool, made as pi makes it for a session (the user's shell, and what the user has
+    // put before every command), with that said besides. Handed to pi under the name its own has, it is the one a
+    // session has. (And nothing of a program's own bridge, should this process have been started with any.)
+    const settings = wary ?? (asked.runner !== undefined ? SettingsManager.create(cwd, agentDir) : undefined);
+    const shellOfTheRun: ToolDefinition[] = [];
+    if (asked.runner !== undefined) {
+      const file = asked.runner;
+      shellOfTheRun.push(createBashToolDefinition(cwd, {
+        commandPrefix: settings!.getShellCommandPrefix(),
+        shellPath: settings!.getShellPath(),
+        spawnHook: ({ env: { TRAMA_PORT: _port, TRAMA_INIT: _init, ...env }, ...command }) => ({ ...command, env: { ...env, TRAMA_RUNNER: file } }),
+      }) as unknown as ToolDefinition);
+    }
+    const customTools = [...shellOfTheRun, ...ownTools.map(asPisTool)];
+
     // Keep a reference to the raw promise so we can clean up a late-arriving session
     const sessionPromise = createAgentSession({
       cwd,
@@ -997,10 +1015,10 @@ export class PiAdapter implements AgentBackend {
       model,
       sessionManager: SessionManager.inMemory(cwd),
       resourceLoader,
-      ...(wary && { settingsManager: wary }),
+      ...(settings && { settingsManager: settings }),
       ...(asked.thinking !== undefined && { thinkingLevel: asked.thinking as AgentSession["thinkingLevel"] }),
       ...(asked.tools && { tools: [...asked.tools, ...ownTools.map(tool => tool.name)] }),
-      ...(ownTools.length > 0 && { customTools: ownTools.map(asPisTool) }),
+      ...(customTools.length > 0 && { customTools }),
     });
 
     let session: AgentSession | undefined;

@@ -27,6 +27,18 @@ import { messageOf } from "./errors.js";
 const MAX_IPC_BODY = 50 * 1024 * 1024; // 50 MB
 const MAX_STOPPED_AHEAD = 1024;
 
+/**
+ * What the run's key opens (see `IpcBackends.key`): what a runner does — a
+ * run, a project made, changed, gone back in, read, described, replayed —
+ * and nothing a program says of its own run, or has done by its agent, with
+ * its files or in a workspace.
+ */
+const OF_THE_RUNNER = new Set([
+  "/run/program", "/run/stop",
+  "/project/create", "/project/update", "/project/version", "/project/rollback",
+  "/project/history", "/project/mark", "/project/describe", "/project/replay",
+]);
+
 /** A request the program got wrong — answered with 400 rather than 500. */
 class BadRequest extends Error {}
 
@@ -216,6 +228,17 @@ export interface IpcBackends {
    * page the user happens to have open — could otherwise send commands to.
    */
   token: string;
+  /**
+   * The run's other key: for what the run starts — a command in its shell,
+   * `trama` itself most of all — and not for its program. It opens the
+   * runner's moves alone (`OF_THE_RUNNER`): whoever has it can have a
+   * program run or a project made as the run can, and cannot say the run is
+   * done, ask its agent, or touch its files — which is all the program's
+   * own key would be to a shell. What is asked by it is the run's as what
+   * its program asks is, and is written down as a kind of its own (see
+   * `Journal.asked`). Without one, the bridge has the one key.
+   */
+  key?: string;
   ctx: RunContext;
   agent: RunnerAgent;
   tools: Tools & Pick<ToolsWithCleanup, "agentAsked" | "askAgent">;
@@ -507,7 +530,8 @@ export function createIPCServer(backends: IpcBackends): Server {
       req.resume(); // discard the body
       return reply(405, "Method not allowed");
     }
-    if (!isAuthorized(req.headers.authorization, backends.token)) {
+    const byKey = backends.key !== undefined && isAuthorized(req.headers.authorization, backends.key);
+    if (!byKey && !isAuthorized(req.headers.authorization, backends.token)) {
       req.resume(); // discard the body
       return reply(401, "Missing or invalid IPC token");
     }
@@ -543,9 +567,17 @@ export function createIPCServer(backends: IpcBackends): Server {
         }
         const route = req.url && Object.hasOwn(routes, req.url) ? routes[req.url] : undefined;
         if (!route) return reply(404, "Not found");
-        call = route.offTheRecord ? OFF_THE_RECORD : backends.journal.call(req.url!, asRecorded(body));
+        if (byKey && !OF_THE_RUNNER.has(req.url!)) {
+          return reply(403, `This was asked by the run's key, which opens what a runner does — a run, a project made, changed, gone back in, read, described or replayed — and nothing else: ${req.url} is the program's own.`);
+        }
+        call = route.offTheRecord ? OFF_THE_RECORD : byKey ? backends.journal.asked(req.url!, asRecorded(body)) : backends.journal.call(req.url!, asRecorded(body));
         let result: unknown;
         const replay = backends.replaying;
+        // (A replay answers the program's calls from a record. What the run's key asks is none of them — it came of
+        // a command, which a replay does not run — so there is nothing to answer it from, and nothing is carried out.)
+        if (replay && byKey && !besideTheRecord(req.url!)) {
+          throw new Error("This run is a replay: nothing is carried out in it, and what is asked by the run's key is no call of the program's that a record could answer.");
+        }
         if (replay && !route.offTheRecord && !besideTheRecord(req.url!)) {
           // A replay: the call is answered as the record has it answered, and is not carried out. (Matched as it
           // would be written down: that is what the record has of it.)

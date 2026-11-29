@@ -397,6 +397,14 @@ export interface Journal {
    * calls, and what records how it was answered.
    */
   call(endpoint: string, request: unknown): RecordedCall;
+  /**
+   * Record what was asked of the runner by the run's key (see ipc-server):
+   * by what the run started — a command in its shell — and not by its
+   * program. A kind of its own, `asked` and `answered`: it has its place
+   * among the run's calls, and is none of them — a replay, which goes by the
+   * program's calls, passes it over with the command that asked.
+   */
+  asked(endpoint: string, request: unknown): RecordedCall;
   /** Stop recording. Anything noted after this is dropped. */
   close(): void;
 }
@@ -410,7 +418,8 @@ export const OFF_THE_RECORD: RecordedCall = { seq: 0, ...UNRECORDED };
 /** A journal that records nothing. Calls are still numbered, so the rest of the runner need not care. */
 function noJournal(): Journal {
   let seq = 0;
-  return { run: "", path: "", note() {}, used() {}, call: () => ({ seq: ++seq, ...UNRECORDED }), close() {} };
+  const call = (): RecordedCall => ({ seq: ++seq, ...UNRECORDED });
+  return { run: "", path: "", note() {}, used() {}, call, asked: call, close() {} };
 }
 
 /**
@@ -554,54 +563,58 @@ export function openJournal(projectDir: string, keep: number, about: Record<stri
   // The last request to a model that was written down: the next is written beside it.
   let lastAsked: Asked | undefined;
 
+  /** Write down what arrives at the bridge, as the kind it is, and return what writes down how it was answered — as the kind that is. */
+  const arrival = ([arrives, ends]: readonly [string, string]) => (endpoint: string, request: unknown): RecordedCall => {
+    const position = ++seq;
+    if (!roomForCalls()) return { seq: position, ...UNRECORDED };
+    const arrived = performance.now();
+    // How many times the agent behind it has called a tool of the program's.
+    let uses = 0;
+    let recorded = recordable(endpoint, request);
+    if (endpoint === "/agent/complete") {
+      const beside = besideTheLast(request, lastAsked);
+      recorded = beside.recorded;
+      lastAsked = beside.asked ?? lastAsked;
+    }
+    write(arrives, () => ({ seq: position, endpoint, request: recorded }));
+    return {
+      seq: position,
+      end(outcome) {
+        write(ends, () => ({
+          seq: position,
+          ms: Math.round(performance.now() - arrived),
+          ...(outcome.ok ? { ok: true, result: recordable(endpoint, outcome.result) } : outcome),
+        }));
+      },
+      used(usage) {
+        write("usage", () => ({ seq: position, ...declaredUsage(usage) }));
+      },
+      outside(what, fields) {
+        write(`outside-${what}`, () => ({ seq: position, ...fields }));
+      },
+      tool(id, name, args) {
+        const use = ++uses;
+        const asked = performance.now();
+        write("tool-call", () => ({ seq: position, tool: use, id, name, args }));
+        return (answer) => write("tool-result", () => ({
+          seq: position,
+          tool: use,
+          ms: Math.round(performance.now() - asked),
+          ...(answer.failed ? { ok: false, error: answer.text } : { ok: true, result: answer.text }),
+          // (Of an image: what kind it is and how large — it is the model's to see, and no record's to keep.)
+          ...(answer.images && { images: answer.images.map(({ mimeType, data }) => ({ mimeType, bytes: Buffer.byteLength(data, "base64") })) }),
+        }));
+      },
+    };
+  };
+
   return {
     run,
     path,
     note: (kind, fields = {}) => write(kind, () => fields),
     used: (what, usage) => write("usage", () => ({ for: what, ...declaredUsage(usage) })),
-    call(endpoint, request) {
-      const position = ++seq;
-      if (!roomForCalls()) return { seq: position, ...UNRECORDED };
-      const arrived = performance.now();
-      // How many times the agent behind it has called a tool of the program's.
-      let uses = 0;
-      let recorded = recordable(endpoint, request);
-      if (endpoint === "/agent/complete") {
-        const beside = besideTheLast(request, lastAsked);
-        recorded = beside.recorded;
-        lastAsked = beside.asked ?? lastAsked;
-      }
-      write("call", () => ({ seq: position, endpoint, request: recorded }));
-      return {
-        seq: position,
-        end(outcome) {
-          write("result", () => ({
-            seq: position,
-            ms: Math.round(performance.now() - arrived),
-            ...(outcome.ok ? { ok: true, result: recordable(endpoint, outcome.result) } : outcome),
-          }));
-        },
-        used(usage) {
-          write("usage", () => ({ seq: position, ...declaredUsage(usage) }));
-        },
-        outside(what, fields) {
-          write(`outside-${what}`, () => ({ seq: position, ...fields }));
-        },
-        tool(id, name, args) {
-          const use = ++uses;
-          const asked = performance.now();
-          write("tool-call", () => ({ seq: position, tool: use, id, name, args }));
-          return (answer) => write("tool-result", () => ({
-            seq: position,
-            tool: use,
-            ms: Math.round(performance.now() - asked),
-            ...(answer.failed ? { ok: false, error: answer.text } : { ok: true, result: answer.text }),
-            // (Of an image: what kind it is and how large — it is the model's to see, and no record's to keep.)
-            ...(answer.images && { images: answer.images.map(({ mimeType, data }) => ({ mimeType, bytes: Buffer.byteLength(data, "base64") })) }),
-          }));
-        },
-      };
-    },
+    call: arrival(["call", "result"]),
+    asked: arrival(["asked", "answered"]),
     close,
   };
 }

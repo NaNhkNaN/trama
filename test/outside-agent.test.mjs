@@ -23,10 +23,11 @@ function scene(t, agents) {
   mkdirSync(join(dir, "sub"));
   const log = join(aside, "log"), sessions = join(aside, "sessions");
   const stop = new AbortController();
-  const tools = createTools(dir, stop.signal, { OF_THE_RUN: "yes", WHOSE: "the run's" }, agents?.({ log, sessions }));
+  // (And where the run's runner is told of — the file with the run's key — as the run that has these tools would say.)
+  const tools = createTools(dir, stop.signal, { OF_THE_RUN: "yes", WHOSE: "the run's" }, agents?.({ log, sessions }), () => join(aside, "runner.json"));
   t.after(async () => { await tools.stopActiveShells(); cleanupTempDir(dir); cleanupTempDir(aside); });
   /** The agent, as a call or the configuration names one by its command: told what to do by a variable of its own. */
-  const fake = (told = {}) => ({ command: process.execPath, args: [FAKE, "as-an-agent"], env: { FAKE_ACP: JSON.stringify({ log, sessions, ...told }), WHOSE: "the agent's" } });
+  const fake = (told = {}) => ({ command: process.execPath, args: [FAKE, "as-an-agent"], env: { FAKE_ACP: JSON.stringify({ log, sessions, ...told }), WHOSE: "the agent's", TRAMA_RUNNER: "of the agent's saying" } });
   // (Read while the agent may be writing it: see wholeLines.)
   const sent = () => wholeLines(log).map((line) => JSON.parse(line));
   return {
@@ -57,9 +58,10 @@ test("a program has an agent from outside do a piece of work: a prompt in; out, 
   });
 
   // What the agent was started as, and with: the command and its arguments, in the project, with the variables a
-  // shell command of the run's has and its own over them.
+  // shell command of the run's has and its own over them — where the run's runner is among them, by the run's key:
+  // a `trama` the agent starts asks that runner, as one started in the run's shell does. The program's own key it has not.
   const [{ started }] = it.sent();
-  assert.deepEqual(started, { argv: ["as-an-agent"], cwd: realpathSync(it.dir), env: { WHOSE: "the agent's", OF_THE_RUN: "yes", TRAMA_PORT: null, TRAMA_INIT: null } });
+  assert.deepEqual(started, { argv: ["as-an-agent"], cwd: realpathSync(it.dir), env: { WHOSE: "the agent's", OF_THE_RUN: "yes", TRAMA_PORT: null, TRAMA_INIT: null, TRAMA_RUNNER: join(it.aside, "runner.json") } });
   // What it was told, by the protocol, and nothing else: version 1; a client that offers nothing of its own (no
   // file system, no terminal — the agent reads and writes as itself); a session in that directory, with no servers
   // of tools; the prompt.
