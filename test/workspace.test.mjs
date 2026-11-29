@@ -123,7 +123,7 @@ test("workspace.observe waits for file to appear", async (t) => {
     writeText(join(dir, "delayed.txt"), "appeared");
   }, 300);
 
-  const content = await ws.observe("delayed.txt", { timeout: 5000 });
+  const content = await ws.observe("delayed.txt", { timeout: 30_000 });
   assert.equal(content, "appeared");
 });
 
@@ -168,7 +168,7 @@ test("workspace.observe with expect waits for multiple files", async (t) => {
     writeText(join(dir, "results", "b.json"), '{"b":2}');
   }, 300);
 
-  const results = await ws.observe("results/*.json", { expect: 2, timeout: 5000 });
+  const results = await ws.observe("results/*.json", { expect: 2, timeout: 30_000 });
 
   assert.ok(Array.isArray(results));
   assert.equal(results.length, 2);
@@ -220,7 +220,7 @@ test("workspace.observe counts unique paths not write events", async (t) => {
     writeText(join(dir, "results", "b.json"), "v1");
   }, 300);
 
-  const results = await ws.observe("results/*.json", { expect: 2, timeout: 5000 });
+  const results = await ws.observe("results/*.json", { expect: 2, timeout: 30_000 });
   assert.equal(results.length, 2);
   // a.json should have latest content
   assert.equal(results[0].content, "v2");

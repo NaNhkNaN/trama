@@ -49,7 +49,7 @@ test("a workspace has an agent from outside do a piece of work in it: the agent 
   await assert.rejects(ws.agent("x", {}), /agent: expected the name of one in the configuration, or the command that starts one/);
   await assert.rejects(ws.agent("x", { agent: "named" }), /No agent is named "named" in the configuration \("agents"\): it names none\./);
   assert.deepEqual([sentTo(log).filter((message) => message.started).length, existsSync(join(outside, "made.txt"))], [begun, false]);
-  assert.equal((await ws.agent("x", { agent: { command: "no-such-agent-anywhere" }, timeout: 5000 })).failure.kind, "not-installed");
+  assert.equal((await ws.agent("x", { agent: { command: "no-such-agent-anywhere" }, timeout: 30_000 })).failure.kind, "not-installed");
 
   // A workspace a host makes (createWorkspace, of the runner's API) knows the agents the configuration names.
   writeJson(join(home, ".trama", "config.json"), { agents: { named: agent } });

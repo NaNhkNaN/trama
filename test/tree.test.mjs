@@ -2183,7 +2183,8 @@ test("a part of one thing that the run left as it was is leaned on by the rest: 
       meanwhile: (real) => { unlinkSync(join(real, "src", "app.ts")); mkdirSync(join(real, "src", "app.ts")); }, told: ["main.ts", "src/app.ts"], link: "src/app.ts",
     },
     "somebody wrote the same into it again: it holds what it held": { meanwhile: (real) => writeFileSync(join(real, "src", "app.ts"), "AS IT RAN"), told: [], link: "./src/app.ts" },
-    "the directory it is in is somebody's now, and is not looked into": { meanwhile: (real) => chmodSync(join(real, "src"), 0o300), told: ["main.ts", "src/app.ts"], link: "src/app.ts" },
+    // (Not as root, who may look into what is closed: nothing would be refused, and the part is seen to be as it was.)
+    ...(!asRoot && { "the directory it is in is somebody's now, and is not looked into": { meanwhile: (real) => chmodSync(join(real, "src"), 0o300), told: ["main.ts", "src/app.ts"], link: "src/app.ts" } }),
   };
   for (const [what, { meanwhile, told, link }] of Object.entries(cases)) {
     const real = scratch(t), copy = scratch(t);

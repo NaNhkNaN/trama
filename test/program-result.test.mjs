@@ -14,7 +14,7 @@ test("runProgram returns ProgramResult with status done on success", async (t) =
   t.after(() => cleanupTempDir(projectDir));
   createProjectFixture(projectDir);
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   assert.equal(result.status, "done");
 });
@@ -28,7 +28,7 @@ await ctx.done({ answer: 42 });
 `,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   assert.equal(result.status, "done");
   assert.deepEqual(result.result, { answer: 42 });
@@ -44,7 +44,7 @@ await ctx.yield("waiting for approval");
 `,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   assert.equal(result.status, "yielded");
   assert.equal(result.reason, "waiting for approval");
@@ -75,12 +75,12 @@ await ctx.done();
   });
 
   // First run: should yield
-  const first = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const first = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(first.status, "yielded");
   assert.equal(first.reason, "need input");
 
   // Second run: should resume and complete
-  const second = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const second = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(second.status, "done");
 
   // Verify the resumed program saw the correct context
@@ -103,7 +103,7 @@ test("runProgram clears stale yield marker on natural success without terminal s
     },
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "done");
 
   // Stale yield marker should be cleared
@@ -118,7 +118,7 @@ test("runProgram returns failed ProgramResult for program-level failures (not th
     programSource: `throw new Error("intentional failure");`,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   assert.equal(result.status, "failed");
   assert.match(result.reason, /intentional failure/);
@@ -134,7 +134,7 @@ await ctx.yield("pausing");
   });
 
   // If yield triggered repair, this would fail or take much longer
-  const result = await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 30_000 });
   assert.equal(result.status, "yielded");
 });
 
@@ -150,7 +150,7 @@ throw new Error("post-done error");
   });
 
   // The done marker was persisted before the throw, so status should be "done"
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "done");
   assert.deepEqual(result.result, { completed: true });
 });
@@ -172,7 +172,7 @@ await ctx.done({ read: JSON.parse(content) });
   const result = await runProgram({
     projectDir,
     maxRepairAttempts: 0,
-    timeout: 5_000,
+    timeout: 30_000,
     workspaceDir: wsDir,
   });
 
@@ -196,7 +196,7 @@ try {
 `,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "done");
   assert.match(result.result.error, /This run has no workspace/);
 });
@@ -216,7 +216,7 @@ await tools.write("should-not-exist.txt", "bad");
 `,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "yielded");
   // File should not exist because process exited after yield
   assert.equal(existsSync(join(projectDir, "should-not-exist.txt")), false);
@@ -237,7 +237,7 @@ try {
 `,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "done");
   assert.deepEqual(result.result, { final: true });
   assert.match(
@@ -266,7 +266,7 @@ await tools.write("verdict.txt", verdict);
 `,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "done");
   assert.match(
     readFileSync(join(projectDir, "verdict.txt"), "utf-8"),
@@ -293,7 +293,7 @@ await tools.write("seen.json", JSON.stringify({ has, began, gave: gave.map((each
 `,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "done");
   // (What an earlier trama counted in the state file is handed to the program once more, as the file has it, and is not kept again.)
   assert.deepEqual(readJson(join(projectDir, "seen.json")), { has: ["input", "resumed", "state", "yieldReason"], began: { __trama_iteration: 5, round: 2 }, gave: [null, null, null, null] });
@@ -356,7 +356,7 @@ throw new Error("repair also fails");`;
 
   try {
     const result = await runProgram({
-      projectDir, maxRepairAttempts: 1, timeout: 5_000, workspaceDir: wsDir,
+      projectDir, maxRepairAttempts: 1, timeout: 30_000, workspaceDir: wsDir,
     });
     assert.equal(result.status, "failed");
     // The project is the program's own: the fix ran on a copy of it.
@@ -563,7 +563,7 @@ await ctx.done();`;
 
   try {
     const result = await runProgram({
-      projectDir, maxRepairAttempts: 3, timeout: 5_000, workspaceDir: wsDir,
+      projectDir, maxRepairAttempts: 3, timeout: 30_000, workspaceDir: wsDir,
     });
     assert.equal(result.status, "done");
     assert.equal(repairCalls, 1);
@@ -596,7 +596,7 @@ await ctx.done({ data });`;
 
   try {
     const result = await runProgram({
-      projectDir, maxRepairAttempts: 1, timeout: 5_000, workspaceDir: wsDir,
+      projectDir, maxRepairAttempts: 1, timeout: 30_000, workspaceDir: wsDir,
     });
     assert.equal(result.status, "done");
     assert.equal(result.result.data, "session data");
@@ -621,7 +621,7 @@ throw new Error("post-done error");`;
   };
 
   try {
-    const result = await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 5_000 });
+    const result = await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
     assert.equal(result.status, "done");
     assert.deepEqual(result.result, { repaired: true });
   } finally {

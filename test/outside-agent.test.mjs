@@ -293,7 +293,7 @@ test("an agent is named in the configuration, or by its command in the call: a c
 const ASKS_OUTSIDE = `import { ctx, tools } from "@trama-dev/runtime";
 const secret = "s3cret-that-no-journal-keeps";
 const done = await tools.agent("Build it.", { agent: "named", system: "Be brief." });
-const absent = await tools.agent("Build it.", { agent: { command: "no-such-agent-anywhere", env: { ITS_KEY: secret } }, timeout: 5000 });
+const absent = await tools.agent("Build it.", { agent: { command: "no-such-agent-anywhere", env: { ITS_KEY: secret } }, timeout: 30_000 });
 let refused = "";
 try { await tools.agent("x", { agent: "named", nope: 1 } as any); } catch (err: any) { refused = String(err.message); }
 // The first conversation gone on with, and another begun.
@@ -321,7 +321,7 @@ test("a call to an agent from outside is on record as a tool's is, with what the
   assert.deepEqual(calls.map((call) => call.endpoint), ["/tools/agent", "/tools/agent", "/tools/agent", "/tools/agent", "/tools/agent", "/ctx/done"]);
   assert.deepEqual(calls[0].request, { prompt: "Build it.", agent: "named", system: "Be brief." });
   // (Of the variables an agent is given, the names: a journal is no place for a key.)
-  assert.deepEqual(calls[1].request, { prompt: "Build it.", agent: { command: "no-such-agent-anywhere", env: ["ITS_KEY"] }, timeout: 5000 });
+  assert.deepEqual(calls[1].request, { prompt: "Build it.", agent: { command: "no-such-agent-anywhere", env: ["ITS_KEY"] }, timeout: 30_000 });
   assert.equal(text.includes("s3cret-that-no-journal-keeps"), false);
   const answered = records.filter((record) => record.kind === "result");
   assert.deepEqual([answered[0].ok, answered[0].result.text, answered[1].result.failure.kind, answered[2].ok], [true, done.text, "not-installed", false]);

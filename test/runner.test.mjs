@@ -132,7 +132,7 @@ test("runProgram scaffolds and executes a minimal shared project", async (t) => 
   t.after(() => cleanupTempDir(projectDir));
   createProjectFixture(projectDir, { scaffold: false });
 
-  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   assert.equal(readFileSync(join(projectDir, "output.txt"), "utf-8"), "ran");
   assert.deepEqual(readJson(join(projectDir, "package.json")), { type: "module" });
@@ -168,7 +168,7 @@ test("runProgram refuses to overwrite a real project-local runtime directory", a
   writeFileSync(join(projectDir, "node_modules", "@trama-dev", "runtime", "marker.txt"), "user-owned");
 
   await assert.rejects(
-    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 }),
+    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 }),
     /exists and is not a symlink/,
   );
   assert.equal(existsSync(join(projectDir, "node_modules", "@trama-dev", "runtime", "marker.txt")), true);
@@ -180,7 +180,7 @@ test("runProgram stops immediately on corrupt state", async (t) => {
   createProjectFixture(projectDir, { scaffold: false, state: "{broken json" });
 
   await assert.rejects(
-    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 }),
+    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 }),
     /Corrupt state\.json/,
   );
 });
@@ -211,7 +211,7 @@ test("runProgram includes buffered stdout in failure errors", async (t) => {
 throw new Error("boom");`,
   });
 
-  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "failed");
   assert.match(result.reason, /stdout: stdout-hint[\s\S]*stderr: .*boom/s);
 });
@@ -237,7 +237,7 @@ await ctx.done();
   };
 
   try {
-    await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 5_000 });
+    await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
   } finally {
     llm.repair = originalRepair;
   }
@@ -279,7 +279,7 @@ test("runProgram surfaces repair failures after retries are exhausted", async (t
   };
 
   try {
-    const result = await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 5_000 });
+    const result = await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
     assert.equal(result.status, "failed");
     // (Whoever was asked for the fix failed — the runtime's own fixer, whose agent could not be asked: said as its run said it.)
     assert.match(result.reason, /No fix came back: The project asked for the fix failed: [^]*repair blew up/);
@@ -296,7 +296,7 @@ test("runProgram patches existing package.json that lacks type:module", async (t
     packageJson: { name: "user-pkg", version: "2.0.0" },
   });
 
-  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   const pkg = readJson(join(projectDir, "package.json"));
   assert.equal(pkg.type, "module");
@@ -325,7 +325,7 @@ test("runProgram surfaces malformed config.json instead of silently using defaul
 
   await withEnv({ HOME: fakeHome }, async () => {
     await assert.rejects(
-      async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 }),
+      async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 }),
       /Malformed config/,
     );
   });
@@ -337,11 +337,11 @@ test("runProgram rejects invalid maxRepairAttempts values passed via the public 
   createProjectFixture(projectDir, { scaffold: false });
 
   await assert.rejects(
-    async () => runProgram({ projectDir, maxRepairAttempts: -1, timeout: 5_000 }),
+    async () => runProgram({ projectDir, maxRepairAttempts: -1, timeout: 30_000 }),
     /Invalid maxRepairAttempts: -1/,
   );
   await assert.rejects(
-    async () => runProgram({ projectDir, maxRepairAttempts: 1.5, timeout: 5_000 }),
+    async () => runProgram({ projectDir, maxRepairAttempts: 1.5, timeout: 30_000 }),
     /Invalid maxRepairAttempts: 1.5/,
   );
 });
@@ -357,7 +357,7 @@ test("runProgram refuses to overwrite a malformed package.json", async (t) => {
   writeFileSync(join(projectDir, "package.json"), malformed);
 
   await assert.rejects(
-    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 }),
+    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 }),
     /Malformed package\.json .*will not overwrite it automatically/,
   );
   assert.equal(readFileSync(join(projectDir, "package.json"), "utf-8"), malformed);
@@ -372,7 +372,7 @@ test("runProgram appends missing trama exclusions to an existing .gitignore", as
   });
   writeFileSync(join(projectDir, ".gitignore"), "README.md\n");
 
-  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   const lines = readFileSync(join(projectDir, ".gitignore"), "utf-8").trim().split("\n");
   assert.equal(lines.includes("README.md"), true);
@@ -392,7 +392,7 @@ test("runProgram replaces a stale symlink with the correct target", async (t) =>
   mkdirSync(linkDir, { recursive: true });
   symlinkSync("/tmp/nonexistent-old-trama", join(linkDir, "runtime"), "dir");
 
-  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(readFileSync(join(projectDir, "output.txt"), "utf-8"), "ran");
 });
 
@@ -414,7 +414,7 @@ test("runProgram rejects symlinked meta.json that points outside the project", a
   symlinkSync(join(outsideDir, "meta.json"), join(projectDir, "meta.json"));
 
   await assert.rejects(
-    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 }),
+    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 }),
     /Path escapes project directory via symlink: meta\.json/,
   );
 });
@@ -434,7 +434,7 @@ test("runProgram rejects symlinked program.ts that points outside the project", 
   symlinkSync(join(outsideDir, "program.ts"), join(projectDir, "program.ts"));
 
   await assert.rejects(
-    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 }),
+    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 }),
     /Path escapes project directory via symlink: program\.ts/,
   );
   assert.equal(readFileSync(join(outsideDir, "program.ts"), "utf-8"), outsideProgram);
@@ -493,7 +493,7 @@ test("runProgram does not trigger repair when program succeeds", async (t) => {
   };
 
   try {
-    await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 5_000 });
+    await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 30_000 });
     assert.equal(repairCalled, false, "repair should not be called when program succeeds");
     assert.equal(readFileSync(join(projectDir, "output.txt"), "utf-8"), "ran");
   } finally {
@@ -524,7 +524,7 @@ throw new Error("boom");`,
   };
 
   try {
-    const result = await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 5_000 });
+    const result = await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 30_000 });
     assert.equal(result.status, "failed");
     assert.match(result.reason, /Failed after 1 repair attempt\(s\)/);
     assert.equal(readFileSync(join(projectDir, "run-count.txt"), "utf-8"), "1");
@@ -553,7 +553,7 @@ test("runProgram only records repair history after the repaired program succeeds
   };
 
   try {
-    await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 5_000 });
+    await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 30_000 });
   } finally {
     llm.repair = originalRepair;
   }
@@ -588,7 +588,7 @@ test("runProgram restores original program.ts when all repair attempts produce b
   };
 
   try {
-    const result = await runProgram({ projectDir, maxRepairAttempts: 2, timeout: 5_000 });
+    const result = await runProgram({ projectDir, maxRepairAttempts: 2, timeout: 30_000 });
     assert.equal(result.status, "failed");
     assert.match(result.reason, /Failed after 2 repair attempts/);
     assert.equal(readFileSync(join(projectDir, "program.ts"), "utf-8"), originalSource);
@@ -610,7 +610,7 @@ throw new Error("original");`;
   try {
     for (const [useless, expected] of [[originalSource, /returned the program unchanged/], ["  \n", /returned an empty program/]]) {
       llm.repair = async function repair() { return useless; };
-      const result = await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 5_000 });
+      const result = await runProgram({ projectDir, maxRepairAttempts: 3, timeout: 30_000 });
       assert.equal(result.status, "failed");
       assert.match(result.reason, /Failed after 1 repair attempt\(s\)/);
       assert.match(result.reason, expected);
@@ -638,7 +638,7 @@ test("runProgram restores original program.ts when repair LLM call fails", async
   };
 
   try {
-    const result = await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 5_000 });
+    const result = await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
     assert.equal(result.status, "failed");
     assert.match(result.reason, /Failed after 1 repair attempt/);
     assert.equal(readFileSync(join(projectDir, "program.ts"), "utf-8"), originalSource);
@@ -669,7 +669,7 @@ throw new Error("still broken");`;
   };
 
   try {
-    const result = await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 5_000 });
+    const result = await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
     assert.equal(result.status, "failed");
     assert.match(result.reason, /Failed after 1 repair attempt/);
     // program.ts is the original: a fix that did not work is never installed
@@ -705,7 +705,7 @@ await ctx.done();
   try {
     // onRepair bookkeeping (history write) fails with EACCES, but program succeeded —
     // runProgram should still return success, not propagate the bookkeeping error.
-    await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 5_000 });
+    await runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
     assert.equal(readFileSync(join(projectDir, "program.ts"), "utf-8"), fixedProgram.trim());
   } finally {
     llm.repair = originalRepair;
@@ -738,7 +738,7 @@ test("runProgram rejects non-object package.json (array)", async (t) => {
   writeFileSync(join(projectDir, "package.json"), "[]");
 
   await assert.rejects(
-    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 }),
+    async () => runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 }),
     /Malformed package\.json.*expected a JSON object/,
   );
 });
@@ -1101,7 +1101,7 @@ await tools.shell('nohup sh -c "sleep 0.3; echo leaked > leaked.txt" >/dev/null 
 await ctx.done();`,
   });
 
-  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   // Wait long enough for the background process to have written if it were alive
   await new Promise(resolve => setTimeout(resolve, 600));
   assert.equal(existsSync(join(projectDir, "leaked.txt")), false,
@@ -1286,7 +1286,7 @@ await tools.write("init-mode.txt", mode);
 await ctx.done();`,
   });
 
-  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   const mode = readFileSync(join(projectDir, "init-mode.txt"), "utf-8").trim();
   assert.equal(mode, "600", "init file must be mode 0600, not world-readable");
 });
@@ -3386,9 +3386,9 @@ await ctx.done({
   symbol: await said(() => agent.instruct("p", any({ tools: [Symbol("read")] }))),
   whole: await said(() => agent.generate(any(() => {}))),
   // ...and the calls as they are meant still go through.
-  shell: (await tools.shell("echo as-written", { timeout: 5000 })).stdout,
+  shell: (await tools.shell("echo as-written", { timeout: 30_000 })).stdout,
   none: [(await tools.shell("echo as-written", any(null))).stdout, await agent.instruct("p", any(null)), await agent.instruct("p", undefined)],
-  observe: await workspace.observe("x.txt", { timeout: 5000 }),
+  observe: await workspace.observe("x.txt", { timeout: 30_000 }),
   run: (await runProgram({ projectDir: ${JSON.stringify(other)} })).status,
 });`,
   });

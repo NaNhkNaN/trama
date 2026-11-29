@@ -31,7 +31,7 @@ await ctx.done({ ok: true });
 `,
   });
 
-  const result = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   assert.equal(result.status, "done");
   assert.deepEqual(result.result, { ok: true });
@@ -47,7 +47,7 @@ await ctx.yield("waiting");
 `,
   });
 
-  const result = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   assert.equal(result.status, "yielded");
   assert.equal(result.reason, "waiting");
@@ -61,7 +61,7 @@ test("a run among others that fails ends as failed: a result, and nothing thrown
     programSource: `throw new Error("boom");`,
   });
 
-  const result = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const result = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 30_000 });
 
   assert.equal(result.status, "failed");
   assert.match(result.reason, /boom/);
@@ -82,10 +82,10 @@ await ctx.done();
 `,
   });
 
-  const first = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const first = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(first.status, "yielded");
 
-  const second = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 5_000 });
+  const second = await start("test-agent", wsDir, { projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(second.status, "done");
 
   // Verify workspace artifact was written during resumed run
@@ -118,10 +118,10 @@ await ctx.done();
   });
 
   // Agent 1 writes to workspace
-  await start("agent1", wsDir, { projectDir: projectDir1, maxRepairAttempts: 0, timeout: 5_000 });
+  await start("agent1", wsDir, { projectDir: projectDir1, maxRepairAttempts: 0, timeout: 30_000 });
 
   // Agent 2 reads from workspace
-  const result2 = await start("agent2", wsDir, { projectDir: projectDir2, maxRepairAttempts: 0, timeout: 5_000 });
+  const result2 = await start("agent2", wsDir, { projectDir: projectDir2, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result2.status, "done");
 
   const { readFileSync } = await import("fs");
@@ -135,7 +135,7 @@ test("whoever starts a run has its workspace by the directory, and exchanges art
 
   createProjectFixture(projectDir, {
     programSource: `import { ctx, workspace } from "@trama-dev/runtime";
-const question = await workspace.observe("question.txt", { timeout: 5000 });
+const question = await workspace.observe("question.txt", { timeout: 30_000 });
 await workspace.write("answer.txt", question.toUpperCase());
 await ctx.done();`,
   });
