@@ -1,0 +1,15 @@
+{
+  "description": "Multiplies two numbers.",
+  "parameters": {
+    "a?": "number: the first (1)",
+    "b?": "number: the second (1)"
+  },
+  "returns": {
+    "product": "number"
+  },
+  "input": {
+    "prompt": "Give the product of the arguments `a` and `b`.",
+    "args": {}
+  },
+  "createdAt": "2026-11-28T00:00:00.000Z"
+}

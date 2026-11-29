@@ -36,7 +36,7 @@ Self-improving harnesses are now an active research and industry direction (from
 │                                                                         │
 │  coding-harness     program-writer     program-fixer     your programs  │
 │  harness-by-agent   write-by-harness   repair-harness    (any npm pkg)  │
-│  improve-by-check   check-by-command   custom judges                    │
+│  improve-by-check   check-by-command   check-by-cases    custom judges  │
 └────────────────────────────────────┬────────────────────────────────────┘
                                      │
            Single Local IPC Bridge   │   ctx · agent · tools · workspace
@@ -142,6 +142,21 @@ Each run executes one disciplined round:
 
 Because candidate edits can overfit, regress, or behave differently across models, nothing replaces the live version until it clears held-back checks (and every prior version stays one rollback away). And because `improve-by-check` is just a program, its selection rule, confirmation logic, and writer prompt are all yours to edit.
 
+The writer and the fixer are projects too, so the same loop improves them. `check-by-cases` is a judge for any run that hands a program over: it runs what was written in a copy of where it was written and holds the result against the run's case. It ships with nine writer cases and seven fixer cases (failing projects with the recorded error and journal a real fixer is handed, including one that cannot be fixed honestly):
+
+```bash
+trama examples check-by-cases
+cp -R ~/.trama/projects/program-writer ~/.trama/projects/my-writer   # judge a copy, not the live default
+
+trama run improve \
+  --arg project=my-writer --arg check=check-by-cases \
+  --arg from="$HOME/.trama/projects/check-by-cases/cases/{case}" \
+  --arg inputs="$(cat ~/.trama/projects/check-by-cases/cases/inputs.json)" \
+  --arg ask="What you want of the writer."
+```
+
+A case's expectations ride along in the run's arguments: the writer's contract does not declare them, so the runtime withholds them from the writer and hands them to the judge. If the copy wins, name it: `trama config updateWith my-writer`.
+
 ### 4. Plug in external coding agents on the exact same footing
 
 Need an existing coding agent (like Claude Code or any agent speaking the [Agent Client Protocol](https://agentclientprotocol.com))? Treat it as a tool (`tools.agent` / `workspace.agent`) or wrap it with `harness-by-agent`:
@@ -166,7 +181,7 @@ Nothing strategic is hardcoded in the runtime. Every role defaults to a real pro
 |---|---|---|---|
 | **Program Writer** (`create` / `update`) | `program-writer` | `write-by-harness` | `create --with`, `update --with`, `trama config createWith` / `updateWith` |
 | **Crash Fixer** (auto-repair) | `program-fixer` | `repair-harness` | `run --fix-with`, `trama config repairWith` |
-| **Run Evaluator** (independent judge) | *(none)* | `check-by-command` | `run --check`, `trama config --project <name> checkWith` |
+| **Run Evaluator** (independent judge) | *(none)* | `check-by-command`, `check-by-cases` | `run --check`, `trama config --project <name> checkWith` |
 | **Coding Harness** | `pi` via `agent.instruct` | `coding-harness`, `harness-by-agent` | Run the harness project directly |
 | **Evolution Loop** | *(none)* | `improve-by-check` | Run the loop project directly |
 
@@ -347,8 +362,8 @@ Per-project defaults are managed with `trama config --project <name>`: `checkWit
 
 trama ships as two packages — [`@trama-dev/runtime`](packages/runtime/README.md) and [`@trama-dev/cli`](packages/cli/README.md) — and is under active development (minor versions may change APIs; see [CHANGELOG.md](CHANGELOG.md)).
 
-- **Policy-as-programs is live:** `program-writer`, `program-fixer`, and all six example harnesses/judges/loops are standalone TypeScript projects. Only `agent.generate` still formats schema instructions inside the runtime.
-- **Early experimental evidence:** `coding-harness --arg programs=true` has been run modifying itself and creating tools, and `improve-by-check` has run improvement loops on both task programs and harnesses — so far only on small tasks and a single model family. Whether an evolved harness improves — and transfers to held-out tasks or other/weaker models — is empirical and model-dependent, not guaranteed by the runtime; trama supplies the versioning, held-back judging, and rollback machinery to measure what actually holds up. Automated evaluation of meta-programs (writers and fixers themselves) is not bundled yet.
+- **Policy-as-programs is live:** `program-writer`, `program-fixer`, and all seven example harnesses/judges/loops are standalone TypeScript projects. Only `agent.generate` still formats schema instructions inside the runtime.
+- **Early experimental evidence:** `coding-harness --arg programs=true` has been run modifying itself and creating tools, and `improve-by-check` has run improvement loops on both task programs and harnesses — so far only on small tasks and a single model family. Whether an evolved harness improves — and transfers to held-out tasks or other/weaker models — is empirical and model-dependent, not guaranteed by the runtime; trama supplies the versioning, held-back judging, and rollback machinery to measure what actually holds up. Evaluating the meta-programs themselves (writers and fixers) is bundled as `check-by-cases`; with a real model it has been run once on the writer and once on the fixer (small cases; in neither run did the rewritten version beat the baseline, so nothing was kept).
 - **Not yet implemented:** Live mid-run resume from a journal (unlike durable execution engines, `trama replay` answers calls in a dry run rather than resuming live work from step N) and Windows support.
 
 ## License

@@ -24,7 +24,7 @@
 // comes back, what is kept of it.
 import { ctx, agent, workspace, stripCodeFences } from "@trama-dev/runtime";
 
-const { program, error, journal, kept, types } = ctx.input.args as { program?: string; error?: string; journal?: string; kept?: boolean; types?: string };
+const { program, error, journal, kept, types: handed } = ctx.input.args as { program?: string; error?: string; journal?: string; kept?: boolean; types?: string };
 
 /** How an answer begins that says there is no fix. */
 const NO_FIX = "NO FIX:";
@@ -35,6 +35,10 @@ if (program === undefined || error === undefined) {
   // (Run by itself — as it is when a new version of it is validated — it has nothing to fix.)
   await ctx.done({ nothing: "to fix: it was not handed a program that failed, and what it failed with" });
 } else {
+  // The API a program has: as it was handed — or, handed none, as the runner's entry has it. (It is handed none where
+  // somebody other than the runner runs it in its seat. Asked for only then: where the runner runs it, nothing more
+  // is loaded for it.)
+  const types = handed ?? (await import("@trama-dev/runtime/runner")).programApi();
   // What the agent is asked. This wording is the policy, and is this program's to change.
   const ask =
     `Fix this program so it runs.\n\n` +

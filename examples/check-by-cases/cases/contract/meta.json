@@ -1,0 +1,14 @@
+{
+  "description": "Adds up the numbers of data.json.",
+  "parameters": {
+    "by?": "number: what the total is multiplied by (1)"
+  },
+  "returns": {
+    "total": "number"
+  },
+  "input": {
+    "prompt": "Add up the numbers of data.json, as `total`.",
+    "args": {}
+  },
+  "createdAt": "2026-11-28T00:00:00.000Z"
+}

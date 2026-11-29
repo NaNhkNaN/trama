@@ -1,0 +1,9 @@
+{"at":0,"kind":"run","v":1,"run":"2026-11-29T03-24-02-125Z-25343e","pid":26749,"started":"2026-11-29T03:24:02.125Z","project":"/home/you/.trama/projects/record","purpose":"run","depth":0,"timeout":60000,"maxRepairAttempts":1,"repairWith":"/home/you/.trama/projects/fixer"}
+{"at":5,"kind":"attempt","attempt":0,"dir":"/home/you/.trama/projects/record","program":{"sha256":"619370d69602a825c3e49c171da0846cfffb9182b96c77ebfda9ee986d477f11","bytes":263},"resumed":false,"state":{}}
+{"at":125,"kind":"call","seq":1,"endpoint":"/tools/read","request":{"path":"index.txt"}}
+{"at":126,"kind":"result","seq":1,"ms":0,"ok":true,"result":"report-2026.txt\n"}
+{"at":127,"kind":"call","seq":2,"endpoint":"/tools/read","request":{"path":"report-2026.txt\n"}}
+{"at":127,"kind":"result","seq":2,"ms":0,"ok":false,"error":"Error: File not found: report-2026.txt\n"}
+{"at":130,"kind":"exit","attempt":0,"code":1,"signal":null,"stdout":"","stderr":"/home/you/.trama/projects/record/program.ts:7\n  throw new Error(\"the report could not be loaded\");\n        ^\n\nError: the report could not be loaded\n    at <anonymous> (/home/you/.trama/projects/record/program.ts:7:9)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n\nNode.js v26.13.1\n","outcome":null}
+{"at":131,"kind":"fix-request","error":"program.ts exited with code 1\nstdout: \nstderr: /home/you/.trama/projects/record/program.ts:7\n  throw new Error(\"the report could not be loaded\");\n        ^\n\nError: the report could not be loaded\n    at <anonymous> (/home/you/.trama/projects/record/program.ts:7:9)\n    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)\n\nNode.js v26.13.1\n"}
+{"at":139,"kind":"child","run":"2026-11-29T03-24-02-264Z-bf0aff","journal":"/home/you/.trama/projects/fixer/logs/journal/2026-11-29T03-24-02-264Z-bf0aff.jsonl","purpose":"fix"}

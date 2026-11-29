@@ -382,6 +382,18 @@ export function programGuide(): string {
   );
 }
 
+/**
+ * The API a program has, as its author is shown it: what a program imports
+ * from "@trama-dev/runtime", declared, with what is said of each thing. It
+ * is what the runner hands whoever it asks to write a program, or to fix one
+ * (`types`) — and what such a program has by this where it is not handed it:
+ * run in its seat by somebody else, as a loop that holds one version of a
+ * writer against another runs it.
+ */
+export function programApi(): string {
+  return RUNTIME_TYPES;
+}
+
 /** What a project says of itself that is its contract: what it is for, what a run of it takes and gives. */
 const CONTRACT = ["description", "parameters", "returns"] as const;
 const VALIDATED_WITH = `A project is validated by a run of it with the arguments it is made with: what it requires is to be among them, or written as what may be absent ("name?").`;

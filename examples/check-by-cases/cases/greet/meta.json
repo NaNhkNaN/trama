@@ -1,0 +1,7 @@
+{
+  "input": {
+    "prompt": "Greet whoever is named by the argument `name` — \"world\" where none is given: give `greeting`, as \"Hello, <name>!\".",
+    "args": {}
+  },
+  "createdAt": "2026-11-28T00:00:00.000Z"
+}

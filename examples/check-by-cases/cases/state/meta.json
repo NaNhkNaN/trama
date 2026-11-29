@@ -1,0 +1,7 @@
+{
+  "input": {
+    "prompt": "Count its own runs, and give the count as `runs`.",
+    "args": {}
+  },
+  "createdAt": "2026-11-28T00:00:00.000Z"
+}

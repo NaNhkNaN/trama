@@ -22,17 +22,24 @@
 // that the work it does there is the work. A better harness is a better
 // writer; and the harness, through this, can be asked to update the harness.
 import { ctx, tools, workspace } from "@trama-dev/runtime";
-import { resolveProject, runProgram } from "@trama-dev/runtime/runner";
+import { programApi, resolveProject, runProgram } from "@trama-dev/runtime/runner";
 
-const { prompt, program, kept, types, copy, harness = "coding-harness", model, turns, seconds } = ctx.input.args as {
+// (Where it is not handed the API — run in its seat by somebody other than the runner, as a loop that holds one
+// version of it against another runs it — it has the API itself.)
+const { prompt, program, kept, types = programApi(), copy, harness = "coding-harness", model, turns, seconds } = ctx.input.args as {
   prompt?: string; program?: string; kept?: boolean; types?: string; copy?: string;
   harness?: string; model?: string; turns?: number; seconds?: number;
 };
 
-if (prompt === undefined || copy === undefined) {
+if (prompt === undefined) {
   // (Run by itself — as it is when a new version of it is validated — it has nothing to write.)
-  await ctx.done({ nothing: "to write: it was not handed what is asked, or where to work" });
+  await ctx.done({ nothing: "to write: it was not handed what is asked" });
 } else {
+  // Where the harness works: the copy this writer was handed — or, where it was handed none, its run's workspace,
+  // which is that copy in the place the runner gives it, and is asked where it is.
+  const where = copy ?? await workspace.shell("pwd -P").then(
+    (asked) => asked.stdout.trim(),
+    () => ctx.fail(`It was not handed where to work ("copy"), and its run has no workspace: a writer works in a copy of the project it writes for.`));
   // The harness, found before anything is asked of it — and where it is not there, said in this writer's own words:
   // a harness copied under another name is not found by the one this writer has for it.
   let its: string;
@@ -60,14 +67,14 @@ if (prompt === undefined || copy === undefined) {
       ? `What the program needs beside it — a package installed, a module it imports, a file it reads — you can make here: it is kept with the program, if the program then passes its validation.`
       : `Nothing you make here beside program.ts is kept.${making ? " (But what you say in meta.json is.)" : ""}`,
     `Write the whole of the ${making ? "" : "new "}program to program.ts: no partial patch. If the program is long-running (an HTTP server, say), it calls ctx.ready(...) once it is up, and handles SIGTERM and SIGINT to shut down cleanly.`,
-    ...(types ? [`The runtime's API, as a program has it:\n${types}`] : []),
+    `The runtime's API, as a program has it:\n${types}`,
     // (For a first program there is none to go by: some are shown — this project's own to choose, beside its program.)
     ...(making ? [`Programs, for what one looks like:\n${await tools.read("example-programs.txt")}`] : []),
   ].join("\n\n");
 
   const ran = await runProgram({
     projectDir: its,
-    workspaceDir: copy,
+    workspaceDir: where,
     maxRepairAttempts: 0,
     ...(seconds !== undefined && { timeout: seconds * 1000 }),
     args: { task, ...(model !== undefined && { model }), ...(turns !== undefined && { turns }) },

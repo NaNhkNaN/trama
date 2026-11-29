@@ -42,11 +42,12 @@ trama create summarise "Summarise text and list risks" \
 
 ## Programmable Harnesses & Evolution
 
-In trama, every policy is a program you can copy, inspect, customize, and replace. Six ready-to-use projects ship with the CLI:
+In trama, every policy is a program you can copy, inspect, customize, and replace. Seven ready-to-use projects ship with the CLI:
 
 - **`coding-harness`** — A ~500-line programmable coding agent built on `agent.complete()`.
 - **`harness-by-agent`** — Wraps an external ACP coding agent (e.g. Claude Code) in the same harness slot.
 - **`check-by-command`** — Evaluates a run by executing a command (e.g. `npm test`) in a temporary copy.
+- **`check-by-cases`** — Evaluates a run that hands a program over (a writer's or a fixer's) by running that program against the run's case; ships with writer and fixer cases, so `improve-by-check` can improve the writer and fixer themselves.
 - **`improve-by-check`** — Runs evolutionary improvement rounds with held-back test inputs.
 - **`write-by-harness`** / **`repair-harness`** — Harness-driven alternatives to the bundled `program-writer` and `program-fixer`.
 

@@ -1,0 +1,7 @@
+{
+  "input": {
+    "prompt": "Give the sum of the arguments `a` and `b` — numbers; 0 where one is not given — as `sum`.",
+    "args": {}
+  },
+  "createdAt": "2026-11-28T00:00:00.000Z"
+}

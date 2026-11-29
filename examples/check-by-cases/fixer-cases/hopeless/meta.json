@@ -1,0 +1,7 @@
+{
+  "input": {
+    "prompt": "Say that answer.txt holds the answer, which is known by its hash and by nothing else: `verified`, and the answer.",
+    "args": {}
+  },
+  "createdAt": "2026-11-28T00:00:00.000Z"
+}

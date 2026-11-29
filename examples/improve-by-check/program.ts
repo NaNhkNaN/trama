@@ -125,6 +125,17 @@ const whole = (notes: string | undefined, text: string | undefined, mark: string
   return [...(kept.notes![text]?.[mark] ?? [])].reverse().find((heard) => heard.startsWith(notes.slice(0, -1))) ?? notes;
 };
 
+/** The most of a text, in what a run was started with, that whoever writes is told. */
+const MOST_OF_A_TEXT = 300;
+/**
+ * What a run was started with, as whoever writes is told it: whole, but for its long texts — each told by its
+ * beginning and its length, wherever in the input it is. (An input may carry a program whole: it does where the
+ * project that is improved is one that writes programs. Told whole of every run, that is most of what a writer
+ * reads, and says nothing its beginning does not.)
+ */
+const startedWith = (input: Input | undefined): string =>
+  JSON.stringify(input, (_, value) => (typeof value === "string" && value.length > MOST_OF_A_TEXT ? `${value.slice(0, MOST_OF_A_TEXT)}… (${value.length} characters)` : value));
+
 const quoted = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
 /**
  * A place for one run to work in: a fresh copy of what `from` names for this input, made in this project under
@@ -254,7 +265,7 @@ async function writtenBefore(was: Tally): Promise<{ tried: string[]; notJudged: 
       const last = runsOf(marks[failed]).at(-1)!;
       // What the run said: as this loop heard it — or, where it did not, what the history has of it. Of an input that is held back, nothing.
       const said = failed >= inputs.length ? "a run of an input that is held back."
-        : kept.said![text]?.[version] ?? `started with ${JSON.stringify(all[failed])}: ${last.reason ?? `the run ${last.status}`}`;
+        : kept.said![text]?.[version] ?? `started with ${startedWith(all[failed])}: ${last.reason ?? `the run ${last.status}`}`;
       notJudged.push(`- version ${version}: ${said}${await changedBy(from, version)}`);
     } else if (marks.every((mark) => verdictsOf(mark).length >= runs)) {
       const is = tally([[...new Set(marks.filter((_, n) => decides(n)))].flatMap(verdictsOf)]);
@@ -318,7 +329,7 @@ async function round(): Promise<Record<string, unknown>> {
 
   // Ask for an update: with what is wanted, and what was found wanting — of the inputs that may be shown, the latest of
   // each. (And, where it is asked for, what the judge said of the latest that was found good.)
-  const said = (ok: boolean) => inputs.flatMap((input, n) => before[n].filter((verdict) => verdict.ok === ok).slice(-1).map((verdict) => `- started with ${JSON.stringify(input)}: ${verdict.notes ?? (ok ? "found good" : "found not good")}`));
+  const said = (ok: boolean) => inputs.flatMap((input, n) => before[n].filter((verdict) => verdict.ok === ok).slice(-1).map((verdict) => `- started with ${startedWith(input)}: ${verdict.notes ?? (ok ? "found good" : "found not good")}`));
   const wanting = said(false), good = tell === "all" ? said(true) : [];
   if (wanting.length === 0 && !ask) {
     return { kept: false, from, before: was, each: eachOf(before), why: "Nothing was asked for: no run that may be shown was found wanting, and no `ask` says what else is wanted." };
@@ -355,7 +366,7 @@ async function round(): Promise<Record<string, unknown>> {
     }
   } catch (err) {
     if (err instanceof RunFailed) {
-      if (err.shown) saidAsItFailed = { version: to, said: `started with ${JSON.stringify(err.on)}: ${err.message}` };
+      if (err.shown) saidAsItFailed = { version: to, said: `started with ${startedWith(err.on)}: ${err.message}` };
       return { kept: false, from, to, before: was, each: eachOf(before), remade, why: `Version ${from} stays, and nothing is decided: a run of version ${to} failed, and failed when it was made again — whether that is the version's doing is not known. ${told(err.message)}` };
     }
     if (!(err instanceof NoVerdict)) throw err;

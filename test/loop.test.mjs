@@ -202,6 +202,19 @@ function loopOver(t, first, candidates, judge = JUDGE) {
   };
 }
 
+test("what a run was started with is told to whoever writes with its long texts by their beginning and their length: an input that carries a program whole does not fill what the writer is told", async (t) => {
+  const it = loopOver(t, SAYS(["a"]), [SAYS(["a", "b"])]);
+  // (An input may carry more than its project's program reads: a text of 300 characters is told whole, a longer one is not — wherever in the input it is.)
+  const long = `import { ctx } from "@trama-dev/runtime";\n${"z".repeat(1000)}`, whole = "y".repeat(300);
+  const { result: ran, messages } = await it.round({ inputs: [{ word: "b", whole, carried: { program: long, n: 1 }, list: [long] }], ask: "Say every word in capitals." });
+  assert.equal(ran.result?.kept, true, messages.join("\n"));
+  const begun = JSON.stringify(`${long.slice(0, 300)}… (${long.length} characters)`);
+  assert.equal(it.prompts[0].split("\n\nOutput the complete updated program.ts.")[0],
+    `Say every word in capitals.\n\nRuns of the program as it is were checked, and these were found wanting:\n- started with {"word":"b","whole":"${whole}","carried":{"program":${begun},"n":1},"list":[${begun}]}: it is to say B, and said b`);
+  // (The run itself was started with all of it: what is told is shortened, and nothing else.)
+  assert.deepEqual(it.each()[0].input.carried, { program: long, n: 1 });
+});
+
 test("the loop keeps a version that is found better: it runs the program on each input, asks for an update with what was found wanting, runs the new one, and holds the two against each other", async (t) => {
   const it = loopOver(t, SAYS(["a"]), [SAYS(["a", "b"])]);
   // (One run is on record already, checked by the same judge: it is not paid for again.)
@@ -899,6 +912,19 @@ test("a run that failed is made again, once, and what the second comes to is wha
   const { result: mended } = await broken.round({ inputs: two });
   assert.deepEqual([mended.result.kept, mended.result.before, mended.result.after, mended.result.remade], [true, { ok: 1, of: 2, score: 0.5 }, { ok: 2, of: 2, score: 1 }, 1]);
   assert.match(broken.prompts[0], /found wanting:\n- started with \{"word":"cd"\}: The run failed, and failed when it was made again: [^]*the model could not be reached/);
+
+  // What a run that failed was started with is told as of any run — a long text in it by its beginning: as the loop
+  // heard the run fail, and as it reads it from the project's history where it has kept nothing of it.
+  writeFileSync(left, "2");
+  const carried = "n".repeat(400), begun = `started with {"word":"cd","carried":"${"n".repeat(300)}… (400 characters)"}: `;
+  const long = loopOver(t, first, [FALTERS(["ab", "cd"], left), SAYS([])]);
+  const longer = [{ word: "ab" }, { word: "cd", carried }];
+  await long.round({ inputs: longer });
+  const heard = join(long.at("improve"), "state.json");
+  assert.ok(readJson(heard).said[hashOf(first)][2].startsWith(begun), readJson(heard).said[hashOf(first)][2].slice(0, 120));
+  writeJson(heard, {});
+  await long.round({ inputs: longer });
+  assert.ok(long.prompts[1].includes(`\n- version 2: ${begun}`), long.prompts[1].slice(0, 1200));
 });
 
 // --- who writes ---

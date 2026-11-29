@@ -153,20 +153,25 @@ await ctx.done({ first, own, second });
 test("a project being made for a program is stopped when the program no longer wants it, when its run is stopped, and when its time is up", async (t) => {
   const WAITS = `import { ctx } from "@trama-dev/runtime";
 import { createProject } from "@trama-dev/runtime/runner";
+import { existsSync } from "node:fs";
 const stop = new AbortController();
-if (ctx.input.args.giveUp) setTimeout(() => stop.abort(), 300);
+// (It gives up once the model is being asked — which the file it is told of says — and not after a time that the
+// writer's start is to fit in: how long that takes is the machine's.)
+const { giveUp } = ctx.input.args as { giveUp?: string };
+if (giveUp) { const looks = setInterval(() => { if (existsSync(giveUp)) { clearInterval(looks); stop.abort(); } }, 20); }
 const made = await createProject("slow", "write slowly", { signal: stop.signal }).then(() => "created", (err: any) => String(err.message));
 await ctx.done({ made });
 `;
   const { fakeHome, projects, makerDir } = homeWith(t, WAITS);
+  const beingAsked = join(fakeHome, "being-asked");
   // A model that does not answer until it is told to stop.
   let asking = 0, stopped = 0;
   // (...and that takes a moment to let go once it is: a run is not over before what it was having made is.)
-  standIn(t, { ask: (_prompt, call) => new Promise((_resolve, reject) => { asking += 1; call.signal.addEventListener("abort", () => setTimeout(() => { stopped += 1; reject(new Error("stopped")); }, 150)); }) });
+  standIn(t, { ask: (_prompt, call) => new Promise((_resolve, reject) => { asking += 1; writeFileSync(beingAsked, ""); call.signal.addEventListener("abort", () => setTimeout(() => { stopped += 1; reject(new Error("stopped")); }, 150)); }) });
 
   await withEnv({ HOME: fakeHome }, async () => {
     // The program gives up: it is answered that the making was stopped, and goes on.
-    const gaveUp = await captureConsole("log", () => runProgram({ projectDir: makerDir, args: { giveUp: true }, timeout: 30_000 }));
+    const gaveUp = await captureConsole("log", () => runProgram({ projectDir: makerDir, args: { giveUp: beingAsked }, timeout: 30_000 }));
     assert.deepEqual([gaveUp.result.status, asking, stopped], ["done", 1, 1]);
     assert.match(gaveUp.result.result.made, /Aborted/);
     assert.equal(existsSync(join(projects, "slow")), false, "what was being made is taken away again");

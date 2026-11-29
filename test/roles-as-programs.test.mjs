@@ -489,3 +489,31 @@ test("the two type-check against the API a program has, as they are written", (t
     }
   }
 });
+
+test("a writer and a fixer that are not handed the API a program has have it themselves — programApi(), of the runner's entry: each can be run in its seat by whoever is not the runner, as a loop that holds one version of it against another does", async (t) => {
+  const it = scene(t);
+  const { programApi } = await import("../packages/runtime/dist/index.js");
+  assert.equal(typeof programApi, "function");
+  assert.equal(programApi(), RUNTIME_TYPES);
+  const asked = [];
+  llm.ask = async (prompt, call) => { asked.push(call.system); return GOOD(2); };
+  llm.repair = async (prompt) => { asked.push(prompt); return GOOD(3); };
+  cpSync(WRITER, it.at("a-writer"), { recursive: true });
+  cpSync(FIXER, it.at("a-fixer"), { recursive: true });
+  // Where each works: a copy of a project, as the runner hands one — here made by the test.
+  const work = makeTempDir("trama-roles-seat-");
+  t.after(() => cleanupTempDir(work));
+  createProjectFixture(work, { programSource: GOOD(1) });
+  const seat = (name, args) => it.inHome(() => runProgram({ projectDir: it.at(name), workspaceDir: work, args, timeout: 30_000 }));
+
+  assert.equal((await seat("a-writer", { prompt: "Say two.", program: GOOD(1), kept: false })).result.program.trim(), GOOD(2).trim());
+  assert.ok(asked[0].includes(`\n\nRuntime API:\n${RUNTIME_TYPES}\n\nExamples:\n`), asked[0].slice(0, 2000));
+  assert.equal((await seat("a-fixer", { program: "throw 1;\n", error: "it threw", kept: false })).result.program.trim(), GOOD(3).trim());
+  assert.ok(asked[1].includes(`\nRuntime types:\n${RUNTIME_TYPES}\n\nBroken program:\n`), asked[1].slice(0, 2000));
+  // Handed it — as the runner hands it — each tells what it was handed, and nothing of its own.
+  await seat("a-writer", { prompt: "Say two.", program: GOOD(1), kept: false, types: "THE API AS HANDED" });
+  await seat("a-fixer", { program: "throw 1;\n", error: "it threw", kept: false, types: "THE API AS HANDED" });
+  assert.equal(asked.length, 4);
+  assert.ok(asked[2].includes("\n\nRuntime API:\nTHE API AS HANDED\n\nExamples:\n") && !asked[2].includes(RUNTIME_TYPES));
+  assert.ok(asked[3].includes("\nRuntime types:\nTHE API AS HANDED\n\nBroken program:\n") && !asked[3].includes(RUNTIME_TYPES));
+});

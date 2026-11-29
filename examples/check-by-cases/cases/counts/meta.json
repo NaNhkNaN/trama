@@ -1,0 +1,7 @@
+{
+  "input": {
+    "prompt": "Count its own runs: keep the count in the state, and give it as `runs` (1 on the first).",
+    "args": {}
+  },
+  "createdAt": "2026-11-28T00:00:00.000Z"
+}

@@ -283,7 +283,7 @@ test("a version's line has a mark of what the project took and gave when the ver
 
 test("the examples say what they are for, take and give — those a runner starts in a role among them: each is read as it is written", async () => {
   const said = {};
-  for (const name of ["coding-harness", "improve-by-check", "check-by-command", "repair-harness"]) {
+  for (const name of ["coding-harness", "improve-by-check", "check-by-command", "check-by-cases", "repair-harness"]) {
     said[name] = await describeProject(join(REPO_ROOT, "examples", name));
     assert.ok(typeof said[name].description === "string" && said[name].description.length > 40, name);
     assert.equal(said[name].schema.returns.type, "object", name);

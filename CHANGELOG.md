@@ -2,6 +2,19 @@
 
 Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together under one version. (Through 0.8.0 there was a third with them, `@trama-dev/session`: see what 0.9.0 removed.)
 
+## Unreleased
+
+### Added
+
+- **A judge of who writes: `check-by-cases`, an example, with cases.** A checker for a run that hands a program over — a writer's, a fixer's. It runs what was written, in a copy of where it was written, on what the run's case says — `expect` (runs in order in the one copy, each with what its result is to have, or the shape it is to be of), `files` (what is to be there beside the program), `says` (what the project is to say of itself after its making) — and its verdict is the part of that which held; or `none`: that there is no program to be had, and the work is good where none was handed over, with why. A case is a project as it is before the writing, and what the writer's run is started with: what of that the writer does not say it takes is not given to it, and is handed to the checker. Nine cases of a writer come with it (`cases/`, and their list, `cases/inputs.json`): five of a program's next version, four of a project's first. And seven of a fixer (`fixer-cases/`): projects that fail — a slip, the API used wrongly, a file that is wrong, a fault in a second file, one only the record shows, a long program, and one that cannot be fixed — each with what a fixer is handed of the failure, the error and the failed run's record, taken from the failure itself. With the loop (`improve-by-check`) a version of a writer, or of a fixer, is held against another, run in its seat — a fresh copy of each case: `trama run improve --arg project=<a copy of the writer> --arg check=check-by-cases --arg from=…/cases/{case} --arg inputs=…`; the example's README says how. Nothing of the runner was changed for it.
+- **`programApi()`** (of `@trama-dev/runtime/runner`): the API a program has, as its author is shown it — what the runner hands whoever it asks to write a program or to fix one, as `types`.
+
+### Changed
+
+- **A writer or a fixer that is not handed the API has it itself.** `program-writer`, `program-fixer` and `write-by-harness`, run by somebody other than the runner — the loop, a person — told their agent `undefined` in the place of the API; they tell it `programApi()` now. Handed the API, they tell what they were handed, as before. (The two that come with the runtime are another than came with 0.10.0: where one of them is among your projects that is said, once, and yours is left as it is.)
+- **`write-by-harness` works in its run's workspace where it is not handed where its copy is** (`copy`) — and says that there is nowhere to work where the run has no workspace either. It did nothing then, and said it had nothing to write. (With nothing asked of it, it says so as it did, in fewer words: `to write: it was not handed what is asked`.)
+- **The loop (`improve-by-check`) tells whoever writes what a run was started with, with its long texts by their beginning**: a text of more than 300 characters, wherever in an input it is, as its first 300 and its length. An input that carries a program whole — a writer's case does — was told whole, of every run that was told.
+
 ## 0.10.0 — 2026-11-28
 
 ### Added

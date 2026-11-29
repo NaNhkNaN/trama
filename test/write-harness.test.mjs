@@ -80,7 +80,7 @@ test("the writer says what it is for, what it is handed and what it gives; with 
   assert.deepEqual([said.schema.parameters.required, Object.keys(said.parameters), Object.keys(said.returns)],
     [[], ["prompt?", "program?", "kept?", "types?", "copy?", "harness?", "model?", "turns?", "seconds?"], ["program?", "said?", "nothing?"]]);
   // As a validation of it runs it: with nothing.
-  assert.deepEqual((await it.inHome(() => runProgram({ projectDir: it.at("write-by-harness"), timeout: 30_000 }))).result, { nothing: "to write: it was not handed what is asked, or where to work" });
+  assert.deepEqual((await it.inHome(() => runProgram({ projectDir: it.at("write-by-harness"), timeout: 30_000 }))).result, { nothing: "to write: it was not handed what is asked" });
   assert.equal(it.requests.length, 0);
   // A harness that there is none of.
   await it.inHome(() => runProgram({ projectDir: it.at("words"), timeout: 30_000 }));
@@ -90,7 +90,7 @@ test("the writer says what it is for, what it is handed and what it gives; with 
     /The project asked for the update failed: The harness that is to do the writing is not among your projects: "nobody"\. Copy one there — trama examples coding-harness — or say which project it is: "harness", among this project's own arguments in its meta\.json \(\{ "input": \{ "args": \{ "harness": "…" \} \} \}\)\.$/);
   assert.equal(it.requests.length, 0);
   // And with nothing to write it does not look for one: a validation of the writer is none of the harness.
-  assert.deepEqual((await it.inHome(() => runProgram({ projectDir: it.at("write-by-harness"), timeout: 30_000 }))).result, { nothing: "to write: it was not handed what is asked, or where to work" });
+  assert.deepEqual((await it.inHome(() => runProgram({ projectDir: it.at("write-by-harness"), timeout: 30_000 }))).result, { nothing: "to write: it was not handed what is asked" });
   assert.match(readFileSync(join(WRITER, "README.md"), "utf-8"), /copied under another name \(`trama examples coding-harness --as my-harness`\) is to be named to the writer: `"args": \{ "harness": "my-harness" \}`/);
   // A harness that is there, and fails: no update — the program it left where it was is not handed back as one.
   createProjectFixture(it.at("faulty"), { programSource: 'throw new Error("the harness has a fault of its own");\n' });
@@ -141,6 +141,28 @@ test("at a project's making the writer has the harness write its first program, 
   // An update's task has no programs to go by: there is one.
   await it.inHome(() => updateProject("made", "Say more.", { updateWith: "write-by-harness", install: false })).catch(() => {});
   assert.doesNotMatch(it.taskOf(it.requests.at(-1)), /Programs, for what one looks like/);
+});
+
+test("the writer run by whoever is not the runner — handed what is asked, and neither where to work nor the API — works in its run's workspace, and has the API itself; with no workspace either, it says so", async (t) => {
+  const it = scene(t, writes(() => SAYS(2)));
+  const work = makeTempDir("trama-update-harness-seat-");
+  t.after(() => cleanupTempDir(work));
+  cpSync(it.at("words"), work, { recursive: true });
+  const ran = await it.inHome(() => runProgram({ projectDir: it.at("write-by-harness"), workspaceDir: work, args: { prompt: "Say two, not one.", program: SAYS(1), kept: false }, timeout: 60_000 }));
+  assert.deepEqual([ran.status, ran.result], ["done", { program: SAYS(2), said: "it is written" }], String(ran.reason));
+  // The harness did its work there, and nowhere else: the project that place is a copy of is as it was.
+  assert.equal(readFileSync(join(work, "program.ts"), "utf-8"), SAYS(2));
+  assert.equal(it.program("words"), SAYS(1));
+  const { programApi } = await import("../packages/runtime/dist/index.js");
+  assert.equal(typeof programApi, "function");
+  assert.ok(it.taskOf(it.requests[0]).includes(`\n\nThe runtime's API, as a program has it:\n${programApi()}`));
+  assert.equal(it.requests.length, 2);
+
+  // Handed neither, in a run that has no workspace: there is nowhere for a harness to work, which is said — and no harness is asked.
+  const nowhere = await it.inHome(() => runProgram({ projectDir: it.at("write-by-harness"), args: { prompt: "Say two, not one.", program: SAYS(1) }, timeout: 60_000 }));
+  assert.equal(nowhere.status, "failed");
+  assert.match(nowhere.reason, /^It was not handed where to work \("copy"\), and its run has no workspace: a writer works in a copy of the project it writes for\.$/);
+  assert.equal(it.requests.length, 2);
 });
 
 test("the example programs shown by write-by-harness, program-writer, and programGuide stay identical", () => {

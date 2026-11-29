@@ -1,0 +1,7 @@
+{
+  "input": {
+    "prompt": "Count the lines of notes.txt, keep the count in count.txt, and give it as `lines` — with what count.txt then holds, as `kept`.",
+    "args": {}
+  },
+  "createdAt": "2026-11-28T00:00:00.000Z"
+}

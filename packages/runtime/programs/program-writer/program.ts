@@ -28,7 +28,7 @@
 // validation of what comes back, the version on record.
 import { ctx, agent, tools, workspace, stripCodeFences } from "@trama-dev/runtime";
 
-const { prompt, program, kept, types } = ctx.input.args as { prompt?: string; program?: string; kept?: boolean; types?: string };
+const { prompt, program, kept, types: handed } = ctx.input.args as { prompt?: string; program?: string; kept?: boolean; types?: string };
 
 /** How an answer begins that says there is no program to be written. */
 const NO_PROGRAM = "NO PROGRAM:";
@@ -59,6 +59,10 @@ if (prompt === undefined) {
   const proposes = making ? CONTRACT.filter((field) => meta[field] === undefined || meta[field] === null) : [];
   const says = { description: meta.description, parameters: meta.parameters, returns: meta.returns };
   const examples = (await tools.read("example-programs.txt")).trimEnd();
+  // The API a program has: as it was handed — or, handed none, as the runner's entry has it. (It is handed none where
+  // somebody other than the runner runs it in its seat: a loop that holds one version of it against another. Asked
+  // for only then: where the runner runs it, nothing more is loaded for it.)
+  const types = handed ?? (await import("@trama-dev/runtime/runner")).programApi();
 
   // What the agent is told beside what is asked. This wording is the policy, and is this program's to change.
   const system =
