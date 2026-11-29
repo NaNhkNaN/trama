@@ -215,13 +215,13 @@ export interface ReplayResult {
 /** A version of a project's program, as its history has it (history/NNNN.ts, and a line of history/index.jsonl). */
 export interface HistoryVersion {
   version: number;
-  /** Why it came: "create", "update", "repair", "rollback" — or "found": the program was not on record when it was run, or was to be replaced. */
+  /** Why it came: "create", "update", "repair", "rollback" — "found": the program was not on record when it was run, or was to be replaced — or "came": it came with a runtime, in the place of the one that came with an earlier (of the runtime's own writer and fixer). */
   reason: string;
   /** When, as an ISO time. */
   at: string;
   /** The hash of its text (sha256). A run is of the version whose text its program was. */
   sha256?: string;
-  /** What it was made for: the prompt of a create or an update, the failure a repair mended. */
+  /** What it was made for: the prompt of a create or an update, the failure a repair mended — the runtime one came with. */
   detail?: string;
   /** Of a rollback: the version whose text it is. */
   from?: number;

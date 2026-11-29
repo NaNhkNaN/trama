@@ -10,9 +10,10 @@ import { LATEST_LOG_PATH } from "./context.js";
 import { readProjectMeta } from "./meta.js";
 import {
   ensureProjectScaffold, isDirectory, loadConfig, loadProjectConfig, loadState, namesAPath,
-  OWN_FIXER, OWN_PROGRAMS, OWN_WRITER, projectNamed, projectsDir, putInProject,
-  resolveProject, resolveRoleProject, validateProjectName,
+  projectNamed, projectsDir, putInProject,
+  resolveProject, validateProjectName,
 } from "./project.js";
+import { OWN_FIXER, OWN_PROGRAMS, OWN_WRITER, resolveRoleProject } from "./own-programs.js";
 export { projectsDir, resolveProject, setConfig, validateProjectName } from "./project.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import {

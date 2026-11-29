@@ -26,7 +26,8 @@ import { createIPCServer, listen, closeServer } from "./ipc-server.js";
 import { openJournal, type Journal } from "./journal.js";
 import { messageOf } from "./errors.js";
 import { canonicalJson } from "./serializable.js";
-import { checkedRepairAttempts, checkedTimeout, ensureProjectScaffold, loadProjectConfig, loadState, ownProgram, OWN_FIXER, requireProject, resolveRoleProject, saveState } from "./project.js";
+import { checkedRepairAttempts, checkedTimeout, ensureProjectScaffold, loadProjectConfig, loadState, requireProject, saveState } from "./project.js";
+import { ownProgram, OWN_FIXER, resolveRoleProject } from "./own-programs.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import { contractForVersion, copyToHistory, noteRun, programHashOf, readHistory, recordAsFound, textOfVersion, versionWith } from "./history.js";
 import {

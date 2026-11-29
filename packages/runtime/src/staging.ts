@@ -17,7 +17,7 @@ import { basename, dirname, join, relative } from "path";
 import { tmpdir } from "os";
 import { createHash, randomBytes } from "crypto";
 import type { RolledBack } from "./runner-types.js";
-import { withHeld, type Held } from "./contract.js";
+import { heldIn, withHeld, type Held } from "./contract.js";
 import { guardPath, identityOf, projectAt, realRootOf, wayTo } from "./path-guard.js";
 import { ITSELF, copyTree, differences, entryAt, pathAsListed, readTree, thingOf, type Thing, type Tree } from "./tree.js";
 import { mergeTree, type Unmerged } from "./merge.js";
@@ -595,6 +595,58 @@ export function installValidatedProgram(
     () => recordVersion(projectDir, validated.source, reason, prompt, notes, from, says?.held),
     says ? () => says.text : undefined,
   );
+}
+
+/**
+ * Put a program that comes with the runtime in the place of the one a
+ * project has — the project being one the runtime put among the user's, its
+ * program still as it came: the program, what the project says of itself
+ * (meta.json), and what the runtime has beside them for it. It is a version
+ * on record (`came`, with which runtime), after the program as it was —
+ * which is put on record first, where it is not — and so gone back from as
+ * any version is. Nothing is run, and nothing validated: it came with the
+ * runtime that is at work.
+ *
+ * All of it or none. What is beside the program is put there first, each
+ * file in one move, and put back as it was where the program cannot then
+ * take its place — as where it is not to be replaced at all (see
+ * whyNotReplaceable): the project is then as it was.
+ *
+ * Returns the version it is, and the one the program was — or nothing, where
+ * the project has all of it already: another runner brought it up meanwhile.
+ * (Two that do so at the same moment may each make a version of it, with the
+ * one text: as two that go back to one version at once do.)
+ */
+export function bringUpProgram(
+  projectDir: string,
+  own: { program: string; meta: string; beside: Record<string, string> },
+  detail: string,
+): { version: number; was?: number } | undefined {
+  const has = (path: string): Buffer | null => { try { return readFileSync(guardPath(projectDir, path)); } catch { return null; } };
+  const same = (path: string, text: string): boolean => has(path)?.equals(Buffer.from(text)) === true;
+  if (same("program.ts", own.program) && same("meta.json", own.meta) && Object.entries(own.beside).every(([path, text]) => same(path, text))) return undefined;
+  // The project as it is, on record first where it is not: what it was is a version, and can be gone back to.
+  recordAsFound(projectDir);
+  const was = textIsOf(projectDir);
+  const held = heldIn(JSON.parse(own.meta) as { parameters?: unknown; returns?: unknown });
+  const put: Array<[string, Buffer | null]> = [];
+  try {
+    for (const [path, text] of Object.entries(own.beside)) {
+      const old = has(path);
+      stageFileInProject(projectDir, path, text).commit();
+      put.push([path, old]);
+    }
+    const version = commitProgramVersion(projectDir, own.program, () => recordVersion(projectDir, own.program, "came", detail, [], {}, held), () => own.meta);
+    return { version, ...(was !== undefined && { was }) };
+  } catch (err) {
+    for (const [path, old] of put) {
+      try {
+        if (old === null) rmSync(guardPath(projectDir, path), { force: true });
+        else stageFileInProject(projectDir, path, old).commit();
+      } catch { /* (Not to be put back: said by what is thrown.) */ }
+    }
+    throw err;
+  }
 }
 
 /**

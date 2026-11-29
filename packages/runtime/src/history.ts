@@ -24,7 +24,7 @@ const fileOfVersion = (version: number): string => `${String(version).padStart(4
 const WRITTEN_FROM = ["update", "repair"];
 
 /** The index.jsonl field that carries the detail for each kind of versioned change. */
-const HISTORY_DETAIL_FIELD: Record<string, string> = { create: "prompt", update: "prompt", repair: "error" };
+const HISTORY_DETAIL_FIELD: Record<string, string> = { create: "prompt", update: "prompt", repair: "error", came: "with" };
 
 /** Where what versions were made under is kept, as it was written: each by its mark. */
 const CONTRACTS = join("history", "contracts");

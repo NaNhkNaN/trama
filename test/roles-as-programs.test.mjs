@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, readFileSync, readdirSync, realpathSync } from "fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, readdirSync, realpathSync } from "fs";
 import { join } from "path";
 import { llm } from "./fake-llm.mjs";
-import { createProject, runProgram, updateProject } from "../packages/runtime/dist/index.js";
+import { createProject, readHistory, rollbackProject, runProgram, updateProject } from "../packages/runtime/dist/index.js";
 import { RUNTIME_TYPES } from "../packages/runtime/dist/runner.js";
 import { execFile, execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
-import { ownMark } from "../packages/runtime/dist/project.js";
+import { ownMark } from "../packages/runtime/dist/own-programs.js";
+import { bringUpProgram } from "../packages/runtime/dist/staging.js";
 import { REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, readJson, withEnv, writeJson, writeText } from "./helpers.mjs";
 
 // Who writes a project's program, and who fixes one that failed, where nobody is named: two programs that come with
@@ -405,69 +407,164 @@ test("the program is program.ts as the agent left it, where its answer says so �
   assert.equal(programOf("fails"), BROKEN);
 });
 
-test("where a later runtime comes with another writer than the one among the user's projects, it is said once — whether the user's is as it came, and what to do — and the user's is left as it is, and is who writes", async (t) => {
+test("where a later runtime comes with another writer than the one among the user's projects: one that is as it came is brought up — as a version on record, said once, and gone back from as any version is — and one that was changed is left as it is, and said to be", async (t) => {
   const it = scene(t);
   llm.ask = async () => GOOD(1);
   const NOTES = join(it.fakeHome, ".trama", "came-with.json");
-  const version = readJson(join(REPO_ROOT, "packages", "runtime", "package.json")).version;
-  const said = async (name) => (await it.heard(() => createProject(name, "say a number"))).said.filter((line) => /comes with another/.test(line));
+  const version = readJson(join(REPO_ROOT, "packages", "runtime", "package.json")).version, V = version.replace(/\./g, "\\.");
+  const sha = (text) => createHash("sha256").update(text).digest("hex");
+  const writer = it.at("program-writer"), programOf = (name) => readFileSync(join(it.at(name), "program.ts"), "utf-8");
+  const OWN = readFileSync(join(WRITER, "program.ts"), "utf-8");
+  /** What is said of the writer as a project is made — but that it was put there. */
+  const told = async (name) => (await it.heard(() => createProject(name, "say a number"))).said.filter((line) => /comes with another|as it came with|as it comes with/.test(line));
+  const versions = () => readFileSync(join(writer, "history", "index.jsonl"), "utf-8").trim().split("\n").map((line) => JSON.parse(line)).filter((line) => line.version);
   await it.inHome(() => createProject("one", "say a number"));
-  // On record, beside the projects: what was put there, and by which runtime — the mark of its files.
-  const came = { runtime: version, mark: ownMark("program-writer") };
+  // On record, beside the projects: what was put there, and by which runtime — the mark of its files, and of its README.
+  const came = { runtime: version, mark: ownMark("program-writer"), files: ["example-programs.txt", "meta.json", "program.ts"], readme: sha(readFileSync(join(WRITER, "README.md"), "utf-8")) };
   assert.deepEqual(readJson(NOTES), { "program-writer": { came, seen: came } });
   // (The mark is of what the program does: a README of the user's own, and a package.json written over, make it no
   // other. A file of it that is gone does — and is told from one with nothing in it.)
-  writeText(join(it.at("program-writer"), "README.md"), "mine\n");
-  writeJson(join(it.at("program-writer"), "package.json"), { type: "module", name: "mine" });
-  assert.equal(ownMark("program-writer", it.at("program-writer")), came.mark);
+  writeText(join(writer, "README.md"), "mine\n");
+  writeJson(join(writer, "package.json"), { type: "module", name: "mine" });
+  assert.equal(ownMark("program-writer", writer), came.mark);
   const apart = makeTempDir("trama-mark-");
   t.after(() => cleanupTempDir(apart));
-  cpSync(it.at("program-writer"), apart, { recursive: true });
+  cpSync(writer, apart, { recursive: true });
   rmSync(join(apart, "example-programs.txt"));
   const gone = ownMark("program-writer", apart);
   writeText(join(apart, "example-programs.txt"), "");
   assert.equal(new Set([came.mark, gone, ownMark("program-writer", apart)]).size, 3);
-  // Nothing more is said while the runtime is the one that was last looked under — whatever is done to the project.
-  writeText(join(it.at("program-writer"), "program.ts"), BY_LENGTH);
-  assert.deepEqual(await said("two"), []);
-  assert.notEqual(ownMark("program-writer", it.at("program-writer")), came.mark);
+  // Nothing is said, and nothing done, while the runtime is the one that was last looked under — whatever is done to the project.
+  writeText(join(writer, "program.ts"), BY_LENGTH);
+  assert.deepEqual([await told("two"), programOf("program-writer"), programOf("two")], [[], BY_LENGTH, GOOD(12)]);
+  assert.notEqual(ownMark("program-writer", writer), came.mark);
 
-  // As an earlier runtime left things: the copy as it came then, untouched since — and this runtime comes with another.
-  const earlier = { runtime: "0.0.1", mark: ownMark("program-writer", it.at("program-writer")) };
-  writeJson(NOTES, { "program-writer": { came: earlier, seen: earlier } });
-  const told = await said("three");
-  assert.equal(told.length, 1, told.join("\n"));
-  assert.match(told[0], new RegExp(`^\\[trama\\] program-writer among your projects \\(.*/\\.trama/projects/program-writer\\) is as it came with trama 0\\.0\\.1, and trama ${version.replace(/\./g, "\\.")} comes with another \\(.*/programs/program-writer\\)\\. Yours is still the one that writes a project's program: to have the new one, move yours away — it is put there anew\\.$`));
-  // The user's is who wrote, and is as it was. And it is said once: looked at under this runtime, from here on.
-  assert.deepEqual([readFileSync(join(it.at("three"), "program.ts"), "utf-8"), readFileSync(join(it.at("program-writer"), "program.ts"), "utf-8")], [GOOD(12), BY_LENGTH]);
-  assert.deepEqual(readJson(NOTES), { "program-writer": { came: earlier, seen: came } });
-  assert.deepEqual(await said("four"), []);
+  /** As an earlier runtime left things: what is there now is noted as what came with that one, untouched since. */
+  const asItCameWith = (runtime, more = {}) => { const earlier = { runtime, mark: ownMark("program-writer", writer), ...more }; writeJson(NOTES, { "program-writer": { came: earlier, seen: earlier } }); };
 
-  // Changed by the user since it came: said as that.
+  // As it came with an earlier runtime — and this one comes with another: it is brought up. On record as a version,
+  // with the one it was before it; and said, once, with how that one is had again.
+  // (Of its README another is noted than is there: the one there is the user's own.)
+  asItCameWith("0.0.1", { readme: sha("as it came then\n") });
+  const up = await told("three");
+  assert.equal(up.length, 1, up.join("\n"));
+  const [was, now] = versions().slice(-2);
+  assert.deepEqual([was.sha256, now.reason, now.with, now.sha256], [sha(BY_LENGTH), "came", `trama ${version}`, sha(OWN)]);
+  assert.match(up[0], new RegExp(`^\\[trama\\] program-writer among your projects \\(.*/\\.trama/projects/program-writer\\) was as it came with trama 0\\.0\\.1, and is now as it comes with trama ${V}: its version ${now.version}\\. To have the one before again: trama rollback program-writer ${was.version}\\.$`));
+  assert.deepEqual((({ reason, detail }) => ({ reason, detail }))((await it.inHome(() => readHistory(writer))).versions.at(-1)), { reason: "came", detail: `trama ${version}` });
+  // The runtime's is who wrote. What makes the program what it is, is as the runtime has it; what does not is left: a README of the user's own, its package.json.
+  assert.equal(programOf("three").trim(), GOOD(1).trim());
+  const { "README.md": readme, "package.json": pkg, ...its } = filesOf(writer), { "README.md": _readme, "package.json": _pkg, ...own } = filesOf(WRITER);
+  assert.deepEqual([its, readme, JSON.parse(pkg).name], [own, "mine\n", "mine"]);
+  // Noted as come with this runtime; and done once: nothing more is said, and no version more made.
+  assert.deepEqual(readJson(NOTES), { "program-writer": { came, seen: came } });
+  assert.deepEqual([await told("four"), versions().at(-1).version], [[], now.version]);
+
+  // Gone back from as from any version: the one before is the program again. And it stays — it is no longer as it
+  // came, and is the user's choice: a runtime that comes with the same says nothing of it, and touches nothing.
+  await it.inHome(() => rollbackProject("program-writer", was.version));
+  assert.equal(programOf("program-writer"), BY_LENGTH);
+  writeJson(NOTES, { "program-writer": { came, seen: { ...came, runtime: "0.0.2" } } });
+  assert.deepEqual([await told("five"), programOf("program-writer"), programOf("five")], [[], BY_LENGTH, GOOD(12)]);
+
+  // What the runtime has beside the program is brought up with it; and its README, where that is as it came too — which is noted, of what came.
+  const EXAMPLES = join(writer, "example-programs.txt");
+  writeText(EXAMPLES, "of an earlier runtime\n");
+  asItCameWith("0.0.1", { readme: sha("mine\n") });
+  assert.equal((await told("six")).length, 1);
+  assert.deepEqual([programOf("program-writer"), readFileSync(EXAMPLES, "utf-8"), readFileSync(join(writer, "README.md"), "utf-8")], [OWN, readFileSync(join(WRITER, "example-programs.txt"), "utf-8"), readFileSync(join(WRITER, "README.md"), "utf-8")]);
+
+  // Whether it is as it came is asked of the files it came as, which are noted — and not of those this runtime has:
+  // one that came with fewer is as it came still, and has the file more from now on.
+  writeText(join(writer, "program.ts"), BY_LENGTH);
+  rmSync(EXAMPLES);
+  const fewer = ["meta.json", "program.ts"];
+  writeJson(NOTES, { "program-writer": { came: { runtime: "0.0.1", mark: ownMark("program-writer", writer, fewer), files: fewer }, seen: { runtime: "0.0.1", mark: "of other files" } } });
+  assert.match((await told("sixmore")).join("\n"), /^\[trama\] program-writer among your projects \(.*\) was as it came with trama 0\.0\.1, and is now as it comes with trama [^\n]*$/);
+  assert.deepEqual([programOf("program-writer"), readFileSync(EXAMPLES, "utf-8"), readJson(NOTES)], [OWN, readFileSync(join(WRITER, "example-programs.txt"), "utf-8"), { "program-writer": { came, seen: came } }]);
+
+  // A program its owner has made read-only is not replaced — by this either: said, once, with why; and the project is
+  // as it was: what was beside the program is there again as it was, and what was not there is not.
+  if (process.getuid?.() !== 0) {
+    writeText(join(writer, "program.ts"), BY_LENGTH);
+    rmSync(EXAMPLES);
+    writeText(join(writer, "README.md"), "mine too\n");
+    chmodSync(join(writer, "program.ts"), 0o444);
+    asItCameWith("0.0.1", { readme: sha("mine too\n") });
+    const not = await told("seven");
+    assert.equal(not.length, 1, not.join("\n"));
+    assert.match(not[0], new RegExp(`^\\[trama\\] trama ${V} comes with another program-writer \\(.*/programs/program-writer\\) than the one among your projects \\(.*/\\.trama/projects/program-writer\\), which is as it came with trama 0\\.0\\.1 — and it could not be put in its place: The program cannot be replaced: .*program\\.ts is read-only\\. Yours is still the one that writes a project's program\\.$`));
+    assert.deepEqual([programOf("program-writer"), existsSync(EXAMPLES), readFileSync(join(writer, "README.md"), "utf-8"), programOf("seven")], [BY_LENGTH, false, "mine too\n", GOOD(12)]);
+    assert.deepEqual(await told("eight"), []);
+    chmodSync(join(writer, "program.ts"), 0o644);
+  }
+
+  // Changed by the user since it came: said as that, and left as it is.
+  writeText(join(writer, "program.ts"), BY_LENGTH);
   const other = { runtime: "0.0.1", mark: "the mark of other files" };
   writeJson(NOTES, { "program-writer": { came: other, seen: other } });
-  const changed = await said("five");
+  const changed = await told("nine");
   assert.equal(changed.length, 1, changed.join("\n"));
-  assert.match(changed[0], new RegExp(`^\\[trama\\] trama ${version.replace(/\./g, "\\.")} comes with another program-writer \\(.*/programs/program-writer\\) than the one among your projects \\(.*/\\.trama/projects/program-writer\\), which is not as it came\\. Yours is the one that writes a project's program, and is left as you have it\\.$`));
+  assert.match(changed[0], new RegExp(`^\\[trama\\] trama ${V} comes with another program-writer \\(.*/programs/program-writer\\) than the one among your projects \\(.*/\\.trama/projects/program-writer\\), which is not as it came\\. Yours is the one that writes a project's program, and is left as you have it\\.$`));
+  assert.deepEqual([programOf("program-writer"), programOf("nine"), readJson(NOTES)], [BY_LENGTH, GOOD(12), { "program-writer": { came: other, seen: came } }]);
+  assert.deepEqual(await told("ten"), []);
   // Where what this runtime comes with is what the one before came with, there is nothing new to say of.
   writeJson(NOTES, { "program-writer": { came: other, seen: { runtime: "0.0.1", mark: came.mark } } });
-  assert.deepEqual(await said("six"), []);
+  assert.deepEqual(await told("eleven"), []);
   assert.deepEqual(readJson(NOTES)["program-writer"].seen, came);
-  // With no note of it (the file gone), one that is not the runtime's own is said to be not as it came, once; nothing is noted as come.
+  // With no note of it (the file gone), one that is not the runtime's own is said to be not as it came, once, and left; nothing is noted as come.
   rmSync(NOTES);
-  assert.equal((await said("seven")).length, 1);
-  assert.deepEqual([readJson(NOTES), await said("eight")], [{ "program-writer": { seen: came } }, []]);
+  assert.equal((await told("twelve")).length, 1);
+  assert.deepEqual([readJson(NOTES), await told("thirteen"), programOf("program-writer")], [{ "program-writer": { seen: came } }, [], BY_LENGTH]);
   // Moved away, it is put there anew, as this runtime has it — and noted so; the one moved away is a project still.
-  renameSync(it.at("program-writer"), it.at("writer-of-mine"));
-  await it.inHome(() => createProject("nine", "say a number"));
-  assert.deepEqual([filesOf(it.at("program-writer")), readJson(NOTES)], [filesOf(WRITER), { "program-writer": { came, seen: came } }]);
-  await it.inHome(() => createProject("ten", "say a number", { createWith: "writer-of-mine" }));
-  assert.equal(readFileSync(join(it.at("ten"), "program.ts"), "utf-8"), GOOD(12));
+  renameSync(writer, it.at("writer-of-mine"));
+  await it.inHome(() => createProject("fourteen", "say a number"));
+  assert.deepEqual([filesOf(writer), readJson(NOTES)], [filesOf(WRITER), { "program-writer": { came, seen: came } }]);
+  await it.inHome(() => createProject("fifteen", "say a number", { createWith: "writer-of-mine" }));
+  assert.equal(programOf("fifteen"), GOOD(12));
   // (A note that cannot be read is no note: nothing fails for it.)
   // (And one that is as this runtime has it, of which nothing is noted, is spoken of to nobody: it is noted as come.)
   writeText(NOTES, "{ not json");
-  assert.deepEqual(await said("eleven"), []);
+  assert.deepEqual(await told("sixteen"), []);
   assert.deepEqual(readJson(NOTES), { "program-writer": { came, seen: came } });
+  // One that the user made what this runtime has is as it came with this one: a later runtime brings it up.
+  writeJson(NOTES, { "program-writer": { came: other, seen: other } });
+  assert.deepEqual([await told("seventeen"), readJson(NOTES)], [[], { "program-writer": { came, seen: came } }]);
+});
+
+test("the fixer that comes with a later runtime is brought up the same way, where a run that may be fixed begins: before anything has failed", async (t) => {
+  const it = scene(t, { maxRepairAttempts: 1 });
+  it.project("works", GOOD(1));
+  cpSync(FIXER, it.at("program-fixer"), { recursive: true });
+  const OWN = readFileSync(join(FIXER, "program.ts"), "utf-8"), EARLIER = OWN.replace("Fix this program so it runs.", "Mend this program.");
+  assert.notEqual(EARLIER, OWN);
+  writeText(join(it.at("program-fixer"), "program.ts"), EARLIER);
+  // (Its README is gone, and nothing is noted of one: none is put there.)
+  rmSync(join(it.at("program-fixer"), "README.md"));
+  // (And the one of the earlier runtime said otherwise what it gives.)
+  const SAYS = readFileSync(join(FIXER, "meta.json"), "utf-8"), said = JSON.parse(SAYS);
+  writeJson(join(it.at("program-fixer"), "meta.json"), { ...said, returns: { ...said.returns, "more?": "string: what an earlier one gave beside" } });
+  const earlier = { runtime: "0.0.1", mark: ownMark("program-fixer", it.at("program-fixer")) };
+  writeJson(join(it.fakeHome, ".trama", "came-with.json"), { "program-fixer": { came: earlier, seen: earlier } });
+  const ran = await it.heard(() => runProgram({ projectDir: it.at("works"), timeout: 30_000 }));
+  assert.equal(ran.result.status, "done", ran.result.reason);
+  assert.equal(ran.said.filter((line) => /^\[trama\] program-fixer among your projects \(.*\) was as it came with trama 0\.0\.1, and is now as it comes with trama .*: its version 2\. To have the one before again: trama rollback program-fixer 1\.$/.test(line)).length, 1, ran.said.join("\n"));
+  assert.equal(readFileSync(join(it.at("program-fixer"), "program.ts"), "utf-8"), OWN);
+  // What the project says of itself is the runtime's with it — and each of the two versions is on record under what
+  // the project took and gave with it: going back to the one before puts that back too.
+  const fixer = it.at("program-fixer"), versions = () => readFileSync(join(fixer, "history", "index.jsonl"), "utf-8").trim().split("\n").map((line) => JSON.parse(line)).filter((line) => line.version);
+  assert.equal(readFileSync(join(fixer, "meta.json"), "utf-8"), SAYS);
+  assert.equal(existsSync(join(fixer, "README.md")), false);
+  assert.deepEqual([versions().map((one) => one.reason), new Set(versions().map((one) => one.contract)).size], [["found", "came"], 2]);
+  // Asked for again where the project has all of it already — as by a runner that was a moment later — nothing is made.
+  assert.deepEqual([bringUpProgram(fixer, { program: OWN, meta: SAYS, beside: {} }, "trama again"), versions().length], [undefined, 2]);
+  await it.inHome(() => rollbackProject("program-fixer", 1));
+  assert.deepEqual([readFileSync(join(fixer, "program.ts"), "utf-8"), Object.keys(readJson(join(fixer, "meta.json")).returns).includes("more?")], [EARLIER, true]);
+  // (And one that is run with no fix to be had is left alone: nobody is to fix, and nothing is looked at.)
+  writeText(join(it.at("program-fixer"), "program.ts"), EARLIER);
+  writeJson(join(it.fakeHome, ".trama", "came-with.json"), { "program-fixer": { came: earlier, seen: earlier } });
+  await it.heard(() => runProgram({ projectDir: it.at("works"), maxRepairAttempts: 0, timeout: 30_000 }));
+  assert.equal(readFileSync(join(it.at("program-fixer"), "program.ts"), "utf-8"), EARLIER);
 });
 
 test("the two type-check against the API a program has, as they are written", (t) => {
