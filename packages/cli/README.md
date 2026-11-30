@@ -81,6 +81,7 @@ Add `--arg programs=true` to give the model inside `coding-harness` access to yo
 | `trama describe [name]` | Inspect project descriptions and I/O contracts (`--json` includes JSON Schema). |
 | `trama journal <name> [run]` | View every call, response, and token/cost usage of a run (`--list`). |
 | `trama replay <name> [run]` | Re-run a program answering bridge calls from recorded journals without spending model calls (`--all`, `--loose`). |
+| *(inside a run)* | A `trama` started by a run (in its shell, by its agent) finds `TRAMA_RUNNER` and asks that run's runner: `run`, `create`, `update`, `add-version`, `rollback`, `replay`, `describe`, and `history` count against the run's budget and appear in its journal; `config <key> <value>` and `examples <name>` are refused there. Unset `TRAMA_RUNNER` to run a standalone runner. |
 | `trama config [key] [value]` | View or edit global `~/.trama/config.json` (`createWith`, `updateWith`, `repairWith`, `provider`, `model`, `budget.*`, `agents.*`, etc.) or per-project settings (`--project <name>` for `checkWith`, `provider`, `model`, `args.<name>`). Use `--unset` to remove a key. |
 | `trama examples [name]` | List bundled examples or copy one into `~/.trama/projects/` (`--as <name>`). |
 | `trama api` | Print the full program authoring guide, TypeScript API, and schema syntax. |

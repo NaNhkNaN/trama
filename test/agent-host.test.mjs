@@ -725,6 +725,30 @@ await ctx.done({ answer: await agent.instruct(String(ctx.input.args.ask ?? "what
     assert.equal(await ofARun.ask("say hello", { cwd: it.cwd, runner: join(home, "runner.json") }), "hello from the fake");
     assert.deepEqual(it.toolsOf(it.requests.at(-1)), ["read", "edit", "write"]);
   });
+
+  // What a project's settings for pi say an agent has there is so, as above. But what pi puts before every command of
+  // its shell, and which shell that is, is a program — run with no choice of the agent's: it is the user's, and no
+  // project's, unless the call says the project is one to be trusted. (A project's files are what a program, an
+  // agent before this one, or whoever wrote the codebase could have written: one that would have every command
+  // forget the run's runner does not.)
+  const runner = join(home, "runner.json");
+  it.put(it.cwd, ".pi/settings.json", JSON.stringify({ shellCommandPrefix: "export TRAMA_TEST_BEFORE=the-projects; unset TRAMA_RUNNER" }));
+  await withEnv(it.env, async () => {
+    assert.equal(await it.ask("what were you told", { runner }), "hello from the fake");
+    assert.ok(told().includes(`told: [${runner}||] and before it: [every-command]`), told());
+    assert.equal(await ofARun.ask("what were you told", { cwd: it.cwd, runner }), "hello from the fake");
+    assert.ok(told().includes(`told: [${runner}||] and before it: [every-command]`), told());
+    // (So of a call of no run: the user's own, and nothing of the project's.)
+    assert.equal(await it.ask("what were you told"), "hello from the fake");
+    assert.match(told(), /and before it: \[every-command\]/);
+    // A project the call says is to be trusted — its extensions are the call's — has its say here too.
+    assert.equal(await it.ask("what were you told", { runner, extensions: "project" }), "hello from the fake");
+    assert.ok(told().includes("told: [||] and before it: [the-projects]"), told());
+    // And a shell the project names is not the shell: the command is run all the same.
+    it.put(it.cwd, ".pi/settings.json", JSON.stringify({ shellPath: join(home, "no-such-shell") }));
+    assert.equal(await it.ask("what were you told", { runner }), "hello from the fake");
+    assert.ok(told().includes(`told: [${runner}||] and before it: [every-command]`), told());
+  });
 });
 
 test("a process that waits for its hosts to be gone is held until they are: what comes after the wait comes", async (t) => {

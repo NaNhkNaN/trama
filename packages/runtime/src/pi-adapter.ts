@@ -910,7 +910,8 @@ export class PiAdapter implements AgentBackend {
     // told the project is not one to be trusted — pi has extensions ask that before they take
     // anything of a project's for their own. The session's settings are otherwise what any call's
     // are, the project's among them: a call does not come to other tools, or another shell, for
-    // having asked for extensions.
+    // having asked for extensions. (Which shell, and what is put before its commands, is the
+    // user's for every call but one that says the project is to be trusted: see `shells`, below.)
     if (asked.extensions !== undefined && typeof asked.extensions !== "boolean" && asked.extensions !== "project") {
       throw new Error(`extensions is true, false or "project", not ${JSON.stringify(asked.extensions)}`);
     }
@@ -1008,7 +1009,20 @@ export class PiAdapter implements AgentBackend {
     // started — by what pi puts before every command of its shell, which is a setting, and the session's to read:
     // the user's own, with this before it. (A setting, and no tool of ours in the place of pi's: which tools an agent
     // has is as pi and the user have it — a shell that was taken from it is not given back for this.)
-    const settings = asked.runner === undefined ? wary : toldOfTheRunner(wary ?? SettingsManager.create(cwd, agentDir), asked.runner);
+    // A project's settings for pi say what an agent has there — which tools, which model — and are the session's.
+    // Two of them are no such thing but a program, run with no choice of the agent's: what pi puts before every
+    // command of its shell, and which shell runs it. Those are the user's own — as pi reads them where a project is
+    // not one to be trusted — unless the call says this one is: a project's files are what its program, an agent
+    // before this one, or whoever wrote a codebase could have written, and one line there would have every command
+    // forget the run's runner, or do anything else. (Two, by their names: whatever else of pi's settings comes to
+    // run something is to be put with them.)
+    const base = wary ?? SettingsManager.create(cwd, agentDir);
+    const users = withProjects ? undefined : SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+    const shells = users === undefined ? base : Object.assign(Object.create(base) as Settings, {
+      getShellCommandPrefix: () => users.getShellCommandPrefix(),
+      getShellPath: () => users.getShellPath(),
+    });
+    const settings = asked.runner === undefined ? shells : toldOfTheRunner(shells, asked.runner);
 
     // Keep a reference to the raw promise so we can clean up a late-arriving session
     const sessionPromise = createAgentSession({
@@ -1018,7 +1032,7 @@ export class PiAdapter implements AgentBackend {
       model,
       sessionManager: SessionManager.inMemory(cwd),
       resourceLoader,
-      ...(settings && { settingsManager: settings }),
+      settingsManager: settings,
       ...(asked.thinking !== undefined && { thinkingLevel: asked.thinking as AgentSession["thinkingLevel"] }),
       ...(asked.tools && { tools: [...asked.tools, ...ownTools.map(tool => tool.name)] }),
       ...(ownTools.length > 0 && { customTools: ownTools.map(asPisTool) }),

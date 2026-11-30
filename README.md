@@ -116,7 +116,7 @@ Pass `--arg programs=true` and the agent working inside `coding-harness` gets yo
 - `make_program` — turn a new script it wrote into a persistent, validated trama project
 - `add_version` / `use_version` — test a candidate version beside an existing project and promote (or roll back) it
 
-The harness itself is in that list. An agent can build reusable tools for future runs and **modify the harness it is currently running inside** — with changes taking effect on the next run. Every call routes through the parent runner: metered under the same `--budget`, recorded in the same journal, and blocked at the runner API from modifying whatever checks or fixes the run.
+The harness itself is in that list. An agent can build reusable tools for future runs and **modify the harness it is currently running inside** — with changes taking effect on the next run. Every call routes through the parent runner: metered under the same `--budget`, recorded in the same journal, and blocked at the runner API from modifying whatever checks or fixes the run. So does a `trama` command typed in the run's shell — by default it asks the run's runner instead of becoming a runner of its own.
 
 ### 3. Evolve programs and harnesses with held-back evaluation
 
@@ -356,6 +356,7 @@ Per-project defaults are managed with `trama config --project <name>`: `checkWit
 - **Validation executes the program.** `create`, `update`, and `add-version` run the program with the project's default arguments to verify it. Long-running servers pass 2 seconds after `ctx.ready()`; programs that invoke runner APIs (`runProgram`, `createProject`, etc.) pass when they make that call without executing the nested side effect.
 - **Temporary copies protect project files only.** Repair trials, validations, and checks work in copies of the project directory, but absolute paths, `--workspace` directories, and network requests hit the real system.
 - **Runner-API reach guard only.** The runner blocks a run (and its sub-runs) from modifying its own checker or fixer via runner APIs, and `--no-making` blocks all project mutations through the runner. OS-level filesystem protection remains your environment's responsibility.
+- **A `trama` inside a run belongs to that run — by default, not by force.** Everything a run starts (its shell commands, its program's process, pi's shell, an external agent) is told where the run's runner is through `TRAMA_RUNNER`. A `trama run`, `create`, `update`, `add-version`, `rollback`, `replay`, `describe`, or `history` started there asks that runner: it is metered under the run's budget, recorded in its journal (`asked` / `answered`), and held by `--no-making` and the reach guard like a call from the program. `trama config <key> <value>` and `trama examples <name>` are refused inside a run. A process that unsets `TRAMA_RUNNER` is a standalone runner again — this is routing, not a sandbox.
 - **Journals store call payloads.** Kept owner-readable for the last `journalRuns` runs; note that anything passed across the bridge (including credentials handled by a program) appears in the journal.
 
 **Where it stands (0.x):**
