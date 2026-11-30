@@ -41,6 +41,9 @@ const KILL_SETTLE_MS = 1000;
  * yet to be reaped; to wait for such a group is to wait for nothing.)
  */
 export function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+  // (A group's id is that of the process that leads it: more than 1. With the sign it is sent with, 0 is the sender's
+  // own group and 1 every process the user has — whatever handed such a number on, nothing is sent for it.)
+  if (!Number.isSafeInteger(pgid) || pgid <= 1) return false;
   try {
     process.kill(-pgid, signal);
     return true;

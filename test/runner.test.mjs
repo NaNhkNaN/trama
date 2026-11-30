@@ -1521,6 +1521,11 @@ test("a meta.json that is not what a run needs is refused by name", async (t) =>
   await assert.rejects(run, /Malformed meta\.json in .*expected a JSON object but got null/s);
   writeJson(join(projectDir, "meta.json"), { createdAt: "2026-01-01" });
   await assert.rejects(run, /Malformed meta\.json in .*"input" is missing/s);
+  // (The project's own arguments are an object of them, where it has any: a text there would be taken letter by letter.)
+  for (const args of ["abc", ["a"], 5, true]) {
+    writeJson(join(projectDir, "meta.json"), { input: { prompt: "p", args } });
+    await assert.rejects(run, /Malformed meta\.json in .*"input"\."args" is (a string|an array|a number|a boolean), and is to be an object: the arguments the project has of its own\./s, JSON.stringify(args));
+  }
   // Nothing was run, and nothing recorded as a run.
   assert.equal(existsSync(join(projectDir, "output.txt")), false);
 
@@ -3951,4 +3956,37 @@ fs.renameSync("program.ts", "old.ts"); fs.writeFileSync("program.ts", ${JSON.str
   // What the program was and what it made of itself are one thing: where the one does not arrive, the other does not.
   assert.deepEqual(shapeOf(projectDir, ["program.ts", "old.ts"]), { "program.ts": `file 600 ${JSON.stringify(fix)}`, "old.ts": 'file 644 "THEIRS"' });
   assert.ok(messages.some(line => /program\.ts — it is one thing with old\.ts, which did not arrive/.test(line)), messages.join("\n"));
+});
+
+test("the file a run of a version is started from is taken away though its runner is killed outright", async (t) => {
+  const fakeHome = makeTempDir("trama-home-"), projectDir = makeTempDir("trama-runner-"), signalDir = makeTempDir("trama-signal-");
+  t.after(() => { for (const dir of [fakeHome, projectDir, signalDir]) cleanupTempDir(dir); });
+  const started = join(signalDir, "started.pid");
+  createProjectFixture(projectDir, {
+    programSource: `import { ctx } from "@trama-dev/runtime";
+import { writeFileSync } from "fs";
+if (!(ctx.input.args as any).quick) {
+  writeFileSync(${JSON.stringify(started)}, String(process.pid));
+  await new Promise((resolve) => setTimeout(resolve, 60000));
+}
+await ctx.done();`,
+  });
+  // (A first run puts the program on record as version 1; the second is of that version, and does not end.)
+  const run = (more) => `await runProgram({ projectDir: ${JSON.stringify(projectDir)}, maxRepairAttempts: 0, timeout: 60000, ${more} });`;
+  const { child, exited } = startRunnerProcess(fakeHome, projectDir, { setup: `${run("args: { quick: true }")}\n${run("version: 1")}` });
+  const ofTheRun = () => readdirSync(projectDir).filter((name) => name.startsWith(".trama-run-"));
+  await waitFor(() => existsSync(started), "the run of the version to start", 30_000);
+  assert.equal(ofTheRun().length, 1);
+  child.kill("SIGKILL");
+  await exited;
+  await waitFor(() => ofTheRun().length === 0, "the file the run was started from to be taken away", 15_000);
+});
+
+test("a first version of a project nothing was recorded of yet is put on record: where it is kept is made for it", (t) => {
+  const projectDir = makeTempDir("trama-runner-");
+  t.after(() => cleanupTempDir(projectDir));
+  createProjectFixture(projectDir, { scaffold: false });
+  assert.equal(existsSync(join(projectDir, "history")), false);
+  assert.equal(copyToHistory(projectDir, "found"), 1);
+  assert.deepEqual(readdirSync(join(projectDir, "history")).sort(), ["0001.ts", "index.jsonl"]);
 });

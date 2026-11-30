@@ -19,6 +19,7 @@ import { readProjectMeta } from "./meta.js";
 import { describeJson, isJsonObject } from "./serializable.js";
 import { messageOf } from "./errors.js";
 import { notInARun } from "./bridge-client.js";
+import { claimWaitedFor } from "./claim.js";
 
 // --- Locating the runtime itself ---
 
@@ -306,36 +307,54 @@ export function setConfig(key: string, text?: string): void {
   if (text !== undefined) {
     if (top === "agents" || (top === "budget" && part === undefined)) {
       try { value = JSON.parse(text); } catch (err) { throw new Error(`${JSON.stringify(key)} is written as JSON, and this is none: ${messageOf(err)}`); }
+      // (null is how JSON says a thing is not there: taken out, as --unset takes it — not written down as null.)
+      if (value === null) value = undefined;
     } else if (NUMBERS.includes(top)) {
       value = text.trim() === "" ? NaN : Number(text);
       if (Number.isNaN(value)) throw new Error(`${JSON.stringify(key)} is a number, and ${JSON.stringify(text)} is none.`);
     } else value = text;
   }
-  const written = writtenConfig();
-  if (part === undefined) {
-    if (value === undefined) delete written[top]; else written[top] = value;
-  } else {
-    const whole = written[top];
-    const parts: Record<string, unknown> = isJsonObject(whole) ? { ...whole } : {};
-    if (value === undefined) delete parts[part]; else parts[part] = value;
-    if (Object.keys(parts).length === 0) delete written[top]; else written[top] = parts;
+  // Read, changed and written by one at a time — settled by a claim, waited for a moment: of two that set a part
+  // each at the same instant, the later would else write the file as it read it, without what the earlier set.
+  mkdirSync(dirname(configPath()), { recursive: true });
+  const done = claimWaitedFor(`${configPath()}.claim`, 2_000);
+  if (!done) throw new Error(`The configuration is being set by another trama: nothing was set. (What says so is ${configPath()}.claim — left by one that died, it is taken over after a minute.)`);
+  try {
+    const written = writtenConfig();
+    if (part === undefined) {
+      if (value === undefined) delete written[top]; else written[top] = value;
+    } else {
+      const whole = written[top];
+      const parts: Record<string, unknown> = isJsonObject(whole) ? { ...whole } : {};
+      // (Defined, and not assigned: a part named "__proto__" is a name like any — to be refused as one, where it is none — and assigned it would be nothing.)
+      if (value === undefined) delete parts[part]; else Object.defineProperty(parts, part, { value, enumerable: true, writable: true, configurable: true });
+      if (Object.keys(parts).length === 0) delete written[top]; else written[top] = parts;
+    }
+    const held = configOf(written);
+    for (const role of ROLES) {
+      if (top !== role || held[role] === undefined) continue;
+      const at = roleProjectNamed(role, held[role]);
+      // (Named by a path that is said from where trama is run now: held by where that is — it is read from wherever
+      // trama is run then. One said from the user's home is the same from anywhere, and is as it was written.)
+      if (namesAPath(held[role]) && !fromTheHome(held[role])) written[top] = at;
+    }
+    writeJsonAtomic(configPath(), written);
+  } finally {
+    done();
   }
-  const held = configOf(written);
-  for (const role of ROLES) {
-    if (top === role && held[role] !== undefined) roleProjectNamed(role, held[role]);
-  }
-  writeJsonAtomic(configPath(), written);
 }
 
 /** A config that holds what the runtime can work with — or an error naming what does not, and where it came from. */
 function checkedConfig(merged: TramaConfig, source: string): TramaConfig {
   const s = (v: unknown) => typeof v === "string" && v.length > 0;
+  // (What stands where a number is to be, as it is written: a number as itself — Infinity is none that JSON has — and anything else as JSON has it, not as "[object Object]".)
+  const got = (v: unknown) => (typeof v === "number" ? String(v) : JSON.stringify(v));
   const checks: Array<[boolean, string]> = [
     [s(merged.provider), `"provider" must be a non-empty string (got ${JSON.stringify(merged.provider)})`],
     [s(merged.model), `"model" must be a non-empty string (got ${JSON.stringify(merged.model)})`],
-    [Number.isInteger(merged.maxRepairAttempts) && merged.maxRepairAttempts >= 0, `"maxRepairAttempts" must be a non-negative integer (got ${merged.maxRepairAttempts})`],
-    [Number.isFinite(merged.defaultTimeout) && merged.defaultTimeout > 0, `"defaultTimeout" must be a positive number (got ${merged.defaultTimeout})`],
-    [Number.isInteger(merged.journalRuns) && merged.journalRuns >= 0, `"journalRuns" must be a non-negative integer (got ${merged.journalRuns})`],
+    [Number.isInteger(merged.maxRepairAttempts) && merged.maxRepairAttempts >= 0, `"maxRepairAttempts" must be a non-negative integer (got ${got(merged.maxRepairAttempts)})`],
+    [Number.isFinite(merged.defaultTimeout) && merged.defaultTimeout > 0, `"defaultTimeout" must be a positive number (got ${got(merged.defaultTimeout)})`],
+    [Number.isInteger(merged.journalRuns) && merged.journalRuns >= 0, `"journalRuns" must be a non-negative integer (got ${got(merged.journalRuns)})`],
     [merged.agentChanges === "keep" || merged.agentChanges === "discard", `"agentChanges" must be "keep" or "discard" (got ${JSON.stringify(merged.agentChanges)})`],
   ];
   for (const role of ROLES) {
@@ -361,7 +380,7 @@ function checkedConfig(merged: TramaConfig, source: string): TramaConfig {
  * relative path is resolved from there rather than the current directory.
  */
 export function projectNamed(given: string, baseDir?: string): string {
-  if (given === "~" || given.startsWith("~/")) return join(homedir(), given.slice(2));
+  if (fromTheHome(given)) return join(homedir(), given.slice(2));
   if (namesAPath(given)) return baseDir !== undefined ? resolve(baseDir, given) : resolve(given);
   return join(projectsDir(), given);
 }
@@ -379,6 +398,9 @@ export function roleProjectNamed(role: RoleName, named: string, options?: { base
   if (!hasProjectMeta(dir)) throw new Error(`${role} names no project: there is none at ${dir}`);
   return dir;
 }
+
+/** Whether a path is said from the user's home ("~", "~/…"): the same from anywhere. (A name that only begins with "~" is a path like any, said from where trama is run.) */
+const fromTheHome = (given: string): boolean => given === "~" || given.startsWith("~/");
 
 /** Whether what names a project names it by a path, and not by its name among the user's projects. */
 export const namesAPath = (given: string): boolean =>

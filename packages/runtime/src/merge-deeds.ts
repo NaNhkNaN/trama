@@ -166,9 +166,16 @@ export function deedsOf(
   if (otherwise.size > 0) {
     /** The path the run left that is taken for a name of a directory, or of one it is in — if any is. */
     const takenFor = new Map<string, string | undefined>();
+    /** What is at a directory's path in the project, by what it is — or nothing: also where a file is in the way of it further up (one the run made a directory of: that is made as the deeds are done, and is no reason to refuse what is to be in it). */
+    const thereAt = (dir: string): string | undefined => {
+      try { return identityOf(join(real, dir)); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+        throw err;
+      }
+    };
     const through = (dir: string): string | undefined => {
       if (dir === ITSELF) return undefined;
-      if (!takenFor.has(dir)) takenFor.set(dir, otherwise.get(identityOf(join(real, dir)) ?? "") ?? through(dirname(dir)));
+      if (!takenFor.has(dir)) takenFor.set(dir, otherwise.get(thereAt(dir) ?? "") ?? through(dirname(dir)));
       return takenFor.get(dir);
     };
     for (const { path, place, there } of deeds) {

@@ -556,11 +556,16 @@ export function relayServer(
       if (await on.refuse?.(request)) return send({ relayed: { id, event: notAsked(model, "The call is to ask no more.") } });
       const events = await relay.ask(request, stop.signal);
       if (!events) return send({ relayed: { id, not: true } });
+      // (A reply ends with an event that says so. One that ends with none — whatever was asked gave no more — is
+      // said to have ended: whoever asked waits for that event, and for nothing else.)
+      let ended = false;
       for await (const event of events) {
         const usage = usageAtEnd(event);
         if (usage) on.replied?.(usage);
+        if (event.type === "done" || event.type === "error") ended = true;
         send({ relayed: { id, event } });
       }
+      if (!ended) send({ relayed: { id, event: notAsked(model, "The model's reply ended before it was whole: it came to no end of its own.", "error") } });
     } catch (err) {
       // (Whatever was thrown, and whether or not it can be said what.)
       let why = "it cannot be said why";

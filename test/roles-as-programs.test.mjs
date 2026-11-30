@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, readdirSync, realpathSync } from "fs";
+import { chmodSync, existsSync, readFileSync, readdirSync, realpathSync, statSync, utimesSync } from "fs";
 import { join } from "path";
 import { llm } from "./fake-llm.mjs";
 import { createProject, readHistory, rollbackProject, runProgram, updateProject } from "../packages/runtime/dist/index.js";
 import { RUNTIME_TYPES } from "../packages/runtime/dist/runner.js";
 import { execFile, execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, renameSync, rmSync, symlinkSync } from "node:fs";
-import { ownMark } from "../packages/runtime/dist/own-programs.js";
+import { filesItCameAs, ownMark } from "../packages/runtime/dist/own-programs.js";
 import { bringUpProgram } from "../packages/runtime/dist/staging.js";
 import { REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, readJson, withEnv, writeJson, writeText } from "./helpers.mjs";
 
@@ -565,6 +565,100 @@ test("the fixer that comes with a later runtime is brought up the same way, wher
   writeJson(join(it.fakeHome, ".trama", "came-with.json"), { "program-fixer": { came: earlier, seen: earlier } });
   await it.heard(() => runProgram({ projectDir: it.at("works"), maxRepairAttempts: 0, timeout: 30_000 }));
   assert.equal(readFileSync(join(it.at("program-fixer"), "program.ts"), "utf-8"), EARLIER);
+});
+
+test("bringing one of the runtime's own programs up is all of it or nothing of it, and one runner's at a time: nothing beside a program that cannot be replaced is touched, nothing is put where a file cannot be read, what came and is the runtime's no more goes, and what could not be done is tried again", async (t) => {
+  const it = scene(t);
+  llm.ask = async () => GOOD(1);
+  const NOTES = join(it.fakeHome, ".trama", "came-with.json"), CLAIM = `${NOTES}.claim`;
+  const writer = it.at("program-writer"), EXAMPLES = join(writer, "example-programs.txt"), INDEX = join(writer, "history", "index.jsonl");
+  const OWN = readFileSync(join(WRITER, "program.ts"), "utf-8"), programNow = () => readFileSync(join(writer, "program.ts"), "utf-8");
+  const told = async (name) => (await it.heard(() => createProject(name, "say a number"))).said.filter((line) => /comes with another|as it came with|as it comes with/.test(line));
+  await it.inHome(() => createProject("one", "say a number"));
+  /** As an earlier runtime left it: another program, with what is beside it now, noted as what came then — untouched since. */
+  const earlier = (files) => {
+    writeText(join(writer, "program.ts"), BY_LENGTH);
+    const was = { runtime: "0.0.1", mark: ownMark("program-writer", writer, files), ...(files && { files }) };
+    writeJson(NOTES, { "program-writer": { came: was, seen: was } });
+    return was;
+  };
+  const UP = /^\[trama\] program-writer among your projects \(.*\) was as it came with trama 0\.0\.1, and is now as it comes with trama /;
+
+  if (process.getuid?.() !== 0) {
+    // A program that cannot be replaced: nothing beside it is touched — not put there and taken away again.
+    writeText(EXAMPLES, "of an earlier runtime\n");
+    earlier();
+    chmodSync(join(writer, "program.ts"), 0o444);
+    const before = statSync(EXAMPLES).ino;
+    assert.match((await told("two")).join("\n"), /could not be put in its place: The program cannot be replaced: .*program\.ts is read-only\./);
+    assert.deepEqual([statSync(EXAMPLES).ino, readFileSync(EXAMPLES, "utf-8"), programNow()], [before, "of an earlier runtime\n", BY_LENGTH]);
+    chmodSync(join(writer, "program.ts"), 0o644);
+
+    // What could not be done for another reason — here its history cannot be written — is said, and tried again the next
+    // time: it is not noted as looked at. (A program made read-only is its owner's word, and is said once.)
+    const was = earlier();
+    chmodSync(INDEX, 0o444);
+    // (Its meta.json read-only too, and saying what the runtime's says: that stands in nobody's way, and is no reason to say this once and no more.)
+    chmodSync(join(writer, "meta.json"), 0o444);
+    for (const name of ["three", "four"]) {
+      assert.match((await told(name)).join("\n"), /which is as it came with trama 0\.0\.1 — and it could not be put in its place: .*EACCES/, name);
+      assert.deepEqual([programNow(), readFileSync(EXAMPLES, "utf-8"), readJson(NOTES)["program-writer"].seen], [BY_LENGTH, "of an earlier runtime\n", was], name);
+    }
+    chmodSync(INDEX, 0o644);
+    // (And a file that was not there is not left there by what could not be done.)
+    rmSync(EXAMPLES);
+    earlier();
+    chmodSync(INDEX, 0o444);
+    assert.match((await told("four-a")).join("\n"), /and it could not be put in its place: .*EACCES/);
+    assert.equal(existsSync(EXAMPLES), false);
+    chmodSync(INDEX, 0o644);
+    assert.match((await told("five")).join("\n"), UP);
+    chmodSync(join(writer, "meta.json"), 0o644);
+    assert.equal(programNow(), OWN);
+
+    // What the project says of itself, made read-only, is its owner's word as a program made read-only is: not written
+    // over — nothing is touched — and said once.
+    writeJson(join(writer, "meta.json"), { ...readJson(join(WRITER, "meta.json")), description: "as an earlier runtime said it" });
+    earlier();
+    chmodSync(join(writer, "meta.json"), 0o444);
+    // (Nothing touched: what is beside the program is the file it was — not one put there, and put back.)
+    const besideWas = statSync(EXAMPLES).ino;
+    assert.match((await told("five-a")).join("\n"), /could not be put in its place: What the project says of itself cannot be replaced: .*meta\.json is read-only\./);
+    assert.deepEqual([programNow(), readJson(join(writer, "meta.json")).description, statSync(EXAMPLES).ino, await told("five-b")], [BY_LENGTH, "as an earlier runtime said it", besideWas, []]);
+    chmodSync(join(writer, "meta.json"), 0o644);
+    writeText(join(writer, "meta.json"), readFileSync(join(WRITER, "meta.json"), "utf-8"));
+
+    // Where a file beside the program cannot be read, nothing is put in its place — nor anything else done: what it
+    // holds is not known, and could not be put back.
+    const apart = makeTempDir("trama-bring-up-");
+    t.after(() => { chmodSync(join(apart, "example-programs.txt"), 0o644); cleanupTempDir(apart); });
+    cpSync(WRITER, apart, { recursive: true });
+    chmodSync(join(apart, "example-programs.txt"), 0o000);
+    assert.throws(() => bringUpProgram(apart, { program: `${OWN}// of a later runtime\n`, meta: readFileSync(join(WRITER, "meta.json"), "utf-8"), beside: { "example-programs.txt": "of a later runtime\n" } }, "trama later"), /EACCES/);
+    assert.deepEqual([statSync(join(apart, "example-programs.txt")).mode & 0o777, readFileSync(join(apart, "program.ts"), "utf-8")], [0, OWN]);
+  }
+
+  // What came with the earlier runtime and is none of this one's goes with the bringing up — a file of the user's own beside it stays.
+  writeText(join(writer, "of-the-earlier.txt"), "came with it\n");
+  writeText(join(writer, "mine.txt"), "the user's\n");
+  earlier(["example-programs.txt", "meta.json", "of-the-earlier.txt", "program.ts"]);
+  assert.match((await told("six")).join("\n"), UP);
+  assert.deepEqual([programNow(), existsSync(join(writer, "of-the-earlier.txt")), readFileSync(join(writer, "mine.txt"), "utf-8"), existsSync(EXAMPLES)], [OWN, false, "the user's\n", true]);
+
+  // One runner at a time. Where another is at it — its claim is there — this one looks at nothing and says nothing: the writer
+  // is who it is, for this once. A claim whose maker is long gone is nobody's.
+  const was = earlier();
+  writeText(CLAIM, "");
+  assert.deepEqual([await told("seven"), programNow(), readJson(NOTES)["program-writer"].seen, existsSync(CLAIM)], [[], BY_LENGTH, was, true]);
+  utimesSync(CLAIM, new Date(Date.now() - 10 * 60_000), new Date(Date.now() - 10 * 60_000));
+  assert.match((await told("eight")).join("\n"), UP);
+  assert.deepEqual([programNow(), existsSync(CLAIM)], [OWN, false]);
+
+  // What one came as, where that was not noted (by 0.10.0, which noted no files): the files 0.10.0 had for it — and not
+  // whichever this runtime has. (Today they are the same: these lists are held here so that the day they are not is seen.)
+  assert.deepEqual(filesItCameAs("program-writer", { runtime: "0.10.0", mark: "m" }), ["example-programs.txt", "meta.json", "program.ts"]);
+  assert.deepEqual(filesItCameAs("program-fixer", { runtime: "0.10.0", mark: "m" }), ["meta.json", "program.ts"]);
+  assert.deepEqual(filesItCameAs("program-fixer", { runtime: "0.11.0", mark: "m", files: ["meta.json", "more.txt", "program.ts"] }), ["meta.json", "more.txt", "program.ts"]);
 });
 
 test("the two type-check against the API a program has, as they are written", (t) => {

@@ -14,6 +14,8 @@ interface Fence {
   opens: boolean;
   /** It could close one: nothing stands before it on its line. */
   closes: boolean;
+  /** It begins its line, and a word for what a block holds follows it and nothing else: it opens a block — and, in one that is open, opens another rather than close that one. */
+  named: boolean;
 }
 
 const NAMED = /[\w.+#-]*\s*\n/y;
@@ -28,7 +30,8 @@ function fencesOf(text: string): Fence[] {
     NAMED.lastIndex = at + ticks;
     const opens = NAMED.test(text);
     const closes = text.slice(line, at).trim() === "";
-    if (opens || closes) fences.push({ at, line, next: newline === -1 ? text.length : newline + 1, ticks, opens, closes });
+    const named = closes && opens && /^[A-Za-z][\w.+#-]*\s*$/.test(text.slice(at + ticks, newline === -1 ? text.length : newline));
+    if (opens || closes) fences.push({ at, line, next: newline === -1 ? text.length : newline + 1, ticks, opens, closes, named });
   }
   return fences;
 }
@@ -69,7 +72,9 @@ function commentsFrom(text: string, from: number): { holds(fence: Fence): boolea
  * the first closing fence, of backticks enough, that does not stand in a
  * comment of the block — or, if there is none such (the block is no program,
  * its comment never ends, it was opened with more backticks than it is
- * closed with), at the first closing fence there is.
+ * closed with), at the first closing fence that stands in no such comment,
+ * of however few backticks; or, where there is none of those either, at the
+ * first there is.
  *
  * What this still takes wrongly, where the plain reading would not: a line
  * that begins as a comment begins — among the words, or in another block:
@@ -89,9 +94,27 @@ export function stripCodeFences(text: string): string {
   for (let from = 0; ; ) {
     const opener = fences.find((fence) => fence.opens && fence.at >= from);
     if (!opener) break;
-    const closers = fences.filter((fence) => fence.at >= opener.next && fence.closes);
+    const after = fences.filter((fence) => fence.at >= opener.next);
     const inBlock = commentsFrom(reply, opener.next);
-    const closer = closers.find((fence) => fence.ticks >= opener.ticks && !inBlock.holds(fence)) ?? closers[0];
+    // (One after another, in order: so the reader of comments is asked.)
+    let closer: Fence | undefined, anew: Fence | undefined;
+    const held = new Set<Fence>();
+    for (const fence of after) {
+      if (inBlock.holds(fence)) { held.add(fence); continue; }
+      // (Of backticks enough to have closed it: fewer are a block's own, in a longer fence.)
+      if (fence.named && fence.ticks >= opener.ticks) { anew = fence; break; }
+      if (fence.closes && fence.ticks >= opener.ticks) { closer = fence; break; }
+    }
+    // A block that another is opened in was never closed — a draft the model left off: what follows is read from
+    // the later one. (A program has no line of backticks and a word but in a comment.)
+    // And where none has backticks enough, the first that stands in no comment of the block, of however few — which,
+    // with a word after it, opens another all the same: the draft was opened with more backticks than what follows
+    // it. (And where every one stands in a comment — the comment never ends — the first there is.)
+    if (!anew && !closer) {
+      const first = after.find((fence) => fence.closes && !held.has(fence)) ?? after.find((fence) => fence.closes);
+      if (first?.named && !held.has(first)) anew = first; else closer = first;
+    }
+    if (anew) { from = anew.at; continue; }
     if (closer) last = reply.slice(opener.next, closer.line).trim();
     from = (closer ?? opener).at + (closer ?? opener).ticks;
   }

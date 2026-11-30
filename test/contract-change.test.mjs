@@ -308,3 +308,20 @@ test("by the command line, and by a program's runner: trama update --contract, t
   assert.deepEqual([made, beside, went, it.says(), it.program()], [{ version: 5 }, { version: 6 }, { version: 7, from: 1, contract: "back" }, A, GREETS().trim()]);
   assert.match(refused, /Unknown field: nope \(this call takes: name, prompt, from, install, updateWith, description, parameters, returns, id\)/);
 });
+
+test("a project that requires what it has no argument of its own for cannot be validated: a version or an update of it is refused, with what to do about it, before anybody is asked to write one", async (t) => {
+  const it = homeWith(t);
+  await it.heard(() => runProgram({ projectDir: it.at("plain"), timeout: 30_000 }));
+  // As a loop is that is told its project at every run, and has none of its own: what it takes it says by hand.
+  it.byHand({ parameters: { project: "string" } }, "plain");
+  const before = it.metaText("plain");
+  it.writes(WITH_LETTERS);
+  const hint = String.raw`takes — missing key: project\.[^\n]*\nA project is validated by a run of it with the arguments it is made with: what it requires is to be among them, or written as what may be absent \("name\?"\)\.$`;
+  await assert.rejects(it.heard(() => updateProject("plain", "Say hi.")), new RegExp(String.raw`Update failed — the program is unchanged\.\nThe arguments do not fit what [^\n]*` + hint));
+  await assert.rejects(it.heard(() => addVersion("plain", WITH_LETTERS)), new RegExp(String.raw`The version is not put on record\.\nThe arguments do not fit what [^\n]*` + hint));
+  // (Nobody was asked to write, and the project is as it was.)
+  assert.deepEqual([it.asked.length, it.metaText("plain"), it.program("plain")], [0, before, GREETS().trim()]);
+  // Given one of its own, it is validated as any is.
+  writeJson(join(it.at("plain"), "meta.json"), { ...it.meta("plain"), input: { prompt: "p", args: { project: "words" } } });
+  assert.deepEqual((await it.heard(() => addVersion("plain", WITH_LETTERS))).result.version > 0, true);
+});

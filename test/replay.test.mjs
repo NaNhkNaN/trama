@@ -727,3 +727,91 @@ await ctx.done({ program: fixed });
   // The program as it failed fails again, as recorded.
   assert.deepEqual([unfixed.sameProgram, unfixed.answered, unfixed.result.status, unfixed.same], [true, 1, "failed", true]);
 });
+
+test("a use of a tool of the program's that the record does not have whole — what it was called with, or what the program answered, was too large to keep — makes its call one the record cannot answer", async (t) => {
+  const { createReplay, readRecording } = await import("../packages/runtime/dist/replay.js");
+  const { writeFileSync, mkdirSync } = await import("fs");
+  const projectDir = makeTempDir("trama-replay-");
+  t.after(() => cleanupTempDir(projectDir));
+  createProjectFixture(projectDir, {});
+  const run = "2026-01-01T00-00-00-000Z-abcdef";
+  const recorded = (more) => {
+    const lines = [
+      // (As a journal begins, to the letter: by that it is known for one.)
+      { at: 0, kind: "run", v: 1, run, pid: process.pid, purpose: "run", project: projectDir },
+      { at: 1, kind: "attempt", attempt: 0, dir: projectDir, resumed: false, state: {} },
+      { at: 2, kind: "call", seq: 1, endpoint: "/agent/instruct", request: { prompt: "look" } },
+      { at: 3, kind: "tool-call", seq: 1, tool: 1, id: "t1", name: "look", args: { at: "x" }, ...more.called },
+      { at: 4, kind: "tool-result", seq: 1, tool: 1, ms: 1, ok: true, result: "seen", ...more.answered },
+      { at: 5, kind: "result", seq: 1, ms: 3, ok: true, result: "done looking" },
+      ...(more.full ? [{ at: 5, kind: "full", bytes: 1, note: "calls after this point are not recorded" }] : []),
+      { at: 6, kind: "end", result: { status: "done" } },
+    ];
+    mkdirSync(join(projectDir, "logs", "journal"), { recursive: true });
+    writeFileSync(join(projectDir, "logs", "journal", `${run}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+    const [call] = readRecording(projectDir, run).calls;
+    return [call.answer ?? null, call.unanswerable ?? null];
+  };
+  /** Why a replay leaves such a record at the call after its last. */
+  const leftAfter = (more) => {
+    recorded(more);
+    const replay = createReplay(readRecording(projectDir, run));
+    replay.answered(replay.take("/agent/instruct", { prompt: "look" }));
+    try { replay.take("/tools/read", { path: "x" }); } catch { /* (It has left the record: why is kept.) */ }
+    return replay.state.left?.why;
+  };
+  const CUT = [{ path: ["args"], cut: "object" }], NOT_WHOLE = "the record does not have it whole: it was too large to keep";
+  assert.deepEqual(recorded({}), [{ ok: true, result: "done looking" }, null]);
+  assert.deepEqual(recorded({ called: { cuts: CUT } }), [null, NOT_WHOLE]);
+  assert.deepEqual(recorded({ answered: { cuts: CUT } }), [null, NOT_WHOLE]);
+  // So does a request to a model that the record has only as what it adds to one that was cut.
+  const written = (lines) => {
+    writeFileSync(join(projectDir, "logs", "journal", `${run}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+    return readRecording(projectDir, run);
+  };
+  const head = { at: 0, kind: "run", v: 1, run, pid: process.pid, purpose: "run", project: projectDir }, attempt = { at: 1, kind: "attempt", attempt: 0, dir: projectDir, resumed: false, state: {} };
+  const asks = (cut) => written([head, attempt,
+    { at: 2, kind: "call", seq: 1, endpoint: "/agent/complete", request: { messages: [{ role: "user", content: "one" }] }, ...(cut && { cuts: CUT }) },
+    { at: 3, kind: "result", seq: 1, ms: 1, ok: true, result: "first" },
+    { at: 4, kind: "call", seq: 2, endpoint: "/agent/complete", request: { messagesBefore: 1, messages: [{ role: "user", content: "two" }] } },
+    { at: 5, kind: "result", seq: 2, ms: 1, ok: true, result: "second" },
+    { at: 6, kind: "end", result: { status: "done" } }]).calls.map((call) => call.unanswerable ?? call.answer.result);
+  assert.deepEqual([asks(false), asks(true)], [["first", "second"], [NOT_WHOLE, NOT_WHOLE]]);
+  // (And a record that came to its size in an attempt before the last says so of the last: nothing of that one is on it.)
+  assert.equal(written([head, attempt, { at: 2, kind: "full", bytes: 1 }, { ...attempt, at: 3, attempt: 1 }, { at: 4, kind: "end", result: { status: "done" } }]).full, true);
+
+  // And a record that came to its size has no more of the run's calls than it had room for: where a replay comes past them, that is why.
+  assert.deepEqual([leftAfter({}), leftAfter({ full: true })],
+    ["the record has no more calls", "the record has no more calls: it came to its size while the run was going, and what the run asked after that is not on it"]);
+});
+
+test("a tool of the program's own that is asked again in a replay is asked where the program is run for it: what it was called with, and what it answers, are read by place — as what the program asks is", async (t) => {
+  // A program that says where it is, and has a tool that is told a place and says whether that is where it is.
+  const LOOKS = `import { ctx, agent } from "@trama-dev/runtime";
+const answer = await agent.instruct("you are at " + process.cwd(), { tools: [{
+  name: "look", description: "Says whether a place is this one", parameters: { at: "string" },
+  run: ({ at }: any) => (at === process.cwd() ? "here: " : "elsewhere: ") + at,
+}] });
+await ctx.done({ answer });
+`;
+  const projectDir = project(t, LOOKS);
+  let said;
+  const first = await recorded(projectDir, { ask: async (prompt, call) => {
+    said = await call.ownTools[0].run({ at: prompt.replace("you are at ", "") }, "l1", call.signal);
+    return "looked";
+  } });
+  assert.deepEqual([first.result, said.text.startsWith("here: ")], [{ answer: "looked" }, true]);
+  // The replay runs it in a copy: the tool is called with the copy's place where the record has the project's, and what it answers is read as said from the project's.
+  const again = await replay(projectDir);
+  assert.deepEqual([again.left ?? null, again.answered, again.same, again.result], [null, 1, true, { status: "done", result: { answer: "looked" } }]);
+
+  // And a record made where the program was run in a copy — a fix that was tried — has the copy's place in what its
+  // tool was called with, and in what it answered, as in what it asked: all of it is read as the project's.
+  const { realpathSync } = await import("node:fs"), { basename: nameOf, dirname: parentOf } = await import("node:path");
+  const run = runsOf(projectDir).at(-1), home = parentOf(realpathSync(projectDir));
+  rewrite(projectDir, run, (records) => records.map((record) => (record.kind === "run" ? record
+    : { ...JSON.parse(JSON.stringify(record).split(home).join("/a-copy-was-here")), ...(record.kind === "attempt" && { dir: join("/a-copy-was-here", nameOf(projectDir)) }) })));
+  assert.equal(recordsOf(projectDir, run).filter((record) => record.kind === "tool-call" || record.kind === "tool-result").every((record) => JSON.stringify(record).includes("/a-copy-was-here")), true);
+  const moved = await replay(projectDir, { run });
+  assert.deepEqual([moved.left ?? null, moved.answered, moved.same], [null, 1, true]);
+});

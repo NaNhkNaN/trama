@@ -121,6 +121,19 @@ type Asked = Pick<AgentCall, "model" | "thinking" | "tools" | "ownTools" | "skil
 const nameOf = (model: { provider: string; id: string }): string => `${model.provider}/${model.id}`;
 
 /**
+ * Settings as they are, but for what pi puts before every command of its
+ * shell: there, first, that the command is told where a run's runner is
+ * (see `AgentCall.runner`) — and then what the user has there.
+ */
+function toldOfTheRunner(settings: Settings, file: string): Settings {
+  // (And nothing of a program's own bridge, should the process that serves the call have been started with any.)
+  const said = `unset TRAMA_PORT TRAMA_INIT; export TRAMA_RUNNER='${file.replace(/'/g, `'\\''`)}'`;
+  return Object.assign(Object.create(settings) as Settings, {
+    getShellCommandPrefix: () => { const users = settings.getShellCommandPrefix(); return users ? `${said}\n${users}` : said; },
+  });
+}
+
+/**
  * Of what a call may have all of, some by name, or none: whether it chose
  * from them, and which by name. (A list with no name in it chooses none, as
  * any list chooses only what it names.)
@@ -863,7 +876,7 @@ export class PiAdapter implements AgentBackend {
     // Each step below is given up on the moment the call is cancelled.
     const raceAbort = <T>(step: Promise<T>) => rejectOnAbort(step, signal);
 
-    const { createAgentSession, createBashToolDefinition, SessionManager, SettingsManager, DefaultResourceLoader, ModelRuntime, getAgentDir, formatSkillsForPrompt } = await raceAbort(loadPi());
+    const { createAgentSession, SessionManager, SettingsManager, DefaultResourceLoader, ModelRuntime, getAgentDir, formatSkillsForPrompt } = await raceAbort(loadPi());
     const agentDir = getAgentDir();
     // Skills and prompt templates are pi's for the user and for where the agent works — the
     // project's own, in its .pi directory, among them: and a call has those it chose, and no others.
@@ -991,21 +1004,11 @@ export class PiAdapter implements AgentBackend {
 
     // The commands the agent runs are told where the runner is of the run whose call this is (`runner`): as a
     // command of that run's own shell is, so that a `trama` started there asks that runner. What they are given is
-    // a process's, and this process serves the calls of more runs than one: so it is given them where a command is
-    // started — by pi's own shell tool, made as pi makes it for a session (the user's shell, and what the user has
-    // put before every command), with that said besides. Handed to pi under the name its own has, it is the one a
-    // session has. (And nothing of a program's own bridge, should this process have been started with any.)
-    const settings = wary ?? (asked.runner !== undefined ? SettingsManager.create(cwd, agentDir) : undefined);
-    const shellOfTheRun: ToolDefinition[] = [];
-    if (asked.runner !== undefined) {
-      const file = asked.runner;
-      shellOfTheRun.push(createBashToolDefinition(cwd, {
-        commandPrefix: settings!.getShellCommandPrefix(),
-        shellPath: settings!.getShellPath(),
-        spawnHook: ({ env: { TRAMA_PORT: _port, TRAMA_INIT: _init, ...env }, ...command }) => ({ ...command, env: { ...env, TRAMA_RUNNER: file } }),
-      }) as unknown as ToolDefinition);
-    }
-    const customTools = [...shellOfTheRun, ...ownTools.map(asPisTool)];
+    // a process's, and this process serves the calls of more runs than one: so it is said where a command is
+    // started — by what pi puts before every command of its shell, which is a setting, and the session's to read:
+    // the user's own, with this before it. (A setting, and no tool of ours in the place of pi's: which tools an agent
+    // has is as pi and the user have it — a shell that was taken from it is not given back for this.)
+    const settings = asked.runner === undefined ? wary : toldOfTheRunner(wary ?? SettingsManager.create(cwd, agentDir), asked.runner);
 
     // Keep a reference to the raw promise so we can clean up a late-arriving session
     const sessionPromise = createAgentSession({
@@ -1018,7 +1021,7 @@ export class PiAdapter implements AgentBackend {
       ...(settings && { settingsManager: settings }),
       ...(asked.thinking !== undefined && { thinkingLevel: asked.thinking as AgentSession["thinkingLevel"] }),
       ...(asked.tools && { tools: [...asked.tools, ...ownTools.map(tool => tool.name)] }),
-      ...(customTools.length > 0 && { customTools }),
+      ...(ownTools.length > 0 && { customTools: ownTools.map(asPisTool) }),
     });
 
     let session: AgentSession | undefined;

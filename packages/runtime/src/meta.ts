@@ -45,5 +45,8 @@ export function readProjectMeta(projectDir: string): ProjectMeta {
     throw fail(`expected a JSON object but got ${describeJson(parsed)}.`);
   }
   if (!isJsonObject(parsed.input)) throw fail(`"input" is ${parsed.input === undefined ? "missing" : "not an object"}.`);
+  // (Its own arguments, where it has any: laid under what every run of it is given — a text there would be taken letter by letter, a list by its places.)
+  const own: unknown = parsed.input.args;
+  if (own != null && !isJsonObject(own)) throw fail(`"input"."args" is ${Array.isArray(own) ? "an array" : `a ${typeof own}`}, and is to be an object: the arguments the project has of its own.`);
   return parsed as unknown as ProjectMeta;
 }

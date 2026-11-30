@@ -27,8 +27,20 @@ export interface ProgramResult {
 export interface Check {
   /** Who checked: the checker's project, by where it is. */
   by: string;
-  /** The checker's program as it was when it checked, by its hash (sha256): verdicts are comparable where this is the same. */
+  /** The checker's program as it was when it checked, by its hash (sha256). */
   program?: string;
+  /**
+   * What the checker was started with of its own when it checked, by its
+   * mark (see `inputMarkOf`, asked of the checker with no arguments): the
+   * arguments its own meta.json says — a checker by a command has its
+   * command there — which every check it makes is started with, under what
+   * it is handed of the run. A checker whose own arguments were changed is
+   * another checker, as one whose program was: verdicts are not comparable
+   * where either differs. (Where both are the same they are the same
+   * checker's as far as a record knows one: the model that serves it, and
+   * the files it reads beside its program, are in neither.)
+   */
+  with?: string;
   /** The verdict: whether the work is good. */
   ok?: boolean;
   /** How good, where the checker says: a number of its own scale. */
@@ -117,7 +129,9 @@ export interface RunOptions {
    * result's `check`, and is on the run's record. It is a run of the
    * checked run's own — counted in its budget, stopped with it, started
    * with its variables — and is neither fixed where it fails nor checked
-   * in its turn. Without it, the `checkWith` of the project's meta.json,
+   * in its turn. It has the time of the run it checks (`timeout`): a
+   * checker that needs longer is given it by giving the run longer.
+   * Without it, the `checkWith` of the project's meta.json,
    * if that has one (a path there is said from where the project is).
    *
    * What checks is to stay as it is while what is checked changes: so it

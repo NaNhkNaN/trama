@@ -204,15 +204,18 @@ function ofTheRun(file: string): Bridge {
  */
 export function parentBridge(): Bridge | null {
   const { TRAMA_PORT: port, TRAMA_INIT: initPath, TRAMA_RUNNER: runnerFile } = process.env;
-  if (!port || !initPath) return runnerFile ? ofTheRun(runnerFile) : null;
+  // (Told of a program's bridge that is not there — a stale environment: there is no runner to ask by it — a process
+  // is what it is without it: of the run it is told of by that run's key, or of none.)
+  const without = () => (runnerFile ? ofTheRun(runnerFile) : null);
+  if (!port || !initPath) return without();
   if (cached && cached.port === port && cached.initPath === initPath) {
-    return cached.bridge;
+    return cached.bridge ?? without();
   }
   try {
     return openBridge(port, initPath);
   } catch {
-    cached = { port, initPath, bridge: null }; // a stale environment: there is no runner to ask
-    return null;
+    cached = { port, initPath, bridge: null };
+    return without();
   }
 }
 

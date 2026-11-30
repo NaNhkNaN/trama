@@ -11,7 +11,8 @@ import {
   hasProjectMeta, projectsDir, roleProjectNamed, runtimeVersion, tramaDir, writeJsonAtomic,
   RUNTIME_PACKAGE_DIR, type RoleName,
 } from "./project.js";
-import { bringUpProgram } from "./staging.js";
+import { bringUpProgram, whyMetaNotReplaceable, whyNotReplaceable } from "./staging.js";
+import { claimWaitedFor } from "./claim.js";
 import { isJsonObject } from "./serializable.js";
 import { messageOf } from "./errors.js";
 
@@ -89,7 +90,8 @@ export function ownProgram(name: typeof OWN_WRITER | typeof OWN_FIXER, say: (lin
   const version = runtimeVersion();
   if (version !== undefined) {
     const came = ownNow(name, version);
-    noteOf(name, { came, seen: came });
+    // (Not noted where another runner holds the notes: one that is as this runtime has it is noted as come when it is next looked at.)
+    oneAtATime(() => noteOf(name, { came, seen: came }));
   }
   say(`[trama] ${name} is among your projects (${dir}): it ${does} where nobody else is named, and is yours to change.`);
   return dir;
@@ -123,6 +125,17 @@ type Came = { runtime: string; mark: string; files?: string[]; readme?: string }
 /** The files one came as, where that is noted (by a runtime after 0.10.0): names in its directory, and nothing that leads elsewhere. */
 const filesNoted = (came: Came): string[] | undefined =>
   (Array.isArray(came.files) && came.files.every((each) => typeof each === "string" && each !== "" && !/[\\/]/.test(each) && !each.startsWith(".")) ? came.files : undefined);
+/**
+ * The files each of them came as with 0.10.0 — the one runtime that put them
+ * among a user's projects and noted no files. A note of that runtime's is
+ * held to these: not to whichever files this runtime has for the program.
+ */
+const FILES_WITH_0_10_0: Record<string, string[]> = {
+  "program-writer": ["example-programs.txt", "meta.json", "program.ts"],
+  "program-fixer": ["meta.json", "program.ts"],
+};
+/** The files one came as: as noted — or, noted by 0.10.0, those that runtime had for it. */
+export const filesItCameAs = (name: string, came: Came): string[] | undefined => filesNoted(came) ?? FILES_WITH_0_10_0[name];
 /** What is noted of one that is among the user's projects: as what it came there, where the runtime put it; and what the runtime had for it when it was last looked at. */
 type Note = { came?: Came; seen?: Came };
 
@@ -140,6 +153,20 @@ function noteOf(name: string, note: Note): void {
   try {
     writeJsonAtomic(notesPath(), { ...notes(), [name]: note });
   } catch { /* (Not noted: what there is to say is said again another time.) */ }
+}
+/**
+ * The notes are one file, of both programs, read and written whole — and a
+ * program is looked at, brought up and noted as one thing: by one runner at
+ * a time, which a claim settles (waited for a third of a second: what the
+ * other is at is short, and the wait is the whole runner's). Returns nothing where the claim is not to be had: what was to
+ * be done is then left — to whoever has it, or to another time.
+ */
+function oneAtATime<T>(work: () => T): T | undefined {
+  let done: (() => void) | undefined;
+  // (A moment, and no more: the runner waits where it stands, and everything it serves waits with it.)
+  try { done = claimWaitedFor(`${notesPath()}.claim`, 300); } catch { return undefined; }
+  if (!done) return undefined;
+  try { return work(); } finally { done(); }
 }
 
 /** The mark of a program's README, where it has one: what tells one that is as it came from one the user wrote. */
@@ -170,19 +197,31 @@ function ownNow(name: string, runtime: string): Came {
  *   So is one that was gone back to after it was brought up — it is no
  *   longer as it came — and so any change holds a program where it is.
  * - One that cannot be replaced (a program made read-only) is left, and said
- *   to be, with why.
+ *   to be, with why: that is its owner's word, and is said once. What could
+ *   not be done for another reason is said, and not noted as looked at: it
+ *   is tried again the next time.
+ *
+ * By one runner at a time (see `oneAtATime`): a second would else take a
+ * program that the first is in the middle of bringing up for one its user
+ * changed, and note it so.
  */
 function keptUp(name: string, dir: string, does: string, say: (line: string) => void): void {
-  const had = notes()[name];
   const version = runtimeVersion();
   if (version === undefined) return; // (What cannot be looked at is not spoken of.)
+  if (notes()[name]?.seen?.runtime === version) return;
+  oneAtATime(() => lookedAt(name, dir, does, say, version));
+}
+
+function lookedAt(name: string, dir: string, does: string, say: (line: string) => void, version: string): void {
+  // (Read again, with the claim: another runner may have done all of it meanwhile.)
+  const had = notes()[name];
   let now: Came, theirs: string, asItCame: boolean;
   try {
     if (had?.seen?.runtime === version) return;
     now = ownNow(name, version);
     theirs = ownMark(name, dir);
-    // (As it came: by the files it came as, where those are noted — a later runtime may have others beside its program.)
-    asItCame = had?.came !== undefined && ownMark(name, dir, filesNoted(had.came)) === had.came.mark;
+    // (As it came: by the files it came as — a later runtime may have others beside its program.)
+    asItCame = had?.came !== undefined && ownMark(name, dir, filesItCameAs(name, had.came)) === had.came.mark;
   } catch {
     return; // (What cannot be looked at is not spoken of.)
   }
@@ -196,11 +235,18 @@ function keptUp(name: string, dir: string, does: string, say: (line: string) => 
         // (Its README where the one there is as it came, which is noted of what came: one the user wrote is the user's.)
         .filter((each) => each !== "README.md" || (had.came!.readme !== undefined && readmeMark(dir) === had.came!.readme))
         .map((each) => [each, readFileSync(join(own, each), "utf-8")]));
-      const up = bringUpProgram(dir, { program: readFileSync(join(own, "program.ts"), "utf-8"), meta: readFileSync(join(own, "meta.json"), "utf-8"), beside }, `trama ${now.runtime}`);
+      // (And what it came with that this runtime has no more: taken away with the bringing up.)
+      const gone = (filesItCameAs(name, had.came) ?? []).filter((each) => !now.files!.includes(each));
+      const up = bringUpProgram(dir, { program: readFileSync(join(own, "program.ts"), "utf-8"), meta: readFileSync(join(own, "meta.json"), "utf-8"), beside, gone }, `trama ${now.runtime}`);
       if (up) say(`[trama] ${name} among your projects (${dir}) was as it came with trama ${had.came.runtime}, and is now as it comes with trama ${now.runtime}: its version ${up.version}.${up.was !== undefined ? ` To have the one before again: trama rollback ${name} ${up.was}.` : ""}`);
       came = now;
     } catch (err) {
       say(`[trama] trama ${now.runtime} comes with another ${name} (${own}) than the one among your projects (${dir}), which is as it came with trama ${had.came.runtime} — and it could not be put in its place: ${messageOf(err)} Yours is still the one that ${does}.`);
+      // (Its owner's word — a program made read-only, or what the project says of itself — is said once. Anything else
+      // is tried again: nothing is noted of it. Which it was is told by what was thrown, and not by what is so of the
+      // project: a file made read-only that stood in nobody's way is no reason to say this once and no more.)
+      const why = messageOf(err);
+      if (why !== whyNotReplaceable(dir) && why !== whyMetaNotReplaceable(dir)) return;
     }
   } else if (theirs !== now.mark && had?.seen?.mark !== now.mark) {
     say(`[trama] trama ${now.runtime} comes with another ${name} (${own}) than the one among your projects (${dir}), which is not as it came. Yours is the one that ${does}, and is left as you have it.`);

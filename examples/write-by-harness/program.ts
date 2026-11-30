@@ -81,7 +81,9 @@ if (prompt === undefined) {
   });
   if (ran.status !== "done") await ctx.fail(`The harness ${ran.status === "failed" ? "failed" : "did not end its work"}: ${ran.reason ?? ran.status}`);
 
-  // The program is what the harness left where the program is.
+  // The program is what the harness left where the program is. (At a making there was none: a harness that ended its
+  // work and wrote none has made nothing — said so, and not left to be read out of a file that is not there.)
+  const written = await workspace.read("program.ts").catch(() => ctx.fail("The harness ended its work and wrote no program: there is no program.ts where it worked."));
   const said = (ran.result as { summary?: unknown } | undefined)?.summary;
-  await ctx.done({ program: await workspace.read("program.ts"), ...(typeof said === "string" && { said }) });
+  await ctx.done({ program: written, ...(typeof said === "string" && { said }) });
 }

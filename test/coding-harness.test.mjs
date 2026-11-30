@@ -464,3 +464,34 @@ test("the harness type-checks against the API a program has, as it is written", 
     assert.fail(`the harness does not type-check:\n${err.stdout}${err.stderr}`);
   }
 });
+
+test("the harness's tools on a codebase: a line is counted from 1, and what is none is said to be none; and a file is left out for being the run's own state — not for its name, wherever it is", async (t) => {
+  const script = [
+    { name: "files" },
+    { name: "read_lines", args: { path: "notes.txt", from: 0, to: 2 } },
+    { name: "read_lines", args: { path: "notes.txt", from: 1, to: 2 } },
+    { name: "read_lines", args: { path: "notes.txt", from: 2, to: -1 } },
+    { name: "finish", args: { summary: "looked" } },
+  ];
+  const it = await scene(t, (_request, n) => script[n - 1] ?? "there is nothing more in the script");
+  writeFileSync(join(it.projectDir, "src", "state.json"), "{}\n");
+  const { result } = await it.run();
+  assert.equal(result.status, "done", result.reason);
+  const said = saidByTools(it.requests.at(-1));
+  assert.deepEqual(said[0].trim().split("\n"), [".gitignore", "meta.json", "notes.txt", "package.json", "program.ts", "src/greet.js", "src/state.json"]);
+  assert.equal(said[1], "from is the first line to read, counted from 1: there is no line 0.");
+  assert.equal(said[2], NOTES.split("\n").slice(0, 2).map((line, at) => `${at + 1}\t${line}`).join("\n"));
+  // (And a last line before the first is no lines: counted from the file's end, it would be nearly all of it.)
+  assert.equal(said[3], "to is the last line to read, and is not before the first: there are no lines from 2 to -1.");
+});
+
+test("where the codebase is the run's workspace, all that is in it is the codebase's: what would be the run's own in a project — logs, a history, a state — is no such thing there", async (t) => {
+  const script = [{ name: "files" }, { name: "finish", args: { summary: "looked" } }];
+  const it = await scene(t, (_request, n) => script[n - 1] ?? "there is nothing more in the script");
+  const where = makeTempDir("trama-coding-codebase-");
+  t.after(() => cleanupTempDir(where));
+  for (const [path, text] of [["logs/app.log", "a line"], ["history/1.md", "then"], ["state.json", "{}"], ["src/a.js", "1"]]) { mkdirSync(join(where, path, ".."), { recursive: true }); writeFileSync(join(where, path), text); }
+  const { result } = await it.run({}, { workspaceDir: where });
+  assert.equal(result.status, "done", result.reason);
+  assert.deepEqual(saidByTools(it.requests.at(-1))[0].trim().split("\n"), ["history/1.md", "logs/app.log", "src/a.js", "state.json"]);
+});

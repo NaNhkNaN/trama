@@ -565,3 +565,23 @@ test("what goes with the command line is the runtime, and nothing else of trama'
     assert.doesNotMatch(readFileSync(join(REPO_ROOT, file), "utf-8"), /@trama-dev\/session|packages\/session|\bsession\b.*\bcli\b|maxIterations|ctx\.iteration/, file);
   }
 });
+
+test("what is packed of the examples is the examples: what a run of one, in its place, left there — its logs, its history, its state — is not packed with it; nor, at whatever depth, what the runtime makes for itself", async (t) => {
+  const apart = makeTempDir("trama-cli-prepack-");
+  t.after(() => cleanupTempDir(apart));
+  const { prepack } = JSON.parse(readFileSync(join(REPO_ROOT, "packages", "cli", "package.json"), "utf-8")).scripts;
+  const example = join(apart, "examples", "one");
+  for (const [path, text] of Object.entries({
+    "program.ts": "the program", "meta.json": "{}", "README.md": "# one", "package.json": "{}", "cases/a/state.json": "a case's own", "cases/a/program.ts": "a case's",
+    "logs/latest.jsonl": "left by a run", "logs/journal/r.jsonl": "left by a run", "history/0001.ts": "left by a run", "state.json": "left by a run",
+    "work/v1/x.txt": "left by a run", "node_modules/@trama-dev/runtime/x.js": "left by a run", ".gitignore": "logs/\n",
+    // (Below an example's first level a state is a case's own, and is the example. What the runtime makes for itself is
+    // nobody's content anywhere: a record of runs, the runtime as a project is given it, a file that was to take another's place.)
+    "cases/a/logs/journal/r.jsonl": "left by a run of the case", "cases/a/node_modules/@trama-dev/runtime/x.js": "left by a run of the case",
+    "cases/a/.trama-tmp-0123456789ab": "left by a write that was cut off", ".trama-run-0123456789ab.ts": "left by a run that was killed",
+  })) writeText(join(example, path), text);
+  mkdirSync(join(apart, "packages", "cli", "examples", "stale"), { recursive: true });
+  await new Promise((resolve, reject) => execFile("sh", ["-c", prepack], { cwd: join(apart, "packages", "cli") }, (err) => (err ? reject(err) : resolve())));
+  const filesOf = (dir, under = "") => readdirSync(join(dir, under), { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesOf(dir, join(under, entry.name)) : [join(under, entry.name)]));
+  assert.deepEqual(filesOf(join(apart, "packages", "cli", "examples")).sort(), ["one/README.md", "one/cases/a/program.ts", "one/cases/a/state.json", "one/meta.json", "one/package.json", "one/program.ts"]);
+});

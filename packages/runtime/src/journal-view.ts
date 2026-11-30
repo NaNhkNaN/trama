@@ -28,7 +28,12 @@ export function requestsWhole(records: Array<Record<string, any>>): Map<number, 
   const whole = new Map<number, Record<string, unknown>>();
   let last: Record<string, any> | undefined;
   for (const record of records) {
-    if (record.kind !== "call" || record.endpoint !== "/agent/complete" || !Array.isArray(record.request?.messages)) continue;
+    if (record.kind !== "call" || record.endpoint !== "/agent/complete") continue;
+    if (!Array.isArray(record.request?.messages)) {
+      // (One the record has not even the messages of — it was cut before it came to them — is none that the next can be put together from. One that had none is as it was: nothing was written beside it.)
+      if (record.cuts) last = undefined;
+      continue;
+    }
     const { messagesBefore = 0, unchanged = [], messages, ...others } = record.request;
     const request: Record<string, any> = { ...others };
     for (const name of unchanged) if (last?.[name] !== undefined) request[name] = last[name];
@@ -37,6 +42,30 @@ export function requestsWhole(records: Array<Record<string, any>>): Map<number, 
     last = request;
   }
   return whole;
+}
+
+/**
+ * Which of those requests the record does not have whole, by the position
+ * of their calls: one that was cut for its size — and one written beside
+ * such a one (as what it adds to it, or shares with it): it is put together
+ * from what was cut, though nothing of its own record was.
+ */
+export function requestsNotWhole(records: Array<Record<string, any>>): Set<number> {
+  const cut = new Set<number>();
+  let last: number | undefined;
+  for (const record of records) {
+    if (record.kind !== "call" || record.endpoint !== "/agent/complete") continue;
+    if (!Array.isArray(record.request?.messages)) {
+      // (Cut before its messages were come to: not whole, and what follows may be written beside it.)
+      if (record.cuts) { cut.add(record.seq); last = record.seq; }
+      continue;
+    }
+    const { messagesBefore = 0, unchanged = [] } = record.request;
+    const leans = messagesBefore > 0 || unchanged.length > 0;
+    if (record.cuts || (leans && last !== undefined && cut.has(last))) cut.add(record.seq);
+    last = record.seq;
+  }
+  return cut;
 }
 
 /** The words of a conversation's last message — or, where it has none, what it has instead. */
@@ -213,8 +242,7 @@ function printJournal(path: string, records: JournalRecord[]): void {
         console.log(`${at}  fix ${record.ok ? "returned" : `not returned: ${oneLine(record.error, 80)}`}${record.used ? `  ${spentIn([asUsage(record.used)])}` : ""}`);
         break;
       case "check": {
-        // (Who checked is said by where it is and by what its program was: a verdict is that checker's, and no other's.)
-        const who = `by ${record.by} (program ${record.program?.slice(0, 8) ?? "missing"})`;
+        const who = `by ${whoChecked(record)}`;
         const used = record.used ? `  ${spentIn([asUsage(record.used)])}` : "";
         console.log(record.error !== undefined
           ? `${at}  not checked ${who}: ${oneLine(record.error, 100)}${used}`
@@ -258,6 +286,20 @@ function printJournal(path: string, records: JournalRecord[]): void {
         break;
     }
   }
+}
+
+/**
+ * Who checked, as it is shown: where the checker is, and the beginning of the
+ * two marks it is told by — of its program as it was, and of what it was
+ * started with of its own (where a record has that). A verdict is that
+ * checker's, and no other's: those of one are said together, and never with
+ * another's.
+ */
+export function whoChecked(check: object): string {
+  // (A line of a record, or a check as a run's result has it: read as what either may hold.)
+  const { by, program, with: own } = check as { by?: unknown; program?: unknown; with?: unknown };
+  const mark = (of: unknown) => (typeof of === "string" ? of.slice(0, 8) : undefined);
+  return `${String(by)} (program ${mark(program) ?? "missing"}${mark(own) !== undefined ? `, with ${mark(own)}` : ""})`;
 }
 
 /**

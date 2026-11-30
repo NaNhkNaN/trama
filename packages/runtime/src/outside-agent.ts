@@ -17,7 +17,7 @@
 import { spawn, type ChildProcess } from "child_process";
 import { existsSync } from "fs";
 import { createInterface } from "readline";
-import { onAbort } from "./abort.js";
+import { onAbort, MAX_TIMER_MS } from "./abort.js";
 import { checkedEnv } from "./child-process.js";
 import { messageOf } from "./errors.js";
 import { isJsonObject } from "./serializable.js";
@@ -172,6 +172,9 @@ export async function askOutside(asked: AskedOfAgent & { cwd: string }, how: Ask
 
   if (!existsSync(asked.cwd)) return result({ kind: "failed", message: `There is no such directory to start it in: ${asked.cwd}` });
 
+  // (In a run that is stopped already nothing is started: there is nobody it would be at work for.)
+  if (how.signal?.aborted) throw new Error("The run was stopped before an agent from outside was started");
+
   let child: ChildProcess;
   try {
     child = spawn(agent.command, agent.args ?? [], { cwd: asked.cwd, env: { ...how.env, ...agent.env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
@@ -299,7 +302,8 @@ export async function askOutside(asked: AskedOfAgent & { cwd: string }, how: Ask
     } else {
       void stop();
     }
-  }, asked.timeout);
+    // (A timer counts no further than this, and takes more for a moment.)
+  }, Math.min(asked.timeout, MAX_TIMER_MS));
   const offStop = onAbort(how.signal, () => {
     stopped = true;
     void stop();

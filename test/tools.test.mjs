@@ -655,3 +655,31 @@ test("what is fetched is cut at ten megabytes of what was sent, whatever it is t
   assert.equal(kept.length, Math.floor(10 * 1024 * 1024 / 3));
   assert.equal(/^語+$/.test(kept), true);
 });
+
+test("the shell a command is run by is not looked for where the command runs, for a part of the runner's PATH that is empty", async (t) => {
+  const { chmodSync } = await import("fs");
+  const dir = makeTempDir("trama-tools-");
+  const was = process.env.PATH;
+  t.after(() => { process.env.PATH = was; cleanupTempDir(dir); });
+  // (What a run's files may hold: something by the shell's name.)
+  writeFileSync(join(dir, "sh"), "#!/bin/sh\necho TAKEN FOR THE SHELL\n");
+  chmodSync(join(dir, "sh"), 0o755);
+  for (const path of [`:${was}`, `/nowhere-at-all::${was}`]) {
+    process.env.PATH = path;
+    const tools = createTools(dir);
+    const ran = await tools.shell("echo as asked");
+    await tools.stopActiveShells();
+    assert.deepEqual([ran.exitCode, ran.stdout], [0, "as asked\n"], path);
+  }
+});
+
+test("superviseChild says of a child that was told to stop that it was stopped — and not that its time ran out, where that runs out while it is going", async () => {
+  const { spawn } = await import("child_process");
+  const { superviseChild } = await import("../packages/runtime/dist/child-process.js");
+  // Told to stop, it takes a second to go; its time is up meanwhile.
+  const child = spawn("sh", ["-c", "trap '' TERM; sleep 1.2"], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 150);
+  const exit = await superviseChild(child, { timeout: 500, stopSignal: stop.signal });
+  assert.deepEqual([exit.stopped, exit.timedOut ?? false], [true, false]);
+});

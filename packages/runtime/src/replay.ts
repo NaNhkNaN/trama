@@ -24,7 +24,7 @@
 import { dirname } from "path";
 import { journalDirOf, journalIn, readJournalRecords, runsIn, stillBeingWritten } from "./journal.js";
 import { projectAt } from "./path-guard.js";
-import { requestsWhole } from "./journal-view.js";
+import { requestsNotWhole, requestsWhole } from "./journal-view.js";
 import { canonicalJson, isJsonObject } from "./serializable.js";
 import type { ProgramResult } from "./runner-types.js";
 import type { OwnTool } from "./agent-backend.js";
@@ -65,6 +65,8 @@ export interface Recording {
   end?: ProgramResult;
   /** Its calls to the world, in the order they arrived. (What a program says to its own run — `ctx.*` — is no part of them.) */
   calls: RecordedCall[];
+  /** The record came to its size while the run was going: the calls the run made after that are not on it. */
+  full?: true;
 }
 
 const NOT_WHOLE = "the record does not have it whole: it was too large to keep";
@@ -142,7 +144,7 @@ export function readRecording(projectDir: string, run?: string): Recording {
   if (!isJsonObject(state)) throw new Error(`The record of run ${run} has no state a run can begin from.`);
 
   const mine = records.slice(from);
-  const whole = requestsWhole(records);
+  const whole = requestsWhole(records), notWhole = requestsNotWhole(records);
   // An attempt that ran in a copy of the project — a fix that was tried — asked from there: read as asked from the project's place.
   const was = typeof attempt.dir === "string" && attempt.dir !== head.project ? dirname(attempt.dir) : undefined;
   const home = dirname(projectAt(projectDir));
@@ -151,6 +153,13 @@ export function readRecording(projectDir: string, run?: string): Recording {
   mine.forEach((record, at) => { if (record.kind === "result") placeOf.set(record.seq, at); });
   const calls: RecordedCall[] = [];
   const bySeq = new Map<number, RecordedCall>();
+  /** A use of a tool that the record does not have whole — what it was called with, or what the program answered: the call it was made for cannot be answered from the record, as one cut itself cannot. */
+  const useNotWhole = (seq: number) => {
+    const call = bySeq.get(seq);
+    if (!call) return;
+    delete call.answer;
+    call.unanswerable ??= NOT_WHOLE;
+  };
   mine.forEach((record, at) => {
     if (record.kind === "call" && !besideTheRecord(record.endpoint)) {
       const answeredAt = placeOf.get(record.seq), result = answeredAt === undefined ? undefined : mine[answeredAt];
@@ -160,17 +169,20 @@ export function readRecording(projectDir: string, run?: string): Recording {
         tools: [],
         arrived: at,
         answeredAt: answeredAt ?? Infinity,
-        ...(record.cuts || result?.cuts ? { unanswerable: NOT_WHOLE }
+        ...(record.cuts || result?.cuts || notWhole.has(record.seq) ? { unanswerable: NOT_WHOLE }
           : !result ? { unanswerable: "the record has no answer for it: the run ended before it was answered" }
           : { answer: result.ok ? { ok: true as const, result: result.result } : { ok: false as const, error: String(result.error) } }),
       };
       calls.push(call);
       bySeq.set(record.seq, call);
     } else if (record.kind === "tool-call") {
-      bySeq.get(record.seq)?.tools.push({ id: String(record.id), name: String(record.name), args: record.args });
+      // (What a tool was called with, and what it answered, may have the program's place in it as what it asked may: read the same.)
+      bySeq.get(record.seq)?.tools.push({ id: String(record.id), name: String(record.name), args: inPlace(record.args) });
+      if (record.cuts) useNotWhole(record.seq);
     } else if (record.kind === "tool-result") {
       const use = bySeq.get(record.seq)?.tools[record.tool - 1];
-      if (use) use.answer = record.ok ? { failed: false, text: String(record.result) } : { failed: true, text: String(record.error) };
+      if (use) use.answer = record.ok ? { failed: false, text: String(inPlace(String(record.result))) } : { failed: true, text: String(inPlace(String(record.error))) };
+      if (record.cuts) useNotWhole(record.seq);
     }
   });
 
@@ -188,6 +200,8 @@ export function readRecording(projectDir: string, run?: string): Recording {
     ...(exit && !exit.cuts && !("error" in exit) && { outcome: (exit.outcome ?? null) as ProgramResult | null }),
     ...(end?.result && !end.cuts && { end: end.result as ProgramResult }),
     calls,
+    // (Said once, wherever in the run it came to that: in an attempt before this one, too.)
+    ...(records.some((record) => record.kind === "full") && { full: true as const }),
   };
 }
 
@@ -244,6 +258,14 @@ export interface Replay {
   take(endpoint: string, request: unknown): RecordedCall;
   /** The call was answered from the record. */
   answered(call: RecordedCall): void;
+  /**
+   * What the record has, as it is where the program is run for the replay
+   * (`there`) — and what the program says there, as said from its project's
+   * place (`here`): see `placed`. What a tool of the program's own is asked
+   * again with is the first, and what it answers is held as the second.
+   */
+  there(value: unknown): unknown;
+  here(value: unknown): unknown;
   /** The program has left the record at this call, for this reason — which is noted, the first time; and it throws. */
   leave(call: Pick<RecordedCall, "number" | "endpoint">, why: string): never;
   /** What is to be done when the program leaves the record: once. (The runner stops the program.) */
@@ -271,8 +293,11 @@ export function createReplay(recording: Recording, options: { loose?: boolean; p
   const state: Replay["state"] = { recorded: recording.calls.length, answered: 0, other: [] };
   let taken = 0, then = () => {};
 
+  const { place } = options, moved = place !== undefined && place.from !== place.to;
   const replay: Replay = {
     state,
+    here: (value) => (moved ? placed(value, place.from, place.to) : value),
+    there: (value) => (moved ? placed(value, place.to, place.from) : value),
     whenLeft(what) { then = what; if (state.left) what(); },
 
     leave(call, why) {
@@ -286,8 +311,7 @@ export function createReplay(recording: Recording, options: { loose?: boolean; p
     take(endpoint, request) {
       // (After it has left, a program is being stopped: nothing more of it is answered.)
       if (state.left) throw new LeftTheRecord();
-      const { place } = options;
-      const asked = matched(endpoint, place && place.from !== place.to ? placed(request, place.from, place.to) : request);
+      const asked = matched(endpoint, replay.here(request));
       // What may be next: the first the record still has, and those that had arrived before any before them was answered.
       const window: RecordedCall[] = [];
       let firstAnswered = Infinity;
@@ -301,7 +325,7 @@ export function createReplay(recording: Recording, options: { loose?: boolean; p
       const found = window.find(sameAs) ?? (options.loose ? window.find((call) => call.endpoint === endpoint) : undefined);
       if (!found) {
         const [next] = pending;
-        return replay.leave({ endpoint }, !next ? "the record has no more calls"
+        return replay.leave({ endpoint }, !next ? `the record has no more calls${recording.full ? ": it came to its size while the run was going, and what the run asked after that is not on it" : ""}`
           : next.endpoint !== endpoint ? `another call: asked ${endpoint} | recorded ${next.endpoint}`
           : firstDifference(asked, matched(endpoint, next.request)) ?? "it is not what was recorded");
       }
@@ -332,8 +356,9 @@ export async function askAgain(replay: Replay, call: RecordedCall, own: OwnTool[
     if (!tool) replay.leave(call, `the record has its tool ${JSON.stringify(use.name)} asked, and the call has no such tool of the program's now`);
     // (A use nobody waited for has no answer on record, and was no part of what the program was told to the end.)
     if (!use.answer) continue;
-    const answer = await tool!.run(use.args, use.id);
-    const now = { failed: answer.failed === true, text: answer.text };
+    // (Asked where the program is run now, and what it says read as said from its project's place: see `Replay.there`.)
+    const answer = await tool!.run(replay.there(use.args), use.id);
+    const now = { failed: answer.failed === true, text: String(replay.here(answer.text)) };
     if (now.failed !== use.answer.failed || now.text !== use.answer.text) {
       replay.leave(call, `its tool ${JSON.stringify(use.name)} answered otherwise: ${told(now)} | recorded ${told(use.answer)}`);
     }

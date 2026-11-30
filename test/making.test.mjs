@@ -150,7 +150,7 @@ await ctx.done({ first, own, second });
   });
 });
 
-test("a project being made for a program is stopped when the program no longer wants it, when its run is stopped, and when its time is up", async (t) => {
+test("a project being made for a program is stopped when the program no longer wants it, when its run is stopped, and when its own time is up", async (t) => {
   const WAITS = `import { ctx } from "@trama-dev/runtime";
 import { createProject } from "@trama-dev/runtime/runner";
 import { existsSync } from "node:fs";
@@ -184,9 +184,14 @@ await ctx.done({ made });
     assert.equal((await running).result.status, "failed");
     assert.deepEqual([asking, stopped, existsSync(join(projects, "slow"))], [2, 2, false]);
 
-    // Its time is up: the program's clock goes on while a project is made for it — that is the program's own work.
-    const late = await captureConsole("log", () => runProgram({ projectDir: makerDir, timeout: 1_500 }));
-    assert.match(late.result.reason, /timeout/);
+    // Its time is up — its own: who writes has the time a run has where none is named, and the making ends as one
+    // that failed. The program that asked for it is waiting meanwhile, and is not stopped for that: its clock stops,
+    // as for a run it asked for. (Until 2026-11-29 the program's clock went on, and its time was the making's only
+    // one: so it was while the runner itself asked a model for the program. Who writes is a run now, with a time.)
+    writeJson(join(fakeHome, ".trama", "config.json"), { maxRepairAttempts: 0, defaultTimeout: 8_000 });
+    const late = await captureConsole("log", () => runProgram({ projectDir: makerDir, timeout: 30_000 }));
+    assert.equal(late.result.status, "done", late.result.reason);
+    assert.match(late.result.result.made, /timeout/);
     assert.deepEqual([asking, stopped, existsSync(join(projects, "slow"))], [3, 3, false]);
   });
 });
@@ -515,4 +520,53 @@ await ctx.done({ second, third, nameless, stopped, ended, ahead, again });
   // the one stopped ahead.
   assert.deepEqual([...new Set(asked)].filter((prompt) => prompt !== "write slowly"), ["write quickly"]);
   assert.deepEqual(["slow", "other", "never", "quick"].map((name) => existsSync(join(projects, name))), [false, false, false, true]);
+});
+
+test("a program's clock stops while a project it asked for is made or changed, as while a run it asked for is going: who writes and what validates have times of their own", async (t) => {
+  const SLOW = `import { ctx } from "@trama-dev/runtime";\nawait new Promise((resolve) => setTimeout(resolve, 2500));\nawait ctx.done({ said: "slow" });\n`;
+  const { fakeHome, makerDir } = homeWith(t, `import { ctx } from "@trama-dev/runtime";
+import { addVersion, createProject } from "@trama-dev/runtime/runner";
+const { name = "slow", then } = ctx.input.args as { name?: string; then?: string };
+await createProject(name, "takes its time", { program: ${JSON.stringify(SLOW)} });
+const { version } = await addVersion(name, ${JSON.stringify(SLOW.replace('"slow"', '"slower"'))});
+if (then === "goes on") await new Promise((resolve) => setTimeout(resolve, 60000));
+await ctx.done({ made: true, version });
+`);
+  // (Three seconds of its own; the two validations it waits for take more than that between them.)
+  const { result } = await withEnv({ HOME: fakeHome }, () => captureConsole("warn", () => captureConsole("log", () => runProgram({ projectDir: makerDir, timeout: 3_000 }))));
+  assert.deepEqual(result.result, { status: "done", result: { made: true, version: 2 } });
+  // And its clock goes on once what it asked for is made: the time it then takes is its own, and is up when it is up.
+  const began = performance.now();
+  const late = await withEnv({ HOME: fakeHome }, () => captureConsole("warn", () => captureConsole("log", () => runProgram({ projectDir: makerDir, args: { name: "another", then: "goes on" }, timeout: 3_000 }))));
+  assert.equal(late.result.result.status, "failed");
+  assert.match(late.result.result.reason, /timeout/);
+  assert.ok(performance.now() - began < 30_000);
+});
+
+test("what a project says of itself is not written over where its owner made it read-only: an update that would have it say something else is refused, and the project is as it was", { skip: process.getuid?.() === 0 }, async (t) => {
+  const { chmodSync } = await import("node:fs");
+  const { fakeHome, projects } = homeWith(t, WRITES("unused"));
+  standIn(t, { ask: async () => WRITES("the next") });
+  const quiet = (fn) => captureConsole("warn", () => captureConsole("log", fn));
+  await withEnv({ HOME: fakeHome }, async () => {
+    await quiet(() => createProject("held", "say something", { program: WRITES("the first") }));
+    const meta = join(projects, "held", "meta.json"), was = readFileSync(meta, "utf-8");
+    chmodSync(meta, 0o444);
+    try {
+      await assert.rejects(quiet(() => updateProject("held", "say something else", { description: "another thing altogether" })), /What the project says of itself cannot be replaced: .*meta\.json is read-only\./);
+      assert.deepEqual([readFileSync(meta, "utf-8"), readFileSync(join(projects, "held", "program.ts"), "utf-8").trim()], [was, WRITES("the first").trim()]);
+    } finally {
+      chmodSync(meta, 0o644);
+    }
+  });
+});
+
+test("the arguments a project is made with are an object of them: a text there — from a caller that is held to no types — makes no project", async (t) => {
+  const { fakeHome, projects } = homeWith(t, WRITES("unused"));
+  await withEnv({ HOME: fakeHome }, async () => {
+    for (const args of ["abc", ["a"], 5]) {
+      await assert.rejects(captureConsole("warn", () => captureConsole("log", () => createProject("odd", "say something", { program: WRITES("the first"), args }))), /The arguments a project is made with are an object of them: got (a string|an array|a number)\./, JSON.stringify(args));
+      assert.equal(existsSync(join(projects, "odd")), false);
+    }
+  });
 });

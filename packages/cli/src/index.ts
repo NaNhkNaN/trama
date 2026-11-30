@@ -109,8 +109,9 @@ function parseBudget(caps: string[]): Record<string, number> | undefined {
   const given: Array<[string, number]> = [];
   for (const cap of caps) {
     const eq = cap.indexOf("=");
-    const amount = eq === -1 || cap.slice(eq + 1).trim() === "" ? NaN : Number(cap.slice(eq + 1));
-    if (Number.isNaN(amount)) {
+    // (A cap has a name, and an amount that is a number a budget is counted in: Infinity is none — and is none by the time it is told to a run's runner.)
+    const amount = eq < 1 || cap.slice(eq + 1).trim() === "" ? NaN : Number(cap.slice(eq + 1));
+    if (!Number.isFinite(amount)) {
       throw new Error(`Invalid --budget format: "${cap}". Expected cap=number, as in cost=2.50, tokens=500000 or calls=40.`);
     }
     const name = cap.slice(0, eq);
@@ -262,6 +263,8 @@ cli
     if (say) await say(result);
     // (Without --json: what the run gave, after what was said as it went — for whoever is looking on.)
     else if (result.status === "done" && result.result !== undefined) console.log(JSON.stringify(result.result, null, 2));
+    // (That it yielded, and why — which a runner says as the run goes: here that was said elsewhere, and this is all its asker has of it.)
+    if (!say && asked && result.status === "yielded") console.log(`[trama] the run yielded${result.reason ? `: ${result.reason}` : ""}`);
     // (And what its check said, which a runner says as the run goes: here that was said elsewhere.)
     if (!say && asked && result.check) console.log(saidOfCheck(result.check));
     // (A run that a signal stopped has failed, and is not reported as that: see `command`.)
@@ -403,7 +406,10 @@ cli
   .description("Go back to a version of a program: it becomes the program again, as a new version. Nothing is run")
   .action(command(async (name: string, version: string) => {
     // (A version is named by its number, as `trama history` shows it — with or without the v.)
-    const went = await rollbackProject(name, Number(/^v?(\d+)$/.exec(version)?.[1] ?? NaN));
+    const to = Number(/^v?(\d+)$/.exec(version)?.[1] ?? NaN);
+    // (Said here, before anything is asked: what is no number is nothing a runner can be asked for.)
+    if (!Number.isSafeInteger(to) || to < 1) throw new Error("A version is named by its number: 1 and up.");
+    const went = await rollbackProject(name, to);
     // (As of a making: in a run, this is the answer to what the run's runner did.)
     if (withinARun()) console.log(saidOfRollback(name, went));
   }));

@@ -199,6 +199,8 @@ test("what a project says it takes and gives is written as shapes are, or the pr
     [{ parameters: { a: "text" } }, /Malformed meta\.json in .* — "parameters": Schema validation failed: unsupported schema type "text" for key "a"/],
     [{ returns: { a: ["string", "number"] } }, /"returns": Schema validation failed: the list at "a" is written with 2 elements/],
     [{ returns: 3 }, /"returns": Schema validation failed: unsupported schema type "3"/],
+    // (Of a list at the root, its items are said as that: there is no name to say them by.)
+    [{ returns: ["strang"] }, /"returns": Schema validation failed: unsupported schema type "strang" for key "\[\]"/],
     [{ description: 3 }, /"description" is what the project is for, in words: text/],
   ]) {
     const it = homeWith(t, { odd: { program: ECHOES, more } });
@@ -210,7 +212,9 @@ test("what a project says it takes and gives is written as shapes are, or the pr
 /** A program that asks its runner what projects there are, and what one of them takes and gives. */
 const ASKS = `import { ctx } from "@trama-dev/runtime";
 import { describeProject, describeProjects } from "@trama-dev/runtime/runner";
-await ctx.done({ one: await describeProject("words"), all: (await describeProjects()).map(({ name, description }) => [name, description ?? null]) });
+// (And by a path that begins at the user's home: read where the program is, as a path that is relative is — the runner is told where it leads.)
+const byHome = await describeProject("~/.trama/projects/words");
+await ctx.done({ one: await describeProject("words"), all: (await describeProjects()).map(({ name, description }) => [name, description ?? null]), byHome: byHome.name });
 `;
 
 test("what a project takes and gives is told without its program being run: to a program by its runner — on its run's record, and a replay is told the same — and to whoever lists the projects", async (t) => {
@@ -240,9 +244,9 @@ test("what a project takes and gives is told without its program being run: to a
   // A program asks its runner: the answer is on its run's record.
   const ran = await it.run("asker", { label: "asker" });
   assert.equal(ran.result.status, "done", ran.result.reason);
-  assert.deepEqual(ran.result.result, { one: WORDS, all: [["asker", null], ["plain", null], ["words", WORDS.description]] });
+  assert.deepEqual(ran.result.result, { one: WORDS, all: [["asker", null], ["plain", null], ["words", WORDS.description]], byHome: "words" });
   const journal = journalsOf(it.at("asker")).at(-1);
-  assert.deepEqual(journal.filter((record) => record.kind === "call" && record.endpoint === "/project/describe").map((record) => record.request), [{ name: "words" }, {}]);
+  assert.deepEqual(journal.filter((record) => record.kind === "call" && record.endpoint === "/project/describe").map((record) => record.request), [{ name: join(it.fakeHome, ".trama", "projects", "words") }, { name: "words" }, {}]);
   // And a replay is told what the run was told — not what the project has come to say since.
   writeJson(join(it.at("words"), "meta.json"), { ...readJson(join(it.at("words"), "meta.json")), description: "Something else now." });
   const { result: replay } = await withEnv({ HOME: it.fakeHome }, () => quietly(() => replayProgram({ projectDir: it.at("asker"), run: ran.result.run ?? readdirSync(join(it.at("asker"), "logs", "journal")).sort().at(-1).replace(/\.jsonl$/, "") })));
@@ -291,6 +295,7 @@ test("the examples say what they are for, take and give — those a runner start
   assert.deepEqual(Object.keys(said["coding-harness"].parameters), ["task?", "turns?", "forgetAt?", "model?", "programs?"]);
   assert.deepEqual([said["improve-by-check"].schema.parameters.required, Object.keys(said["improve-by-check"].parameters).length], [["project", "check"], 12]);
   // What a runner itself starts — a checker, a fixer — says what one is handed: what the runner hands beside that, one day, is left out and not refused.
-  assert.deepEqual(said["repair-harness"].schema.parameters.required, ["program", "error"]);
+  // (Nothing of what a fixer is handed is required of whoever runs it: run by itself — as a new version of it is, to be validated — it has nothing to fix, and says so.)
+  assert.deepEqual(said["repair-harness"].schema.parameters.required, []);
   assert.deepEqual(Object.keys(said["check-by-command"].parameters), ["command?", "seconds?", "result?", "args?", "journal?", "run?", "used?", "workspace?"]);
 });

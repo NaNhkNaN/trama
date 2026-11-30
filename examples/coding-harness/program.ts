@@ -77,7 +77,7 @@ const shown = (ran: { exitCode: number; stdout: string; stderr: string }) =>
   `exit code ${ran.exitCode}\n${ran.stdout}${ran.stderr ? `\n[stderr]\n${ran.stderr}` : ""}`;
 
 /** The codebase's files: not what is in a node_modules or a .git, wherever it is, nor the run's own logs, history and state. */
-const FILES = "find . -type f -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path './logs/*' -not -path './history/*' -not -name state.json";
+const FILES = `find . -type f -not -path '*/node_modules/*' -not -path '*/.git/*'${codebase === workspace ? "" : " -not -path './logs/*' -not -path './history/*' -not -path './state.json'"}`;
 
 /**
  * What has been done, kept by the harness and not by the model: the files
@@ -132,7 +132,13 @@ const mine: Tool[] = [
   {
     name: "read_lines", description: "Read some lines of a file, with their numbers: for a file too long to read whole.",
     parameters: { path: "string: relative to the codebase", from: "number: the first line, counted from 1", to: "number: the last line" },
-    run: async ({ path, from, to }) => (await codebase.read(path)).split("\n").slice(from - 1, to).map((line, at) => `${from + at}\t${line}`).join("\n"),
+    run: async ({ path, from, to }) => {
+      // (Counted from 1: a 0, taken as it came, would be read from the file's end.)
+      if (!(from >= 1)) throw new Error(`from is the first line to read, counted from 1: there is no line ${from}.`);
+      // (And a last line before the first: taken as it came, it would be counted from the file's end.)
+      if (!(to >= from)) throw new Error(`to is the last line to read, and is not before the first: there are no lines from ${from} to ${to}.`);
+      return (await codebase.read(path)).split("\n").slice(from - 1, to).map((line, at) => `${from + at}\t${line}`).join("\n");
+    },
   },
   {
     name: "write", description: "Write a file: the whole of it. For a new file, or a short one.",

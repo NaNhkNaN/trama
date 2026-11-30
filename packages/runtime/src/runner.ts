@@ -214,9 +214,12 @@ function writeInitFile(dir: string, payload: unknown, name = "init.json"): strin
   return file;
 }
 
+/** How what a program stopped at its time had written to stderr is ended: the last of what is said of how it failed. */
+const KILLED_AT_ITS_TIME = "[trama] program killed: timeout";
+
 function toChildResult(exit: ChildExit): ShellResult {
   const { stdout, stderr } = exit;
-  if (exit.timedOut) return { exitCode: 1, stdout, stderr: stderr + "\n[trama] program killed: timeout" };
+  if (exit.timedOut) return { exitCode: 1, stdout, stderr: `${stderr}\n${KILLED_AT_ITS_TIME}` };
   // Stopped by us at the end of a validation — going down on SIGTERM is the expected outcome.
   if (exit.stopped && (exit.code === 0 || exit.signal === "SIGTERM")) return { exitCode: 0, stdout, stderr };
   return { exitCode: exit.code ?? 1, stdout, stderr };
@@ -371,13 +374,15 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
         throw new Error("This run has no way to make projects, or change them: it was started without one — as a run that checks, fixes or writes is, and any run whose asker says so (making: false), or whose runner has none to give.");
       }
       // The run's own, as a run it asks for is: under its budget, with its variables, stopped when it
-      // ends or when the program no longer wants it, and not over before this is. (But the program's
-      // clock goes on: what it has made is its own work, with no timeout but the program's.)
+      // ends or when the program no longer wants it, and not over before this is. And the program is
+      // waiting, not working, as for a run it asked for: its clock stops — who writes the program, and
+      // the run that validates it, have each a time of their own.
       // (What it starts is a validation: of the program the project is made with.)
+      const release = allowance.hold();
       return notOverBefore(options.making(request, {
         ...itsOwn(seq, stop, "validate"), label, env: options.env, depth: options.depth, beyond: options.beyond,
         writing: (run, path) => { if (run) journal.note("child", { seq, run, journal: path, purpose: request.kind === "create" ? "create" : "update" }); },
-      }));
+      }).finally(release));
     },
     run: (request, stop, seq) => {
       if (validating) return handOff("starts another program", stop);
@@ -534,6 +539,8 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
 
 interface ExecuteOptions extends RunOnceOptions {
   maxRepairAttempts: number;
+  /** Why the run is not fixed where it fails, though it was asked for with fixes: it is not its asker's to have fixed (see `runProgram`). */
+  notFixed?: string;
   /** Whether what the agent asked for a fix changes beside the program is tried, and kept, with the fix (see TramaConfig). Kept, unless said otherwise. */
   agentChanges?: "keep" | "discard";
   /** The project a fix is asked of: its directory (see RunOptions.repairWith) — without one, the runtime's own fixer (see `ownProgram`). */
@@ -825,7 +832,7 @@ async function executeProgram(options: ExecuteOptions): Promise<Execution> {
   if (stopped()) return wasStopped();
 
   let lastError = firstRun.failure;
-  if (maxRepairAttempts === 0) return failed(`Program failed (repair disabled): ${lastError}`);
+  if (maxRepairAttempts === 0) return failed(`Program failed (${options.notFixed !== undefined ? `not fixed: ${options.notFixed}` : "repair disabled"}): ${lastError}`);
   // What is said and done from here on is said and done of the project the run was started on. (Not what was
   // said just now: where nothing more is to be done, how the program failed is all there is to say.)
   stillTheProject();
@@ -1102,7 +1109,11 @@ async function checkedBy(
   // Who checks is said by what it is, and not only by where: a checker that was changed is another checker.
   let program: string | undefined;
   try { program = fingerprint(guardPath(checker, "program.ts"))?.sha256; } catch { /* (It has none to be told by: its run will say so.) */ }
-  const by = { by: checker, ...(program !== undefined && { program }) };
+  // And by what it is started with of its own — the arguments its meta.json says, under what it is handed of the run:
+  // a checker by a command whose command was changed is another checker too, its program the same.
+  let own: string | undefined;
+  try { own = inputMarkOf(checker); } catch { /* (What it says of itself is not to be read: its run will say so.) */ }
+  const by = { by: checker, ...(program !== undefined && { program }), ...(own !== undefined && { with: own }) };
   let found: Pick<Check, "ok" | "score" | "notes"> | { error: string };
   try {
     if (signal?.aborted) throw new Error(STOPPED_CHECK);
@@ -1137,7 +1148,13 @@ async function checkedBy(
       return verdictOf(ended);
     });
   } catch (err) {
-    found = { error: signal?.aborted ? STOPPED_CHECK : messageOf(err) };
+    const why = messageOf(err);
+    // (A checker stopped at its time: that is said first, with the time it had and whose it was — what follows is what
+    // its program had printed, and a line of the whole is what is shown, and the beginning of it what a history keeps.)
+    const late = why.trimEnd().endsWith(KILLED_AT_ITS_TIME)
+      ? `The check was not done in the time it had — ${run.timeout / 1000}s, the time of the run it checks: a run that is given longer gives its check as long.\n`
+      : "";
+    found = { error: signal?.aborted ? STOPPED_CHECK : late + why };
   }
   // What the checker asked of a model is counted in this run's count, and is on record in the checker's own
   // journal: it is said here too, with the check, as what a project asked for a fix used is said with the fix.
@@ -1459,15 +1476,26 @@ export async function runProgram(options: RunOptions, askedFor?: AskedFor, makin
   runsInFlight += 1;
   try {
     // (A run that is to have no way to make projects is given none: and so none is there for what it starts.)
-    return await runProject(options, depth, askedFor, options.making === false ? undefined : making);
+    // A fix is a project changed — by the project that is asked for it, which whoever asks for the run may name, and
+    // with whatever that hands over. So a run a program asked for is fixed only where that program's run could have
+    // changed the project itself: not where it has no way to make projects, or change them. (A run the runner made
+    // for itself — a check, a fix, a writing — is never fixed; and one nobody's program asked for is fixed as
+    // whoever started it says: the fix is theirs.)
+    const notFixed = askedFor !== undefined && askedFor.purpose === undefined && making === undefined
+      ? "the run that asked for this one has no way to make projects, or change them — and a fix is a project changed"
+      : undefined;
+    return await runProject(options, depth, askedFor, options.making === false ? undefined : making, notFixed);
   } finally {
     runsInFlight -= 1;
   }
 }
 
-async function runProject(options: RunOptions, depth: number, askedFor?: AskedFor, making?: Making): Promise<ProgramResult> {
+async function runProject(options: RunOptions, depth: number, askedFor?: AskedFor, making?: Making, askerCannot?: string): Promise<ProgramResult> {
   const { projectDir } = options;
   requireProject(projectDir);
+  // Nor is it fixed where the project is out of the asking run's reach: what checks that run, or fixes it (see `Beyond`).
+  const itDoes = askedFor?.beyond?.get(identityOf(realRootOf(projectDir)) ?? "");
+  const withheld = askerCannot ?? (itDoes && `it ${itDoes} the run that asked for this one, or a run that one is part of — and what checks a run, or fixes it, is not that run's to change`);
 
   const config = loadProjectConfig(projectDir);
   const timeout = checkedTimeout(options.timeout ?? config.defaultTimeout);
@@ -1476,7 +1504,9 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   const ofVersion = options.version === undefined ? undefined : writtenFrom(projectDir, options.version)!;
   if (ofVersion !== undefined) textOfVersion(projectDir, ofVersion);
   // (Such a run is not fixed where it fails, whatever the run is allowed: a fix would be a version nobody asked for.)
-  const maxRepairAttempts = ofVersion !== undefined ? 0 : checkedRepairAttempts(options.maxRepairAttempts ?? config.maxRepairAttempts);
+  // (Nor one that is not this run's asker's to have fixed: see `notFixed`. What it is allowed is held to what a count of attempts is all the same.)
+  const allowed = ofVersion !== undefined ? 0 : checkedRepairAttempts(options.maxRepairAttempts ?? config.maxRepairAttempts);
+  const maxRepairAttempts = withheld !== undefined ? 0 : allowed;
   const env = options.env == null ? undefined : checkedEnv(options.env);
   // Who is asked for a fix: the project the run names, or the configuration — or, with neither, the runtime's own
   // fixer, a project among the user's (put there where it is not: see `ownProgram`). Found now, and not when the
@@ -1512,12 +1542,17 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   // The program as it is run is a version on record: put there now, where it is not. (So a run is of a
   // version, and whatever was run can be gone back to.) That it cannot be is no reason not to run it.
   const startedAt = new Date(), clock = performance.now();
-  let beganAs: string | undefined;
+  // What the run began as: the program by its hash — and the version that is, asked now. (A fix may put right what is
+  // beside the program and leave its text as it was: it is then a version of the same text, and by the text alone
+  // the run would be said to have begun as the version it ended as. Not known yet where another runner is this
+  // moment putting the program on record: asked again at the end.) And the version a fix made of it, where one did.
+  let beganAs: string | undefined, began: number | undefined, fixedAs: number | undefined;
   try {
     // (A run of another version is of a version on record already, and says nothing of the program.)
     if (ofVersion === undefined) {
       recordAsFound(projectDir);
       beganAs = programHashOf(projectDir);
+      began = beganAs === undefined ? undefined : versionWith(projectDir, beganAs);
     }
   } catch (err) {
     console.warn(tagged(options.label, `[trama] the program is not put on record as a version: ${messageOf(err)}`));
@@ -1558,6 +1593,8 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       making,
       beyond,
       maxRepairAttempts,
+      // (Said where it is why: a run that was to have no fix anyway is one whose fixes were turned off.)
+      ...(withheld !== undefined && allowed > 0 && { notFixed: withheld }),
       timeout,
       argsOverride: options.args,
       ...(beside && { entry: beside.entry }),
@@ -1575,31 +1612,33 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     // A run that is done is checked, where it is to be: once its program has ended and what it did is the
     // project's — a fix that worked among it — and before the run's own end is written down. What the check
     // says is said beside how the run ended, and is no part of that: done is the program's word.
+    // A fix that worked is the program from the moment it was installed: put on record as a version now — before the
+    // run is checked, which may take long, and may read the project's history — and not when all is over.
+    if (execution.repair) {
+      // The program is fixed and has run; failing to write this down must not turn that into an error.
+      try {
+        stillTheProject();
+        const message = `Repair attempt ${execution.repair.attempt}/${maxRepairAttempts}`;
+        appendLogEntry(guardPath(projectDir, LATEST_LOG_PATH), message, { error: execution.repair.error });
+        console.log(tagged(options.label, `[trama] ${message}`));
+        // (Written from the program the run began as: the one that failed.)
+        fixedAs = copyToHistory(projectDir, "repair", execution.repair.error, { parent: began ?? (beganAs === undefined ? undefined : versionWith(projectDir, beganAs)) ?? null });
+      } catch (err) {
+        console.warn(tagged(options.label, `[trama] repair bookkeeping failed: ${messageOf(err)}`));
+      }
+    }
     if (checkWith === undefined || execution.result.status !== "done") return execution;
     const check = await checkedBy(checkWith, execution.result, { projectDir, args: options.args, timeout, depth, label: options.label, env, signal: options.signal, meter, journal, workspaceDir: options.workspaceDir, says });
     return { ...execution, result: { ...execution.result, check } };
   });
 
-  if (repair) {
-    // The program is fixed and has run; failing to write this down must not turn that into an error.
-    try {
-      stillTheProject();
-      const message = `Repair attempt ${repair.attempt}/${maxRepairAttempts}`;
-      appendLogEntry(guardPath(projectDir, LATEST_LOG_PATH), message, { error: repair.error });
-      console.log(tagged(options.label, `[trama] ${message}`));
-      // (Written from the program the run began as: the one that failed.)
-      copyToHistory(projectDir, "repair", repair.error, { parent: (beganAs === undefined ? undefined : versionWith(projectDir, beganAs)) ?? null });
-    } catch (err) {
-      console.warn(tagged(options.label, `[trama] repair bookkeeping failed: ${messageOf(err)}`));
-    }
-  }
   // The run is over, whatever came of it: a line of the project's history says so — the version it was of, how
   // it ended, what its check said, what it used. Kept as history is, where a journal is kept for some runs.
   try {
     const short = (text: string) => (text.length > 200 ? `${text.slice(0, 200)}…` : text);
     const endedAs = programHashOf(projectDir);
-    const version = ofVersion ?? (beganAs === undefined ? undefined : versionWith(projectDir, beganAs));
-    const ended = ofVersion !== undefined || endedAs === undefined || endedAs === beganAs ? undefined : versionWith(projectDir, endedAs);
+    const version = ofVersion ?? began ?? (beganAs === undefined ? undefined : versionWith(projectDir, beganAs));
+    const ended = fixedAs ?? (ofVersion !== undefined || endedAs === undefined || endedAs === beganAs ? undefined : versionWith(projectDir, endedAs));
     const { calls, tokens, cost } = meter.counted();
     const models = meter.byModel();
     const { check } = result;

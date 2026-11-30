@@ -10,10 +10,13 @@
 //            call the program made, and what came back ("" where none is kept)
 //   kept     whether what is changed in the copy beside the program reaches
 //            the project, with a fix that then works
-//   types    the API a program is written against
+//   types    the API a program is written against (its own to have, where
+//            it is not handed it: run by somebody other than the runner)
 //
 // and it answers with { program }: the whole of the fixed program — or with
 // { unfixable }, why there is no fix, where the model says there is none.
+// (Run by itself — as it is when a new version of it is validated — it has
+// nothing to fix, and says so: { nothing }.)
 //
 // Everything that makes it a harness is in this file, to be read and changed:
 // what the model is told, the tools it has, how often it is asked again, what
@@ -23,9 +26,12 @@
 import { ctx, agent, workspace, heldTo } from "@trama-dev/runtime";
 import type { AgentTool, ModelMessage, ToolCallPart } from "@trama-dev/runtime";
 
-const { program, error, journal, kept, types } = ctx.input.args as {
-  program: string; error: string; journal: string; kept: boolean; types: string;
+const { program, error, journal, kept, types: handed } = ctx.input.args as {
+  program?: string; error?: string; journal?: string; kept?: boolean; types?: string;
 };
+// The API a program has: as it was handed — or, handed none, as the runner's entry has it. (Asked for only then: where
+// the runner asks this project for a fix, nothing more is loaded.)
+const types = handed ?? (program === undefined ? "" : (await import("@trama-dev/runtime/runner")).programApi());
 
 /** How often the model is asked at most; how often in a row a request that failed is made again; how much of what a tool said the model is handed. */
 const TURNS = 40, TRIES = 4, MOST = 20_000;
@@ -49,6 +55,8 @@ type Tool = Pick<AgentTool, "name" | "description" | "parameters"> & { run(given
 let fixed: string | undefined, unfixable: string | undefined;
 /** The longest a command may be given, in seconds; and how the runtime ends the stderr of one it stopped at its time. */
 const LONGEST = 600, TIMED_OUT = "\ntimeout";
+/** A text as a shell is to read it: as that text, and nothing to carry out — whatever is in it. */
+const quoted = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
 const shown = (ran: { exitCode: number; stdout: string; stderr: string }) =>
   `exit code ${ran.exitCode}\n${ran.stdout}${ran.stderr ? `\n[stderr]\n${ran.stderr}` : ""}`;
 
@@ -84,8 +92,9 @@ const tools: Tool[] = [
     },
   },
   ...(journal ? [{
+    // (As much of its end as the model is handed of anything: where a run failed is at the end of its record.)
     name: "record", description: "Read the end of the failed run's record: each call the program made and what came back, a line of JSON for each.",
-    run: async () => (await workspace.shell(`tail -c 30000 ${JSON.stringify(journal)}`)).stdout,
+    run: async () => (await workspace.shell(`tail -c ${MOST} ${quoted(journal)}`)).stdout,
   }] : []),
   {
     name: "hand_over", description: "Hand over the fixed program: the whole text of program.ts. This ends your work.",
@@ -112,37 +121,42 @@ async function use(call: ToolCallPart): Promise<{ said: string; failed: boolean 
   }
 }
 
-const messages: ModelMessage[] = [{ role: "user", content: `The program, program.ts:\n\n${program}\n\nHow it failed:\n\n${error}` }];
-let asked = 0, failures = 0;
-while (fixed === undefined && unfixable === undefined) {
-  if (asked >= TURNS) await ctx.fail(`The model was asked ${TURNS} times and handed no program over.`);
-  asked += 1;
-  const reply = await agent.complete({ system, messages, tools });
+if (program === undefined || error === undefined) {
+  // (Run by itself — as it is when a new version of it is validated — it has nothing to fix, and asks no model.)
+  await ctx.done({ nothing: "to fix: it was not handed a program that failed, and what it failed with", asked: 0 });
+} else {
+  const messages: ModelMessage[] = [{ role: "user", content: `The program, program.ts:\n\n${program}\n\nHow it failed:\n\n${error}` }];
+  let asked = 0, failures = 0;
+  while (fixed === undefined && unfixable === undefined) {
+    if (asked >= TURNS) await ctx.fail(`The model was asked ${TURNS} times and handed no program over.`);
+    asked += 1;
+    const reply = await agent.complete({ system, messages, tools });
 
-  // The provider failed: asked again, a little later each time — and given up on where it goes on failing.
-  if (reply.stopReason === "error") {
-    failures += 1;
-    if (failures >= TRIES) await ctx.fail(`The model could not be asked, ${TRIES} times in a row: ${reply.errorMessage}`);
-    await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** failures));
-    continue;
-  }
-  failures = 0;
-  messages.push(reply);
+    // The provider failed: asked again, a little later each time — and given up on where it goes on failing.
+    if (reply.stopReason === "error") {
+      failures += 1;
+      if (failures >= TRIES) await ctx.fail(`The model could not be asked, ${TRIES} times in a row: ${reply.errorMessage}`);
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** failures));
+      continue;
+    }
+    failures = 0;
+    messages.push(reply);
 
-  const calls = reply.content.filter((part): part is ToolCallPart => part.type === "toolCall");
-  if (calls.length === 0) {
-    messages.push({ role: "user", content: reply.stopReason === "length"
-      ? "Your reply was cut off at its limit. Go on, in smaller steps."
-      : "Work with the tools; when the program is fixed, hand it over with hand_over." });
-    continue;
+    const calls = reply.content.filter((part): part is ToolCallPart => part.type === "toolCall");
+    if (calls.length === 0) {
+      messages.push({ role: "user", content: reply.stopReason === "length"
+        ? "Your reply was cut off at its limit. Go on, in smaller steps."
+        : "Work with the tools; when the program is fixed, hand it over with hand_over." });
+      continue;
+    }
+    for (const call of calls) {
+      // (A reply cut off at its limit may have ended in the middle of a call: none of its calls is run.)
+      const { said, failed } = reply.stopReason === "length"
+        ? { said: "Your reply was cut off at its limit before this call was whole: it was not run. Make it again — in smaller pieces, if it was long.", failed: true }
+        : await use(call);
+      messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: said, isError: failed });
+    }
   }
-  for (const call of calls) {
-    // (A reply cut off at its limit may have ended in the middle of a call: none of its calls is run.)
-    const { said, failed } = reply.stopReason === "length"
-      ? { said: "Your reply was cut off at its limit before this call was whole: it was not run. Make it again — in smaller pieces, if it was long.", failed: true }
-      : await use(call);
-    messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: said, isError: failed });
-  }
+
+  await ctx.done(fixed !== undefined ? { program: fixed, asked } : { unfixable, asked });
 }
-
-await ctx.done(fixed !== undefined ? { program: fixed, asked } : { unfixable, asked });

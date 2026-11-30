@@ -11,8 +11,13 @@ import { randomBytes } from "crypto";
 import { dirname, join } from "path";
 import { guardPath, makeDirsIn, realRootOf } from "./path-guard.js";
 
-/** Whether a file name is that of a temp file made here — not content, though it sits among it for a moment. */
-export const isStagedName = (name: string) => /\.trama-tmp-[0-9a-f]{12}$/.test(name);
+/**
+ * Whether a file name is that of a temp file made here — not content, though
+ * it sits among it for a moment: what is to take a file's place, or a
+ * version's program put beside the program for a run of it (see
+ * `besideTheProgram`, which names it).
+ */
+export const isStagedName = (name: string) => /\.trama-(?:tmp-[0-9a-f]{12}|run-[0-9a-f]{12}\.ts)$/.test(name);
 
 /**
  * A name beside a destination for what is to take its place. It is not made

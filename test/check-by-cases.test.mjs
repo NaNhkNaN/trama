@@ -430,3 +430,36 @@ test("the checker says what it is for, takes and gives, and type-checks against 
     assert.fail(`the checker does not type-check:\n${err.stdout}${err.stderr}`);
   }
 });
+
+test("a result that is no object is of no shape: found wanting where a case holds it to one, whatever the shape lets be absent", async (t) => {
+  const it = scene(t);
+  const NOTHING = `import { ctx } from "@trama-dev/runtime";\nawait ctx.done();\n`;
+  const none = await it.judged({ "meta.json": META }, { gives: { program: NOTHING }, expect: [{ shape: { "note?": "string" } }] });
+  assert.deepEqual([none.said.ok, none.said.score], [false, 0]);
+  assert.match(none.said.notes, /started with \{\} it gave null, which is no object, and so of no shape: it was to be of \{"note\?":"string"\}/);
+});
+
+test("what was written and cannot so much as be begun — it says it takes what its case does not give — is found wanting, as what fails is: the judge has a verdict", async (t) => {
+  const it = scene(t);
+  const takes = JSON.stringify({ ...JSON.parse(META), parameters: { by: "number: what it is to count by" } });
+  const none = await it.judged({ "meta.json": takes }, { gives: { program: SAYS(1) }, expect: [{ result: { n: 1 } }] });
+  assert.equal(none.error, undefined);
+  assert.deepEqual([none.said.ok, none.said.score], [false, 0]);
+  assert.match(none.said.notes, /started with \{\} it could not be begun: .*do not fit/);
+});
+
+test("what was handed over cannot be put where the program is — the writer left a directory there, or a link that leads out — and is found wanting for it: the judge has a verdict, and has not failed", async (t) => {
+  const it = scene(t);
+  const asked = { gives: { program: SAYS(1) }, expect: [{ result: { n: 1 } }] };
+  const dir = await it.judged({ "meta.json": META, "program.ts/inside.txt": "no program" }, asked);
+  assert.equal(dir.error, undefined);
+  assert.deepEqual([dir.said.ok, dir.said.score], [false, 0]);
+  assert.match(dir.said.notes, /^What was handed over could not be put where the program is, to be tried: /);
+  const linked = it.place({ "meta.json": META });
+  symlinkSync("/etc/hosts", join(linked, "program.ts"));
+  const out = await it.judged(linked, asked);
+  assert.equal(out.error, undefined);
+  assert.deepEqual([out.said.ok, out.said.score], [false, 0]);
+  assert.match(out.said.notes, /^What was handed over could not be put where the program is, to be tried: .*Path escapes/);
+  assert.doesNotMatch(readFileSync("/etc/hosts", "utf-8"), /ctx\.done/);
+});

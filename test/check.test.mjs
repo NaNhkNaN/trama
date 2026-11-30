@@ -4,7 +4,7 @@ import { createHash } from "crypto";
 import { cpSync, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { join } from "path";
 import { llm } from "./fake-llm.mjs";
-import { replayProgram, runProgram, validateProgram } from "../packages/runtime/dist/runner.js";
+import { inputMarkOf, replayProgram, runProgram, validateProgram } from "../packages/runtime/dist/runner.js";
 import { createBackend } from "../packages/runtime/dist/runner-backend.js";
 import { printJournals } from "../packages/runtime/dist/journal-view.js";
 import { REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, isAlive, makeTempDir, readJson, runNodeCommand, waitFor, wholeLines, withEnv, writeJson } from "./helpers.mjs";
@@ -59,6 +59,7 @@ if (how === "wait") await new Promise((resolve) => setTimeout(resolve, 600_000))
 if (how === "slow") await new Promise((resolve) => setTimeout(resolve, 6_000));
 if (how === "fail") throw new Error("the checker has a fault of its own");
 if (how === "yield") await ctx.yield("not now");
+else if (how === "says it was killed") throw new Error("a run of mine ended with:\\n[trama] program killed: timeout\\nand that is all I know");
 else if (how === "say nothing") await ctx.done({ note: "no verdict here" });
 else if (how === "no boolean") await ctx.done({ ok: "yes" });
 else if (how === "no number") await ctx.done({ ok: true, score: "high" });
@@ -87,7 +88,8 @@ function projects(t, how, programSource = WORKS) {
   writeFileSync(seen, "");
   return {
     projectDir, checker, seenAt: seen,
-    by: { by: checker, program: hashOf(CHECKER) },
+    // (Who checked: where it is, its program, and what it is started with of its own — here, nothing.)
+    by: { by: checker, program: hashOf(CHECKER), with: inputMarkOf(checker) },
     seen: () => wholeLines(seen).map((line) => JSON.parse(line)),
     run: (options = {}) => withEnv({ SEEN_BY_CHECKER: seen }, () => captureConsole("log", () =>
       runProgram({ projectDir, checkWith: checker, maxRepairAttempts: 0, timeout: 30_000, ...options }))),
@@ -134,7 +136,7 @@ test("a run that is done is checked by the project it names: with a copy of the 
   assert.equal(checkers.at(-1).kind, "end");
 
   const shown = (await captureConsole("log", async () => printJournals(it.projectDir, "it", {}))).messages.join("\n");
-  assert.match(shown, new RegExp(`s  the check is asked of a project: run ${child.run}\\n +[\\d.]+s  checked by ${it.checker} \\(program ${hashOf(CHECKER).slice(0, 8)}\\): ok  score 1  six words, as there are\\n`));
+  assert.match(shown, new RegExp(`s  the check is asked of a project: run ${child.run}\\n +[\\d.]+s  checked by ${it.checker} \\(program ${hashOf(CHECKER).slice(0, 8)}, with ${it.by.with.slice(0, 8)}\\): ok  score 1  six words, as there are\\n`));
 });
 
 test("a verdict says what the work is worth, and does not change how the run ended: one that is not ok is a run that is done", async (t) => {
@@ -159,8 +161,8 @@ test("a check that could not be made is said as that, and never as a verdict: a 
   const made = async (how) => {
     const it = projects(t, how);
     const { result, messages } = await it.run({ maxRepairAttempts: 2 });
-    assert.deepEqual([result.status, result.result, Object.keys(result.check).sort()], ["done", { words: "6" }, ["by", "error", "program"]], how);
-    assert.deepEqual({ by: result.check.by, program: result.check.program }, it.by);
+    assert.deepEqual([result.status, result.result, Object.keys(result.check).sort()], ["done", { words: "6" }, ["by", "error", "program", "with"]], how);
+    assert.deepEqual({ by: result.check.by, program: result.check.program, with: result.check.with }, it.by);
     assert.ok(messages.some((message) => message.startsWith(`[trama] not checked by ${it.checker}: `)), messages.join("\n"));
     const { at: _at, ms: _ms, ...check } = journalsOf(it.projectDir)[0].at(-2);
     assert.deepEqual(check, { kind: "check", ...it.by, error: result.check.error });
@@ -175,7 +177,7 @@ test("a check that could not be made is said as that, and never as a verdict: a 
   const shown = projects(t, "say nothing");
   await shown.run();
   const lines = (await captureConsole("log", async () => printJournals(shown.projectDir, "it", {}))).messages.join("\n");
-  assert.match(lines, /s  not checked by .* \(program [0-9a-f]{8}\): The project asked for the check answered with no verdict/);
+  assert.match(lines, /s  not checked by .* \(program [0-9a-f]{8}, with [0-9a-f]{8}\): The project asked for the check answered with no verdict/);
 });
 
 test("only a run that is done is checked: not one that failed or yielded, not a validation, not a replay", async (t) => {
@@ -296,6 +298,37 @@ test("a check has the time of the run it checks: a run that names its time gives
   const it = projects(t, "slow");
   const { result } = await withEnv({ HOME: home }, () => it.run({ timeout: 60_000 }));
   assert.deepEqual([result.status, result.check.ok, result.check.error], ["done", true, undefined]);
+
+  // And a checker that is not done in that time is said so first, with the time it had and whose it was: what its
+  // program had printed comes after — a line of it is all that is shown, and the beginning of it all a history keeps.
+  const late = projects(t, "wait");
+  const { result: cut, messages } = await withEnv({ HOME: home }, () => late.run({ timeout: 3_000 }));
+  assert.equal(cut.status, "done");
+  assert.match(cut.check.error, /^The check was not done in the time it had — 3s, the time of the run it checks: a run that is given longer gives its check as long\.\nThe project asked for the check failed: [^]*\[trama\] program killed: timeout$/);
+  assert.ok(messages.some((message) => message.startsWith(`[trama] not checked by ${late.checker}: The check was not done in the time it had — 3s, the time of the run it checks`)), messages.join("\n"));
+  // (A checker that fails of itself, having said those words, was not stopped at its time: it is not said to have been.)
+  const says = projects(t, "says it was killed");
+  const { result: failed } = await withEnv({ HOME: home }, () => says.run({ timeout: 60_000 }));
+  assert.match(failed.check.error, /^The project asked for the check failed: /);
+});
+
+test("who checks is told by what it is started with of its own, too: a checker whose own arguments were changed — its program as it was — is another checker", async (t) => {
+  const it = projects(t);
+  const first = (await it.run()).result.check;
+  assert.deepEqual(first, { ...it.by, ok: true, score: 1, notes: "six words, as there are" });
+  // Its own arguments: those its meta.json says, which every check it makes is started with — a command, say.
+  const meta = readJson(join(it.checker, "meta.json"));
+  writeJson(join(it.checker, "meta.json"), { ...meta, input: { ...meta.input, args: { command: "npm test" } } });
+  const second = (await it.run()).result.check;
+  assert.deepEqual([second.program, second.with === first.with, second.with], [first.program, false, inputMarkOf(it.checker)]);
+  assert.match(second.with, /^[0-9a-f]{16}$/);
+  // (On the record of the run as on its result, and in its line of the project's history.)
+  const noted = journalsOf(it.projectDir).map((records) => records.find((record) => record.kind === "check").with);
+  const lines = wholeLines(join(it.projectDir, "history", "runs.jsonl")).map((line) => JSON.parse(line).check.with);
+  assert.deepEqual([noted, lines], [[first.with, second.with], [first.with, second.with]]);
+  // And said of where it is shown: by the beginning of it, beside the program's.
+  const shown = (await captureConsole("log", async () => printJournals(it.projectDir, "it", {}))).messages.join("\n");
+  assert.ok(shown.includes(`(program ${second.program.slice(0, 8)}, with ${second.with.slice(0, 8)})`), shown);
 });
 
 test("the run a check is made by is a run for that and nothing more: not itself checked, and stopped with the run it checks", async (t) => {
@@ -352,7 +385,7 @@ const went = await replayProgram({ projectDir: dirname(dirname(dirname(journal))
 await ctx.done({ ok: went.same && went.result.result.words === result.words, notes: went.answered + " of " + went.recorded + " calls, the same: " + went.same });
 ` });
   const result = await runProgram({ projectDir, checkWith: checker, maxRepairAttempts: 0, timeout: 30_000 });
-  assert.deepEqual(result.check, { by: checker, program: result.check.program, ok: true, notes: "2 of 2 calls, the same: true" });
+  assert.deepEqual(result.check, { by: checker, program: result.check.program, with: inputMarkOf(checker), ok: true, notes: "2 of 2 calls, the same: true" });
 });
 
 test("a program asks for a run that is checked as it asks for any run: the verdict is in what it is answered, and on its record to be replayed from", async (t) => {
@@ -369,7 +402,7 @@ await ctx.done({ ran });
 ` });
   writeFileSync(seen, "");
   const result = await withEnv({ SEEN_BY_CHECKER: seen }, () => runProgram({ projectDir: asker, maxRepairAttempts: 0, timeout: 30_000 }));
-  assert.deepEqual(result, { status: "done", result: { ran: { status: "done", result: { words: "6" }, check: { by: realpathSync(checker), program: hashOf(CHECKER), ok: true, score: 1, notes: "six words, as there are" } } } });
+  assert.deepEqual(result, { status: "done", result: { ran: { status: "done", result: { words: "6" }, check: { by: realpathSync(checker), program: hashOf(CHECKER), with: inputMarkOf(checker), ok: true, score: 1, notes: "six words, as there are" } } } });
   const asked = journalsOf(asker)[0].find((record) => record.kind === "call" && record.endpoint === "/run/program");
   assert.equal(asked.request.checkWith, realpathSync(checker));
   // The checker's run is three deep: the asker's, the run it asked for, the check of that.
@@ -399,7 +432,7 @@ test("trama run --check names who checks the run, says the verdict, and ends wel
   assert.equal(good.exitCode, 0, good.stderr);
   assert.match(good.stdout, new RegExp(`\\[trama\\] checked by ${checker}: ok \\(score 1\\) — six words, as there are\\n`));
   const shown = await trama("journal", "work");
-  assert.match(shown.stdout, new RegExp(`checked by ${checker} \\(program ${hashOf(CHECKER).slice(0, 8)}\\): ok  score 1  six words, as there are\\n`));
+  assert.match(shown.stdout, new RegExp(`checked by ${checker} \\(program ${hashOf(CHECKER).slice(0, 8)}, with [0-9a-f]{8}\\): ok  score 1  six words, as there are\\n`));
 
   writeFileSync(join(work, "how.txt"), "no");
   const bad = await trama("run", "work", "--check", "checker");
@@ -442,6 +475,12 @@ test("the checker that is in the repository to begin from checks by a command: g
   // What a command printed is long: the end of it is kept, where a failure shows.
   const long = await checkedBy({ command: "seq 1 3000; exit 1" });
   assert.ok(long.check.notes.length < 2200 && long.check.notes.endsWith("\n2999\n3000\n") && long.check.notes.startsWith("exit code 1\n…"), long.check.notes.slice(0, 60));
+  // (One command a check: nothing is run beside it to find out whether there is anywhere to run it.)
+  assert.deepEqual(journalsOf(checker).at(-1).filter((record) => record.kind === "call" && record.endpoint === "/workspace/shell").map((record) => record.request.command), ["seq 1 3000; exit 1"]);
+  // And a time that is none is no time a command was given, and not done in: the checker has no verdict to give.
+  const timeless = await checkedBy({ command: "true", seconds: -1 });
+  assert.equal(timeless.check.ok, undefined, JSON.stringify(timeless.check));
+  assert.match(timeless.check.error, /The project asked for the check failed: [^]*"seconds", among this project's own arguments, is how long the command may take: more than 0\./);
   // A checker that was not told its command has no verdict to give.
   const untold = await checkedBy({});
   assert.match(untold.check.error, /The project asked for the check failed: [^]*It is not said what command checks/);
@@ -486,4 +525,17 @@ await ctx.done();` });
   t.after(() => cleanupTempDir(join(work, "..", `gone-${name}`)));
   assert.equal(left.check.ok, undefined);
   assert.match(left.check.error, /The project asked for the check failed: [^]*Where the run worked could not be copied, to be checked: /);
+});
+
+test("check-by-command, run by itself, has nothing to check and says so: which is how a new version of it is validated", async (t) => {
+  const { cpSync } = await import("node:fs");
+  const { runProgram: run } = await import("../packages/runtime/dist/runner.js");
+  const { REPO_ROOT: ROOT, captureConsole: capture, cleanupTempDir: cleanup, makeTempDir: make } = await import("./helpers.mjs");
+  const dir = make("trama-check-alone-");
+  t.after(() => cleanup(dir));
+  cpSync(join(ROOT, "examples", "check-by-command"), dir, { recursive: true });
+  const { result } = await capture("warn", () => capture("log", () => run({ projectDir: dir, args: { command: "exit 3" }, maxRepairAttempts: 0, timeout: 60_000 })));
+  assert.equal(result.result.status, "done", result.result.reason);
+  assert.equal(result.result.result.ok, false);
+  assert.match(result.result.result.notes, /^Nothing was checked: this was not handed a run's work/);
 });

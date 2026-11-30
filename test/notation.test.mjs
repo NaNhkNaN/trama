@@ -104,3 +104,17 @@ test("a typed answer may leave out a field written with a ?: the model is told s
   await agent.generate({ prompt: "p", schema: { a: "string" } });
   assert.doesNotMatch(prompts[3], /may be left out/);
 });
+
+test("what is wrong at the root — of a shape, or of a value — is said with no name for where, there being none", () => {
+  assert.throws(() => conform(5, shapeOf("string")), { message: "Schema validation failed: expected string, got 5" });
+  assert.throws(() => conform({}, shapeOf(["string"])), { message: "Schema validation failed: expected a list, got object" });
+  assert.throws(() => shapeOf(["string", "number"]), { message: "Schema validation failed: the list is written with 2 elements — it takes one, the shape of every item" });
+  assert.throws(() => shapeOf(5), /^Error: Schema validation failed: unsupported schema type "5" \(a list is written/);
+  // (Further in, it is said where: as it was.)
+  assert.throws(() => conform({ a: 5 }, shapeOf({ a: "string" })), { message: "Schema validation failed: a: expected string, got 5" });
+  assert.throws(() => shapeOf({ a: ["string", "number"] }), { message: "Schema validation failed: the list at \"a\" is written with 2 elements — it takes one, the shape of every item" });
+  assert.throws(() => shapeOf({ a: 5 }), /unsupported schema type "5" for key "a" \(/);
+  // ("json" is any value — and none, which is what a null is by the time it has crossed a bridge: a run that ends
+  // with `null` for its result has given what a project that gives "json" may give.)
+  assert.deepEqual([conform(undefined, shapeOf("json")), conform(null, shapeOf("json")), conform(0, shapeOf("json")), conform({ a: undefined }, shapeOf({ "a?": "json" }))], [undefined, null, 0, {}]);
+});

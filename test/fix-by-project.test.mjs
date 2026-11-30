@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } fr
 import { basename, join } from "path";
 import { llm } from "./fake-llm.mjs";
 import { runProgram } from "../packages/runtime/dist/runner.js";
+import { runProgram as runAsAHost } from "../packages/runtime/dist/index.js";
 import { loadConfig } from "../packages/runtime/dist/project.js";
 import { printJournals } from "../packages/runtime/dist/journal-view.js";
 import { captureConsole, cleanupTempDir, createProjectFixture, isAlive, makeTempDir, waitFor, wholeLines, withEnv, writeJson } from "./helpers.mjs";
@@ -49,6 +50,11 @@ if (how === "fail") throw new Error("the fixer has a fault of its own");
 if (how === "none") await ctx.done({ unfixable: "what it asks for is nowhere to be had" });
 else if (how === "say nothing") await ctx.done({ note: "no program here" });
 else if (how === "same") await ctx.done({ program });
+else if (how === "beside") {
+  // (What was wrong was not in the program: a file it needs is put there, and the program handed back as it was.)
+  await workspace.write("needed.txt", "now it is here");
+  await ctx.done({ program });
+}
 else {
   // What it puts right beside the program, in the copy.
   await workspace.write("mended-by.txt", "the fixer");
@@ -309,9 +315,41 @@ await ctx.done({ result });
   const { result } = await withEnv({ SEEN_BY_FIXER: join(asker, "seen.jsonl") }, () => captureConsole("warn", () =>
     // (Where the fixer really is: the path the program then says leads to it from the program's place, and nowhere
     // from the runner's. One that climbed to the root and came down again leads to it from anywhere.)
-    runProgram({ projectDir: asker, args: { broken: it.projectDir, fixer: realpathSync(it.fixer) }, maxRepairAttempts: 0, timeout: 60_000 })));
+    // (Run as a host runs it — with a way to change projects: a run it asks for is fixed only where it has one, a fix being a project changed.)
+    runAsAHost({ projectDir: asker, args: { broken: it.projectDir, fixer: realpathSync(it.fixer) }, maxRepairAttempts: 0, timeout: 60_000 })));
   assert.deepEqual(result, { status: "done", result: { result: { status: "done", result: { words: "6" } } } });
   assert.equal(readFileSync(join(it.projectDir, "program.ts"), "utf-8"), MENDED);
   // The fixer's run is two deep: under the run that failed, which is under the program that asked for it.
   assert.equal(journalsOf(it.fixer)[0][0].depth, 2);
+});
+
+test("a fix is a version on record from the moment it is the program — before the run is checked — and the run's line says what it began as and what it ended as, where the fix left the program's text as it was too", async (t) => {
+  // A checker that reads the history of the project whose run it checks, as it stands while it checks.
+  const checker = makeTempDir("trama-fix-checker-");
+  t.after(() => cleanupTempDir(checker));
+  createProjectFixture(checker, { programSource: `import { ctx } from "@trama-dev/runtime";
+import { readHistory } from "@trama-dev/runtime/runner";
+import { dirname } from "node:path";
+const { journal } = ctx.input.args as { journal: string };
+const { versions, current } = await readHistory(dirname(dirname(dirname(journal))));
+await ctx.done({ ok: true, notes: versions.map((version) => version.version + " " + version.reason).join(", ") + "; the program is " + current });
+` });
+  const it = projects(t);
+  const { result } = await it.run({ checkWith: checker });
+  assert.deepEqual([result.status, result.result, result.check.notes], ["done", { words: "6" }, "1 found, 2 repair; the program is 2"]);
+
+  // A fix that puts right what is beside the program, and hands the program back as it was: a version of the same
+  // text. The run began as the one and ended as the other — and its line in the history says both.
+  const NEEDS = `import { ctx, tools } from "@trama-dev/runtime";\nawait ctx.done({ read: await tools.read("needed.txt") });\n`;
+  const beside = projects(t, "beside", NEEDS);
+  const mended = await beside.run();
+  assert.deepEqual(mended.result, { status: "done", result: { read: "now it is here" } });
+  const history = join(beside.projectDir, "history");
+  const lines = (file) => readFileSync(join(history, file), "utf-8").trim().split("\n").map((line) => JSON.parse(line));
+  const versions = lines("index.jsonl").filter((line) => line.version);
+  assert.deepEqual([versions.map((version) => [version.version, version.reason, version.parent ?? null]), new Set(versions.map((version) => version.sha256)).size], [[[1, "found", null], [2, "repair", 1]], 1]);
+  assert.deepEqual(lines("runs.jsonl").map(({ version, ended, repaired, status }) => ({ version, ended, repaired, status })), [{ version: 1, ended: 2, repaired: 1, status: "done" }]);
+  // (And the run after it is of the version it is now.)
+  await beside.run();
+  assert.deepEqual(lines("runs.jsonl").map(({ version, ended }) => [version, ended ?? null]), [[1, 2], [2, null]]);
 });

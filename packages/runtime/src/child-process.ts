@@ -170,6 +170,9 @@ export function superviseChild(child: ChildProcess, options: SuperviseOptions): 
     });
 
     allowance.start(() => {
+      // (A child that was told to stop is being stopped, and is not one whose time ran out — though it runs out
+      // while the child is going: it was stopped, and that is how its end is to be read.)
+      if (stopped) return;
       timedOut = true;
       terminate();
     });

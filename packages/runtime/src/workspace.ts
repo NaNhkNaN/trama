@@ -12,8 +12,9 @@ const OBSERVE_POLL_MS = 250;
 /**
  * Read a simple glob pattern for matching relative paths: `*` is any run of
  * characters within a segment, `?` one of them, `**` any run of characters
- * at all, and `**` with its slash any number of whole segments, none included
- * (so `**` + `/*.md` matches at the root too). Every other character is itself.
+ * at all, and `**` with its slash — where a segment begins — any number of
+ * whole segments, none included (so `**` + `/*.md` matches at the root too).
+ * Every other character is itself.
  *
  * The pattern is taken apart at its operators, and each piece between them
  * is itself, character for character — there is no text a pattern could
@@ -27,9 +28,11 @@ const OBSERVE_POLL_MS = 250;
  * a caller would wait — which, here, is everyone the runner serves.)
  */
 export function compileGlob(pattern: string): { test(path: string): boolean } {
-  type Step = { one: string } | "one of a segment" | "some of a segment" | "anything" | "whole segments";
+  type Step = { text: string } | "one of a segment" | "some of a segment" | "anything" | "whole segments";
   const steps: Step[] = [];
-  pattern.split("**/").forEach((part, whole) => {
+  // ("**/" where a segment begins — at the pattern's beginning, or after a slash. In the middle of a name it is "**"
+  // and a slash: "a**/b" is a/b and a/x/b, and is not ab.)
+  pattern.split(/(?<=^|\/)\*\*\//).forEach((part, whole) => {
     if (whole > 0) steps.push("whole segments");
     part.split("**").forEach((within, any) => {
       if (any > 0) steps.push("anything");
@@ -37,8 +40,8 @@ export function compileGlob(pattern: string): { test(path: string): boolean } {
         if (one > 0) steps.push("one of a segment");
         run.split("*").forEach((text, some) => {
           if (some > 0) steps.push("some of a segment");
-          // (Unit by unit, as text is counted: one `?` is one of them, as it was to the matcher before this.)
-          for (let at = 0; at < text.length; at += 1) steps.push({ one: text[at] });
+          // (What a pattern says letter by letter is one step, however long: a step is a call deep, and a pattern may be long.)
+          if (text !== "") steps.push({ text });
         });
       });
     });
@@ -54,7 +57,7 @@ export function compileGlob(pattern: string): { test(path: string): boolean } {
         if (known !== undefined) return known;
         const is = steps[step];
         let matches = false;
-        if (typeof is === "object") matches = characters[at] === is.one && rest(step + 1, at + 1);
+        if (typeof is === "object") matches = characters.startsWith(is.text, at) && rest(step + 1, at + is.text.length);
         else if (is === "one of a segment") matches = at < characters.length && characters[at] !== "/" && rest(step + 1, at + 1);
         else if (is === "some of a segment") {
           for (let to = at; !matches; to += 1) {
@@ -249,6 +252,11 @@ export function createWorkspace(
       // later, while it waits — a link, a file where a directory is to be — is waited out like anything that is
       // not there yet.)
       if (exact) guardPath(root, pattern);
+      // (And one path is one artifact at most: several expected of it would be waited for till the time is up, or for
+      // ever. Said after the path itself is found to be one that may be read: what leads out is refused as that.)
+      if (exact && needed > 1) {
+        throw new Error(`workspace.observe(): "${pattern}" names one path, and ${needed} are expected: several are waited for by a pattern (out/*.md)`);
+      }
       // And one path, wanted as one text, is none while a directory is there: that is said as soon as it is seen.
       const isDirectory = () => {
         try { return statSync(guardPath(root, pattern)).isDirectory(); } catch { return false; }

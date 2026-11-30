@@ -43,7 +43,10 @@ const HELD = 'read -r go <&3 || exit 1; exec 3<&-; exec "$1" -c "$2" "$0"';
  */
 function shellOn(path: string | undefined, cwd: string): string {
   if (process.platform === "win32") return "sh";
-  for (const dir of (path ?? "/usr/bin:/bin").split(delimiter)) {
+  // (A part of it that is empty is, to the system, the directory a command is started in — here a run's own: what is
+  // there by the shell's name is no shell of the runner's. Such a part is passed over; with none left, the system's.)
+  const dirs = (path ?? "").split(delimiter).filter((dir) => dir !== "");
+  for (const dir of dirs.length > 0 ? dirs : ["/usr/bin", "/bin"]) {
     const at = resolve(cwd, dir, "sh");
     try {
       accessSync(at, constants.X_OK);
@@ -114,7 +117,7 @@ export function createTools(
   // (which holds its secret), even if this runner process inherited them from
   // a parent environment. (This covers tools.shell, and an agent from outside:
   // what pi's agent runs on its own takes its environment from the process
-  // that serves the call — see pi-adapter, which sees to the same there.)
+  // that serves the call, and is told of the runner by pi-adapter.)
   const { TRAMA_PORT: _port, TRAMA_INIT: _init, TRAMA_RUNNER: _runner, ...runnersOwn } = process.env;
   const shellEnv = { ...runnersOwn, ...env };
   // What they do get is where the run's runner is, with the run's other key: a `trama` started there asks that

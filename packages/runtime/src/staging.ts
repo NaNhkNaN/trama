@@ -335,11 +335,6 @@ export function stageProject(projectDir: string, privateDir: string, program: st
   };
 }
 
-/** How many of the paths an agent changed are written down, or shown. */
-export const MAX_PATHS_NOTED = 200;
-const MAX_PATHS_SHOWN = 10;
-export const shownPaths = (paths: string[]): string => paths.slice(0, MAX_PATHS_SHOWN).join(", ") + (paths.length > MAX_PATHS_SHOWN ? ", …" : "");
-
 /**
  * A copy of a project for the agent that writes its program to work in: to
  * look at what the program is to work with, and to make what the program
@@ -509,6 +504,25 @@ export function whyNotReplaceable(projectDir: string): string | null {
 }
 
 /**
+ * Why what a project says of itself (meta.json) is not to be put another in
+ * the place of, if it is not: its owner made it read-only. Their word, as
+ * of a program (see whyNotReplaceable) — a file that takes another's place
+ * would else take it whatever the other allowed.
+ */
+export function whyMetaNotReplaceable(projectDir: string): string | null {
+  try {
+    const place = guardPath(projectDir, "meta.json");
+    const there = statSync(place, { throwIfNoEntry: false });
+    if (there?.isFile()) {
+      try { accessSync(place, constants.W_OK); } catch { return `What the project says of itself cannot be replaced: ${place} is read-only.`; }
+    }
+    return null;
+  } catch (err) {
+    return `What the project says of itself cannot be replaced: ${messageOf(err)}`;
+  }
+}
+
+/**
  * Get a program ready to become a project's program.ts: written beside the
  * one that is there, to take its place in one move — so program.ts is never
  * half a program, whatever happens in the middle of writing it.
@@ -544,7 +558,13 @@ function commitProgramVersion(
   try {
     if (nextMeta) {
       was = readFileSync(guardPath(projectDir, "meta.json"));
-      meta = stageFileInProject(projectDir, "meta.json", nextMeta(was));
+      const next = nextMeta(was);
+      // (Written where it is to say something else — and not over one its owner made read-only: that is their word, as of a program.)
+      if (!was.equals(Buffer.from(next))) {
+        const refusal = whyMetaNotReplaceable(projectDir);
+        if (refusal) throw Object.assign(new Error(refusal), { code: "EACCES" });
+        meta = stageFileInProject(projectDir, "meta.json", next);
+      }
     }
     unrecord = record();
     meta?.commit();
@@ -607,10 +627,12 @@ export function installValidatedProgram(
  * any version is. Nothing is run, and nothing validated: it came with the
  * runtime that is at work.
  *
- * All of it or none. What is beside the program is put there first, each
- * file in one move, and put back as it was where the program cannot then
- * take its place — as where it is not to be replaced at all (see
- * whyNotReplaceable): the project is then as it was.
+ * All of it or none. Where the program is not to be replaced at all (see
+ * whyNotReplaceable), or what is to be replaced beside it cannot be read —
+ * what it holds could not be put back — nothing is touched. What is beside
+ * the program is then put there first, each file in one move — and what
+ * came with it and is the runtime's no more (`gone`) taken away — and all of
+ * that is put back as it was where the program cannot then take its place.
  *
  * Returns the version it is, and the one the program was — or nothing, where
  * the project has all of it already: another runner brought it up meanwhile.
@@ -619,12 +641,23 @@ export function installValidatedProgram(
  */
 export function bringUpProgram(
   projectDir: string,
-  own: { program: string; meta: string; beside: Record<string, string> },
+  own: { program: string; meta: string; beside: Record<string, string>; gone?: string[] },
   detail: string,
 ): { version: number; was?: number } | undefined {
-  const has = (path: string): Buffer | null => { try { return readFileSync(guardPath(projectDir, path)); } catch { return null; } };
+  // (What a file holds — or nothing, where there is none: one that is there and cannot be read is not one that is not there.)
+  const has = (path: string): Buffer | null => {
+    try { return readFileSync(guardPath(projectDir, path)); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    }
+  };
   const same = (path: string, text: string): boolean => has(path)?.equals(Buffer.from(text)) === true;
-  if (same("program.ts", own.program) && same("meta.json", own.meta) && Object.entries(own.beside).every(([path, text]) => same(path, text))) return undefined;
+  const gone = (own.gone ?? []).filter((path) => !Object.hasOwn(own.beside, path));
+  if (same("program.ts", own.program) && same("meta.json", own.meta) && Object.entries(own.beside).every(([path, text]) => same(path, text)) && gone.every((path) => has(path) === null)) return undefined;
+  const refusal = whyNotReplaceable(projectDir) ?? (same("meta.json", own.meta) ? null : whyMetaNotReplaceable(projectDir));
+  if (refusal) throw Object.assign(new Error(refusal), { code: "EACCES" });
+  // What is to be replaced or taken away, as it is: read before anything is touched, to be put back by.
+  const old = new Map([...Object.keys(own.beside), ...gone].map((path) => [path, has(path)] as const));
   // The project as it is, on record first where it is not: what it was is a version, and can be gone back to.
   recordAsFound(projectDir);
   const was = textIsOf(projectDir);
@@ -632,17 +665,20 @@ export function bringUpProgram(
   const put: Array<[string, Buffer | null]> = [];
   try {
     for (const [path, text] of Object.entries(own.beside)) {
-      const old = has(path);
       stageFileInProject(projectDir, path, text).commit();
-      put.push([path, old]);
+      put.push([path, old.get(path)!]);
+    }
+    for (const path of gone) {
+      rmSync(guardPath(projectDir, path), { force: true });
+      put.push([path, old.get(path)!]);
     }
     const version = commitProgramVersion(projectDir, own.program, () => recordVersion(projectDir, own.program, "came", detail, [], {}, held), () => own.meta);
     return { version, ...(was !== undefined && { was }) };
   } catch (err) {
-    for (const [path, old] of put) {
+    for (const [path, held] of put) {
       try {
-        if (old === null) rmSync(guardPath(projectDir, path), { force: true });
-        else stageFileInProject(projectDir, path, old).commit();
+        if (held === null) rmSync(guardPath(projectDir, path), { force: true });
+        else stageFileInProject(projectDir, path, held).commit();
       } catch { /* (Not to be put back: said by what is thrown.) */ }
     }
     throw err;
@@ -709,7 +745,9 @@ export function besideTheProgram(projectDir: string, version: number): { entry: 
   } catch (err) {
     throw new Error(`Version ${version} could not be put beside the program of ${projectDir} to be run: ${messageOf(err)}`);
   }
-  return { entry, remove: () => rmSync(place, { force: true }) };
+  // (Taken away with this process too, should it end before the run does: it is the run's, and no file of the project's.)
+  const settled = removeWithThisProcess(place);
+  return { entry, remove: () => { rmSync(place, { force: true }); settled(); } };
 }
 
 /**

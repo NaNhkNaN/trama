@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "child_process";
 import { createServer } from "node:http";
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { runProgram } from "../packages/runtime/dist/runner.js";
@@ -75,7 +75,7 @@ async function scene(t, plays) {
   createProjectFixture(projectDir, { programSource: BROKEN });
   writeFileSync(join(projectDir, "data.txt"), "the heron waits at low tide");
   return {
-    requests, harness, projectDir,
+    requests, harness, projectDir, env: it.env,
     run: (options = {}) => withEnv(it.env, () => captureConsole("warn", () => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 60_000, ...options }))),
   };
 }
@@ -174,6 +174,38 @@ test("the harness gives up where it is to: a provider that goes on failing, and 
   assert.deepEqual((await told.run()).result, { status: "done", result: { words: "6" } });
   assert.match(told.requests[0].messages[0].content, /Nothing you change in the copy is kept/);
   assert.equal(existsSync(join(told.projectDir, "mended-by.txt")), false);
+});
+
+test("the harness, run by somebody other than a runner with a fix to ask for: it has the API itself, shows the end of a long record — the end, where a run failed — by a path it does not hand a shell to read as a command, and run by itself has nothing to fix", async (t) => {
+  const script = [{ name: "record", args: {} }, { name: "hand_over", args: { program: MENDED } }];
+  const it = await scene(t, (_request, n) => script[n - 1] ?? "there is nothing more in the script");
+  // A record longer than the model is handed of anything, whose last lines are what matters; kept where a name has what a shell would carry out.
+  const aside = makeTempDir("trama-harness-record-");
+  t.after(() => cleanupTempDir(aside));
+  const where = join(aside, "of $(touch carried-out) `touch carried-out-too`");
+  mkdirSync(where);
+  const record = join(where, "failed-run.jsonl");
+  const lines = Array.from({ length: 900 }, (_, n) => JSON.stringify({ kind: "call", seq: n + 1, endpoint: "/tools/read", request: { path: `file-${n}.txt` } }));
+  writeFileSync(record, [...lines, JSON.stringify({ kind: "exit", attempt: 0, code: 1, stderr: "THE LAST LINE OF THE RECORD: where it broke" })].join("\n") + "\n");
+  assert.ok(readFileSync(record, "utf-8").length > 60_000);
+
+  // Run as the loop runs it, or a person: with what a fixer is handed, but for the API — in a copy of the project that failed.
+  const { result } = await withEnv(it.env, () => captureConsole("warn", () => captureConsole("log", () =>
+    runProgram({ projectDir: it.harness, workspaceDir: it.projectDir, args: { program: BROKEN, error: "it failed", journal: record, kept: false }, maxRepairAttempts: 0, timeout: 60_000 }))));
+  assert.deepEqual(result.result, { status: "done", result: { program: MENDED, asked: 2 } });
+  const [system] = it.requests[0].messages;
+  assert.match(system.content, /The program is written against this API:\n\n[^]*interface Ctx[^]*complete\(request: ModelRequest\)/);
+  assert.doesNotMatch(system.content, /undefined$/);
+  const [said] = saidByTools(it.requests.at(-1));
+  assert.ok(said.endsWith('"stderr":"THE LAST LINE OF THE RECORD: where it broke"}\n'), said.slice(-200));
+  assert.ok(said.length <= 20_000 && said.length > 19_000 && !said.includes("characters more]"), String(said.length));
+  assert.deepEqual(readdirSync(it.projectDir).filter((name) => name.startsWith("carried-out")), []);
+
+  // Run by itself — as it is where a new version of it is validated, by an update or by the loop — it asks no model, and says so.
+  const asked = it.requests.length;
+  const alone = await withEnv(it.env, () => captureConsole("warn", () => captureConsole("log", () => runProgram({ projectDir: it.harness, maxRepairAttempts: 0, timeout: 60_000 }))));
+  assert.deepEqual(alone.result.result, { status: "done", result: { nothing: "to fix: it was not handed a program that failed, and what it failed with", asked: 0 } });
+  assert.equal(it.requests.length, asked);
 });
 
 test("the harness type-checks against the API a program has, as it is written", (t) => {

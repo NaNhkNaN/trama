@@ -277,7 +277,8 @@ function clip(value: unknown, room: Room, path: Array<string | number> = [], exp
       continue;
     }
     room.left -= key.length + 3;
-    fields[key] = clip(field, room, [...path, key]);
+    // (Defined, and not assigned: a field named "__proto__" is a field like any, and assigned it would be none.)
+    Object.defineProperty(fields, key, { value: clip(field, room, [...path, key]), enumerable: true, writable: true, configurable: true });
   }
   return fields;
 }
@@ -344,11 +345,14 @@ function besideTheLast(request: unknown, last: Asked | undefined): { recorded: u
     messages: request.messages.map(markOf),
     rest: Object.fromEntries(SAID_ONCE.filter(name => request[name] !== undefined).map(name => [name, markOf(request[name])])),
   };
-  if (!last) return { recorded: request, asked };
+  // (Written whole, its messages last: a record's allowance is spent in order, and where they are too many it is
+  // they that are cut — not what is small, and said once.)
+  const whole = (): unknown => { const { messages, ...others } = request; return { ...others, messages }; };
+  if (!last) return { recorded: whole(), asked };
   let same = 0;
   while (same < asked.messages.length && same < last.messages.length && asked.messages[same] === last.messages[same]) same += 1;
   const unchanged = SAID_ONCE.filter(name => asked.rest[name] !== undefined && asked.rest[name] === last.rest[name]);
-  if (same === 0 && unchanged.length === 0) return { recorded: request, asked };
+  if (same === 0 && unchanged.length === 0) return { recorded: whole(), asked };
   const { messages, ...others } = request;
   for (const name of unchanged) delete others[name];
   // (The small fields first: a record's allowance is spent in order.)

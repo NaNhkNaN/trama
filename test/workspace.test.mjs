@@ -525,6 +525,8 @@ test("a temp file left by a write that was cut off is not an artifact", async (t
   await workspace.write("report.md", "whole");
   // What a runner killed between writing and moving leaves behind.
   writeFileSync(join(wsDir, "report.md.trama-tmp-0123456789ab"), "half of");
+  // (And what a run of a version has beside the program while it is going: the run's, and no file of the project's.)
+  writeFileSync(join(wsDir, ".trama-run-0123456789ab.ts"), "a version's program");
 
   assert.deepEqual(await workspace.list("**"), ["report.md"]);
   assert.deepEqual(await workspace.observe("report*", { timeout: 0 }), [{ path: "report.md", content: "whole" }]);
@@ -585,7 +587,7 @@ test("workspace.observe fails promptly when an exact target becomes a directory 
 
 // --- What a pattern means, and what is listed ---
 
-test("a pattern's ** is any run of characters, and with its slash any number of whole directories", async (t) => {
+test("a pattern's ** is any run of characters, and with its slash — where a name would begin — any number of whole directories", async (t) => {
   const wsDir = makeTempDir("trama-ws-");
   t.after(() => cleanupTempDir(wsDir));
   const ws = createWorkspace(wsDir);
@@ -598,7 +600,8 @@ test("a pattern's ** is any run of characters, and with its slash any number of 
     ["docs/**", ["docs/a.md", "docs/sub/b.md"]],
     ["docs/*", ["docs/a.md"]],
     ["a**", ["a/x/b.txt", "a/xb.txt", "ab.txt"]],
-    ["a**/b.txt", ["a/x/b.txt", "ab.txt"]],
+    // (In the middle of a name it is any run of characters, and its slash a slash: not "no directory at all".)
+    ["a**/b.txt", ["a/x/b.txt"]],
     // (Whole directories: what stands between two slashes, not the end of a name.)
     ["a/**/b.txt", ["a/x/b.txt"]],
     ["a/**b.txt", ["a/x/b.txt", "a/xb.txt"]],
@@ -714,11 +717,13 @@ test("a pattern that says \"any directories\" many times over is read as quickly
 
 test("a pattern matches what it matched when it was handed to the system's matcher of expressions: thousands of them, made up", async () => {
   const { compileGlob } = await import("../packages/runtime/dist/workspace.js");
-  // As a pattern was read before: an expression, tried every way round. (For patterns short enough to be done with.)
+  // As a pattern was read before: an expression, tried every way round. (For patterns short enough to be done with.
+  // But for one thing, which was read wrongly then: "**/" is whole directories where a name would begin — at the
+  // pattern's beginning, or after a slash — and in the middle of a name it is "**" and a slash.)
   const before = (pattern) => {
     const literal = (text) => text.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     const within = (segment) => segment.split("?").map((part) => part.split("*").map(literal).join("[^/]*")).join("[^/]");
-    return new RegExp(`^${pattern.split("**/").map((part) => part.split("**").map(within).join(".*")).join("(?:.+/)?")}$`);
+    return new RegExp(`^${pattern.split(/(?<=^|\/)\*\*\//).map((part) => part.split("**").map(within).join(".*")).join("(?:.+/)?")}$`);
   };
   // Made up the same way each time: what fails once fails again.
   let seed = 20261120;
@@ -740,8 +745,27 @@ test("a pattern matches what it matched when it was handed to the system's match
   assert.deepEqual(differing.slice(0, 5), []);
   assert.ok(matched > 10000, `enough of them matched for that to mean something: ${matched}`);
   // "Whole segments" are none, or what ends in a slash and has something before it: a slash alone is neither.
-  for (const [pattern, path, matches] of [["a**/b", "a/b", false], ["a**/b", "ab", true], ["a**/b", "a/x/b", true], ["**/b", "/b", false], ["**/b", "x/b", true], ["a/**/b", "a/b", true], ["a/**/b", "a//b", false]]) {
+  // And in the middle of a name "**/" is any run of characters and a slash: "a**/b" is a/b, and is not ab.
+  for (const [pattern, path, matches] of [["a**/b", "a/b", true], ["a**/b", "ab", false], ["a**/b", "a/x/b", true], ["a**/b", "ax/b", true], ["a/**b", "a/b", true], ["**/b", "/b", false], ["**/b", "x/b", true], ["a/**/b", "a/b", true], ["a/**/b", "a//b", false]]) {
     assert.equal(compileGlob(pattern).test(path), matches, `${pattern} against ${path}`);
     assert.equal(before(pattern).test(path), matches, `${pattern} against ${path}, as it was`);
   }
+});
+
+test("a pattern of many thousand letters is read as any other: what it says letter by letter is one step, however long", async () => {
+  const { compileGlob } = await import("../packages/runtime/dist/workspace.js");
+  const long = "ab/".repeat(20_000);
+  assert.deepEqual([compileGlob(long).test(long), compileGlob(`${long}*`).test(`${long}c`), compileGlob(long).test(`${long}c`), compileGlob(`${long}?`).test(long)], [true, true, false, false]);
+});
+
+test("workspace.observe refuses at once several expected of one path: a path names one thing, and more are waited for by a pattern", async (t) => {
+  const dir = makeTempDir("trama-ws-");
+  t.after(() => cleanupTempDir(dir));
+  const ws = createWorkspace(dir);
+  await ws.write("out.md", "there");
+  const began = Date.now();
+  await assert.rejects(() => ws.observe("out.md", { expect: 2, timeout: 3_000 }), /workspace\.observe\(\): "out\.md" names one path, and 2 are expected: several are waited for by a pattern \(out\/\*\.md\)/);
+  assert.ok(Date.now() - began < 1_500);
+  // (One of one path, and several of a pattern, as they were.)
+  assert.equal(await ws.observe("out.md", { expect: 1 }), "there");
 });

@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
 import { createHash } from "crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "fs";
 import { join } from "path";
+import { pathToFileURL } from "url";
 import { llm } from "./fake-llm.mjs";
-import { installValidatedProgram, replayProgram, rollbackTo, runProgram, validateProgram } from "../packages/runtime/dist/runner.js";
+import { inputMarkOf, installValidatedProgram, replayProgram, rollbackTo, runProgram, validateProgram } from "../packages/runtime/dist/runner.js";
 import { createBackend } from "../packages/runtime/dist/runner-backend.js";
-import { MAX_RUNS_FILE, readHistory } from "../packages/runtime/dist/history.js";
+import { MAX_RUNS_FILE, noteRun, readHistory } from "../packages/runtime/dist/history.js";
 import { REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, runNodeCommand, withEnv, writeJson } from "./helpers.mjs";
 
 // History as a lineage: every program that is run is a version on record, every run leaves a line with the
@@ -124,7 +125,7 @@ if (result.n === 13) throw new Error("the checker has a fault of its own");
 await ctx.done({ ok: result.n < 5, score: result.n / 10, notes: "n".repeat(result.n === 4 ? 500 : 3) });
 `;
   const projectDir = project(t), checker = project(t, CHECKER);
-  const by = { by: checker, program: hashOf(CHECKER) };
+  const by = { by: checker, program: hashOf(CHECKER), with: inputMarkOf(checker) };
   await run(projectDir, { checkWith: checker, args: { n: 2 } });
   await run(projectDir, { checkWith: checker, args: { n: 9 } });
   await run(projectDir, { checkWith: checker, args: { n: 4 } });
@@ -138,7 +139,7 @@ await ctx.done({ ok: result.n < 5, score: result.n / 10, notes: "n".repeat(resul
   assert.deepEqual(bad.check, { ...by, ok: false, score: 0.9, notes: "nnn" });
   // (A line is short: of long notes, and of why a check could not be made, it has the beginning.)
   assert.deepEqual([long.check.ok, long.check.notes], [true, `${"n".repeat(200)}…`]);
-  assert.deepEqual([Object.keys(unmade.check).sort(), unmade.check.error.length <= 201], [["by", "error", "program"], true]);
+  assert.deepEqual([Object.keys(unmade.check).sort(), unmade.check.error.length <= 201], [["by", "error", "program", "with"], true]);
   assert.match(unmade.check.error, /^The project asked for the check failed: /);
   assert.equal("check" in unchecked, false);
 
@@ -232,6 +233,60 @@ test("the runs on record are the latest: the file they are in is put aside when 
   assert.deepEqual(readdirSync(join(projectDir, "history")).sort(), ["0001.ts", "index.jsonl", "runs.1.jsonl", "runs.jsonl"]);
 });
 
+test("a full file of runs is put aside by one runner at a time: where another is at it a run is added and nothing put aside — and runs added from several processes at once, as the file fills, are all on record with what was put aside", async (t) => {
+  const projectDir = project(t);
+  const history = join(projectDir, "history"), runs = join(history, "runs.jsonl"), aside = join(history, "runs.1.jsonl"), claim = join(history, ".runs-aside");
+  const line = (mark) => `${JSON.stringify({ at: "2026-01-01T00:00:00.000Z", status: "done", mark, pad: "x".repeat(900) })}\n`;
+  const full = Math.ceil(MAX_RUNS_FILE / line("filled").length);
+  mkdirSync(history, { recursive: true });
+  const marks = (file) => (existsSync(file) ? readFileSync(file, "utf-8").split("\n").filter(Boolean).map((each) => JSON.parse(each).mark) : []);
+
+  // Another runner is putting it aside (its claim is there, and fresh): this one adds its run where the file is, and moves nothing.
+  writeFileSync(runs, line("filled").repeat(full));
+  writeFileSync(claim, "");
+  noteRun(projectDir, { at: "2026-01-01T00:00:00.000Z", status: "done", mark: "beside a claim" });
+  assert.deepEqual([marks(runs).length, marks(runs).at(-1), existsSync(aside), existsSync(claim)], [full + 1, "beside a claim", false, true]);
+  // A claim whose maker is long gone is nobody's: the file is put aside, and the claim with it.
+  utimesSync(claim, new Date(Date.now() - 10 * 60_000), new Date(Date.now() - 10 * 60_000));
+  noteRun(projectDir, { at: "2026-01-01T00:00:00.000Z", status: "done", mark: "after a stale claim" });
+  assert.deepEqual([marks(runs), marks(aside).length, existsSync(claim)], [["after a stale claim"], full + 1, false]);
+
+  // Whoever has the claim looks at the file again: another runner may have put it aside between this one's finding it
+  // full and its claim — and what is there then is the file that one has just begun, which is not put over the full one.
+  // (The moment is made here: as this runner comes to make its claim, the other has been and gone.)
+  const fs = (await import("node:fs")).default, { syncBuiltinESMExports } = await import("node:module");
+  rmSync(aside);
+  writeFileSync(runs, line("filled").repeat(full));
+  const open = fs.openSync;
+  let between = 0;
+  fs.openSync = (at, ...rest) => {
+    if (String(at).endsWith(join("history", ".runs-aside")) && between++ === 0) { renameSync(runs, aside); writeFileSync(runs, line("of another runner")); }
+    return open(at, ...rest);
+  };
+  syncBuiltinESMExports();
+  try { noteRun(projectDir, { at: "2026-01-01T00:00:00.000Z", status: "done", mark: "a moment later" }); } finally { fs.openSync = open; syncBuiltinESMExports(); }
+  assert.deepEqual([between, marks(aside).filter((mark) => mark === "filled").length, marks(aside).length, marks(runs), existsSync(claim)], [1, full, full, ["of another runner", "a moment later"], false]);
+
+  // Eight processes, each adding its runs at one moment, to a file that is full: put aside once, and every run of
+  // every one of them is in the one file or the other — with all that was there.
+  rmSync(aside);
+  writeFileSync(runs, line("filled").repeat(full));
+  const at = Date.now() + 1500, each = 25, processes = 8;
+  const adds = `import { noteRun } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages", "runtime", "dist", "history.js")).href)};
+const [dir, who, at, each] = process.argv.slice(2);
+while (Date.now() < Number(at)) { /* (all of them at once) */ }
+for (let n = 0; n < Number(each); n++) noteRun(dir, { at: "2026-01-01T00:00:00.000Z", status: "done", mark: who + "-" + n });
+`;
+  const script = join(projectDir, "adds.mjs");
+  writeFileSync(script, adds);
+  const ended = await Promise.all(Array.from({ length: processes }, (_, who) => runNodeCommand([script, projectDir, `p${who}`, String(at), String(each)], { cwd: REPO_ROOT, env: process.env })));
+  assert.deepEqual(ended.map((one) => [one.exitCode, one.stderr]), ended.map(() => [0, ""]));
+  const all = [...marks(aside), ...marks(runs)];
+  assert.equal(all.filter((mark) => mark === "filled").length, full, "what was there is there: put aside once, and not written over");
+  assert.deepEqual(all.filter((mark) => mark !== "filled").sort(), Array.from({ length: processes }, (_, who) => Array.from({ length: each }, (_, n) => `p${who}-${n}`)).flat().sort());
+  assert.equal(existsSync(claim), false);
+});
+
 test("a history is read as it is on record: versions written before a version's hash was kept are told by their files, and what the program is now is said only where it is the latest version", async (t) => {
   const projectDir = project(t, "// two");
   writeFileSync(join(projectDir, "history", "0001.ts"), "// one");
@@ -308,6 +363,28 @@ test("a version is gone back to by becoming the program again, as a new version:
   assert.deepEqual([indexOf(projectDir).length, readFileSync(join(projectDir, "program.ts"), "utf-8")], [5, TWO]);
 });
 
+test("trama history says the verdicts of a checker apart from those it made started with something else of its own: its program the same, it is another checker", async (t) => {
+  const CLI_ENTRY = join(REPO_ROOT, "packages", "cli", "dist", "index.js");
+  const fakeHome = makeTempDir("trama-lineage-home-");
+  t.after(() => cleanupTempDir(fakeHome));
+  const projectDir = join(fakeHome, ".trama", "projects", "demo"), checker = join(fakeHome, ".trama", "projects", "checker");
+  createProjectFixture(projectDir, { programSource: ONE });
+  const CHECKER = `import { ctx } from "@trama-dev/runtime";\nconst { result } = ctx.input.args as any;\nawait ctx.done({ ok: result.n < 5, score: result.n / 10 });\n`;
+  createProjectFixture(checker, { programSource: CHECKER });
+  writeJson(join(fakeHome, ".trama", "config.json"), { maxRepairAttempts: 0 });
+  const trama = (...args) => runNodeCommand([CLI_ENTRY, ...args], { cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome } });
+  assert.equal((await trama("run", "demo", "--arg", "n=2", "--check", "checker")).exitCode, 0);
+  // (Its own arguments, in its meta.json: a checker by a command is told its command there.)
+  const meta = JSON.parse(readFileSync(join(checker, "meta.json"), "utf-8"));
+  writeJson(join(checker, "meta.json"), { ...meta, input: { ...meta.input, args: { command: "npm test" } } });
+  assert.equal((await trama("run", "demo", "--arg", "n=4", "--check", "checker")).exitCode, 0);
+  const [was, is] = linesOf(projectDir).map((line) => line.check.with.slice(0, 8));
+  assert.notEqual(was, is);
+  const shown = await trama("history", "demo");
+  const who = (own) => `    checked by ${checker} \\(program ${hashOf(CHECKER).slice(0, 8)}, with ${own}\\)`;
+  assert.match(shown.stdout, new RegExp(`\\n    2 runs: 2 done; [\\d.]+s on the mean\\n${who(was)}: 1 of 1 ok; score 0\\.2 on the mean\\n${who(is)}: 1 of 1 ok; score 0\\.4 on the mean\\n`));
+});
+
 test("trama history shows each version and how its runs went, the verdicts of each checker by themselves; trama rollback goes back to one", async (t) => {
   const CLI_ENTRY = join(REPO_ROOT, "packages", "cli", "dist", "index.js");
   const fakeHome = makeTempDir("trama-lineage-home-");
@@ -336,7 +413,7 @@ test("trama history shows each version and how its runs went, the verdicts of ea
   assert.match(shown.stdout, new RegExp(
     `^v1  found  ${when}  ${hashOf(ONE).slice(0, 8)}\\n` +
     `    3 runs: 2 done, 1 failed; [\\d.]+s on the mean\\n` +
-    `    checked by ${checker} \\(program ${hashOf(CHECKER).slice(0, 8)}\\): 1 of 2 ok; score 0\\.5 on the mean\\n` +
+    `    checked by ${checker} \\(program ${hashOf(CHECKER).slice(0, 8)}, with ${linesOf(projectDir)[0].check.with.slice(0, 8)}\\): 1 of 2 ok; score 0\\.5 on the mean\\n` +
     `v2  found  ${when}  ${hashOf(TWO).slice(0, 8)}  ← the program now\\n` +
     `    1 run: 1 done; [\\d.]+s on the mean\\n` +
     `4 runs are on record, the first of ${when}\\.\\n$`));
@@ -422,4 +499,78 @@ await ctx.done({});
   assert.deepEqual(linesOf(other).map((line) => line.models), [{ "p/small": { calls: 1, tokens: 100, cost: 0.1 } }]);
   assert.equal("models" in none, false);
   assert.deepEqual(readHistory(projectDir).runs.map((line) => Object.keys(line.models ?? {})), [["p/big", "p/small"], ["p/big", "p/small"], []]);
+});
+
+test("a claim is its maker's: one long left is taken by one of those who find it — and its first maker, come back, lets go of nothing that is another's", async (t) => {
+  const { claim } = await import("../packages/runtime/dist/claim.js");
+  const dir = makeTempDir("trama-claim-");
+  t.after(() => cleanupTempDir(dir));
+  const path = join(dir, "the.claim"), longAgo = new Date(Date.now() - 10 * 60_000);
+  const first = claim(path);
+  assert.deepEqual([typeof first, claim(path)], ["function", undefined]);
+  // Its maker is long gone, as far as anyone can tell: it is taken — once.
+  utimesSync(path, longAgo, longAgo);
+  const second = claim(path);
+  assert.deepEqual([typeof second, claim(path), existsSync(path)], ["function", undefined, true]);
+  // The first comes back after all, and is done: what it lets go of is its own claim, which is no more — not the one that is there.
+  first();
+  assert.deepEqual([existsSync(path), claim(path)], [true, undefined]);
+  second();
+  assert.equal(existsSync(path), false);
+  // Who takes one that was left is settled by a file of its own, beside it: while somebody is at that, nobody else takes it —
+  // and what a taker that died at it left there is long left in its turn, and no longer in the way.
+  const taking = `${path}.taking`;
+  writeFileSync(path, "");
+  utimesSync(path, longAgo, longAgo);
+  writeFileSync(taking, "");
+  assert.deepEqual([claim(path), existsSync(taking)], [undefined, true]);
+  utimesSync(taking, longAgo, longAgo);
+  const third = claim(path);
+  assert.deepEqual([typeof third, existsSync(taking), claim(path)], ["function", false, undefined]);
+  third();
+  assert.equal(existsSync(path), false);
+  // Whoever is taking looks again: the claim that was found long left may be another's by now, who took it a moment
+  // sooner — and that one is left alone. (The moment is made here: as this one comes to say that it is taking, the
+  // claim is already another's new one.)
+  const fs = (await import("node:fs")).default, { syncBuiltinESMExports } = await import("node:module");
+  writeFileSync(path, "");
+  utimesSync(path, longAgo, longAgo);
+  const open = fs.openSync;
+  let sooner = 0;
+  fs.openSync = (at, ...rest) => {
+    if (String(at) === taking && sooner++ === 0) { rmSync(path); writeFileSync(path, "another's"); }
+    return open(at, ...rest);
+  };
+  syncBuiltinESMExports();
+  let late;
+  try { late = claim(path); } finally { fs.openSync = open; syncBuiltinESMExports(); }
+  assert.deepEqual([sooner, late, readFileSync(path, "utf-8"), existsSync(taking)], [1, undefined, "another's", false]);
+  rmSync(path);
+  // And what says who is taking is let go of by its maker alone, as a claim is: one that is another's by the time this
+  // one is done — it was that long about it — is left where it is. (The moment is made here, as above.)
+  writeFileSync(path, "");
+  utimesSync(path, longAgo, longAgo);
+  let come = 0;
+  fs.openSync = (at, ...rest) => {
+    if (String(at) === path && ++come === 2) writeFileSync(taking, "another's");
+    return open(at, ...rest);
+  };
+  syncBuiltinESMExports();
+  let slow;
+  try { slow = claim(path); } finally { fs.openSync = open; syncBuiltinESMExports(); }
+  assert.deepEqual([come, typeof slow, existsSync(taking) && readFileSync(taking, "utf-8")], [2, "function", "another's"]);
+  slow();
+  rmSync(taking);
+  // (Taken by one of two that find it long left at the same moment: by eight processes at once, one.)
+  writeFileSync(path, "");
+  utimesSync(path, longAgo, longAgo);
+  const takes = join(dir, "takes.mjs"), at = Date.now() + 1200;
+  writeFileSync(takes, `import { claim } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages", "runtime", "dist", "claim.js")).href)};
+while (Date.now() < ${at}) { /* (all of them at once) */ }
+const mine = claim(process.argv[2]);
+console.log(mine ? "taken" : "another's");
+setTimeout(() => {}, 600);
+`);
+  const said = await Promise.all(Array.from({ length: 8 }, () => runNodeCommand([takes, path], { cwd: REPO_ROOT, env: process.env })));
+  assert.deepEqual(said.map((one) => one.stdout.trim()).sort(), ["another's", "another's", "another's", "another's", "another's", "another's", "another's", "taken"], said.map((one) => one.stderr).join(""));
 });

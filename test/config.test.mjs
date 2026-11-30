@@ -149,3 +149,136 @@ await ctx.done(program === undefined ? { nothing: "to fix" } : { program: ${JSON
   assert.equal(nobody.exitCode, 1);
   assert.match(nobody.stderr, /repairWith names no project: there is none at /);
 });
+
+test("a part named __proto__ is a name like any: of a budget it is no cap, and is said to be none — it is not taken and dropped", async (t) => {
+  const { REPO_ROOT: ROOT, cleanupTempDir: cleanup, makeTempDir: make, runNodeCommand: node } = await import("./helpers.mjs");
+  const { existsSync: there } = await import("node:fs");
+  const { join: at } = await import("node:path");
+  const home = make("trama-config-home-");
+  t.after(() => cleanup(home));
+  const set = await node([at(ROOT, "packages", "cli", "dist", "index.js"), "config", "budget.__proto__", "5"], { cwd: ROOT, env: { ...process.env, HOME: home, TRAMA_RUNNER: undefined } });
+  assert.deepEqual([set.exitCode, set.stdout], [1, ""]);
+  assert.match(set.stderr, /"budget" has no cap "__proto__"/);
+  assert.equal(there(at(home, ".trama", "config.json")), false);
+});
+
+test("the configuration is set by one at a time: several that set a part of it at once all have their part in it — and one that finds another at it waits, says so where it waited in vain, and takes over from one long gone", async (t) => {
+  const { utimesSync, writeFileSync: write } = await import("node:fs");
+  const it = home(t);
+  const names = Array.from({ length: 8 }, (_, n) => `a${n}`);
+  const set = await Promise.all(names.map((name) => it.trama("config", `agents.${name}`, '{"command":"npx","args":["-y","an-adapter"]}')));
+  assert.deepEqual(set.map((one) => [one.exitCode, one.stderr]), names.map(() => [0, ""]));
+  assert.deepEqual(Object.keys(it.file().agents).sort(), names);
+  assert.equal(existsSync(`${it.FILE}.claim`), false);
+  // Another is at it, as far as anyone can tell: waited for, and then said — nothing is written.
+  write(`${it.FILE}.claim`, "");
+  const waited = await it.trama("config", "maxRepairAttempts", "1");
+  assert.deepEqual([waited.exitCode, waited.stdout, it.file().maxRepairAttempts], [1, "", undefined]);
+  assert.match(waited.stderr, /The configuration is being set by another trama: nothing was set\. \(What says so is .*config\.json\.claim — left by one that died, it is taken over after a minute\.\)/);
+  // (And one long gone is no longer in the way.)
+  const longAgo = new Date(Date.now() - 10 * 60_000);
+  utimesSync(`${it.FILE}.claim`, longAgo, longAgo);
+  assert.equal((await it.trama("config", "maxRepairAttempts", "1")).exitCode, 0);
+  assert.deepEqual([it.file().maxRepairAttempts, existsSync(`${it.FILE}.claim`)], [1, false]);
+});
+
+test("what is said of a thing in a configuration, or of a project, that is not what it is to be says what it is: not [object Object]", async (t) => {
+  const it = home(t);
+  for (const [key, value, shown] of [["maxRepairAttempts", {}, "{}"], ["defaultTimeout", [1, 2], "[1,2]"], ["journalRuns", { a: 1 }, '{"a":1}']]) {
+    writeJson(it.FILE, { [key]: value });
+    const said = await it.trama("config");
+    assert.equal(said.exitCode, 1, key);
+    assert.ok(said.stderr.includes(`"${key}" must be `) && said.stderr.includes(`(got ${shown})`), said.stderr);
+  }
+  writeJson(it.FILE, {});
+  // A project whose meta.json says what it was made with in no text: listed by its name, with nothing for that.
+  createProjectFixture(it.at("odd"), { programSource: GOOD(1) });
+  writeJson(join(it.at("odd"), "meta.json"), { ...readJson(join(it.at("odd"), "meta.json")), input: { prompt: { text: "x" }, args: {} } });
+  const listed = await it.trama("list");
+  assert.equal(listed.exitCode, 0, listed.stderr);
+  assert.match(listed.stdout, /^  odd    \d{4}-/m);
+  assert.doesNotMatch(listed.stdout, /object Object/);
+});
+
+test("a project's own arguments are set one at a time, each held to what the project takes — and not to the project's having all it requires, which a run gives it; and by one at a time, as the configuration is", async (t) => {
+  const it = home(t);
+  createProjectFixture(it.at("loop"), { programSource: GOOD(1) });
+  writeJson(join(it.at("loop"), "meta.json"), { ...readJson(join(it.at("loop"), "meta.json")), parameters: { project: "string", check: "string", "runs?": "number" } });
+  const own = () => readJson(join(it.at("loop"), "meta.json")).input.args;
+  // Two it requires, and has neither: the first is set though the second is missing still.
+  for (const [arg, value] of [["project", "words"], ["check", "judge"], ["runs", "3"]]) {
+    const set = await it.trama("config", "--project", "loop", `args.${arg}`, value);
+    assert.deepEqual([set.exitCode, set.stderr], [0, ""], arg);
+  }
+  assert.deepEqual(own(), { project: "words", check: "judge", runs: 3 });
+  // (Held all the same: what is no number where a number is taken, and what the project does not take.)
+  assert.match((await it.trama("config", "--project", "loop", "args.runs", "many")).stderr, /The arguments do not fit what .* takes — runs: /);
+  assert.match((await it.trama("config", "--project", "loop", "args.other", "x")).stderr, /loop does not take "other": it takes project, check, runs\./);
+  assert.deepEqual(own(), { project: "words", check: "judge", runs: 3 });
+  // And by one at a time: several that set an argument each at once all have theirs in it.
+  createProjectFixture(it.at("plain"), { programSource: GOOD(1) });
+  const names = Array.from({ length: 8 }, (_, n) => `a${n}`);
+  const set = await Promise.all(names.map((name) => it.trama("config", "--project", "plain", `args.${name}`, "v")));
+  assert.deepEqual(set.map((one) => [one.exitCode, one.stderr]), names.map(() => [0, ""]));
+  assert.deepEqual(Object.keys(readJson(join(it.at("plain"), "meta.json")).input.args).sort(), names);
+  // (Another is at it, as far as anyone can tell: waited for, and said — nothing is set.)
+  const { writeFileSync: write } = await import("node:fs");
+  write(join(it.at("plain"), "history", ".set"), "");
+  const waited = await it.trama("config", "--project", "plain", "args.late", "v");
+  assert.equal(waited.exitCode, 1);
+  assert.match(waited.stderr, /Something of plain is being set by another trama: nothing was set\./);
+  assert.equal("late" in readJson(join(it.at("plain"), "meta.json")).input.args, false);
+});
+
+test("an argument of a project's own named __proto__ is a name like any: set where the project takes whatever it is given, refused where it says what it takes — and what is refused leaves nothing in the project", async (t) => {
+  const { readdirSync } = await import("node:fs");
+  const it = home(t);
+  // (Projects nothing was run of yet: there is no history in them, nor a place for one.)
+  createProjectFixture(it.at("plain"), { programSource: GOOD(1), scaffold: false });
+  createProjectFixture(it.at("held"), { programSource: GOOD(1), scaffold: false });
+  writeJson(join(it.at("held"), "meta.json"), { ...readJson(join(it.at("held"), "meta.json")), parameters: { "n?": "number" } });
+  const was = { plain: readdirSync(it.at("plain")).sort(), held: readdirSync(it.at("held")).sort() };
+  assert.deepEqual([was.plain.includes("history"), was.held.includes("history")], [false, false]);
+  for (const [name, key, value, why] of [
+    ["plain", "nothing", "x", /"nothing" names nothing of a project's that is set here/],
+    ["plain", "args.", "x", /names nothing of a project's that is set here/],
+    ["held", "args.n", "many", /The arguments do not fit what .* takes — n: /],
+    ["held", "args.other", "x", /held does not take "other": it takes n\./],
+    ["held", "args.__proto__", "bar", /held does not take "__proto__": it takes n\./],
+  ]) {
+    const refused = await it.trama("config", "--project", name, key, value);
+    assert.equal(refused.exitCode, 1, key);
+    assert.match(refused.stderr, why, key);
+    assert.deepEqual(readdirSync(it.at(name)).sort(), was[name], key);
+  }
+  const set = await it.trama("config", "--project", "plain", "args.__proto__", "bar");
+  assert.deepEqual([set.exitCode, set.stderr], [0, ""]);
+  const own = readJson(join(it.at("plain"), "meta.json")).input.args;
+  assert.deepEqual([Object.keys(own), Object.getOwnPropertyDescriptor(own, "__proto__")?.value], [["__proto__"], "bar"]);
+  assert.equal((await it.trama("config", "--project", "plain", "args.__proto__", "--unset")).exitCode, 0);
+  assert.deepEqual(Object.keys(readJson(join(it.at("plain"), "meta.json")).input.args), []);
+});
+
+test("a role named by a path is held by where that is — not as it was written, from wherever trama was run then; and null, of a thing that is written as JSON, is the thing taken out", async (t) => {
+  const { relative } = await import("node:path");
+  const it = home(t);
+  const dir = join(it.fakeHome, "elsewhere", "mender");
+  createProjectFixture(dir, { programSource: GOOD(0) });
+  // (Run in the repository: the path is said from there.)
+  const set = await it.trama("config", "repairWith", relative(REPO_ROOT, dir));
+  assert.deepEqual([set.exitCode, set.stderr, it.file()], [0, "", { repairWith: dir }]);
+  // (By the user's home, it is the same from anywhere: as it was written.)
+  assert.equal((await it.trama("config", "repairWith", "~/elsewhere/mender")).exitCode, 0);
+  assert.deepEqual(it.file(), { repairWith: "~/elsewhere/mender" });
+  // (And a name that only begins with "~" is no word for the user's home: it is a path like any, said from where trama is run, and held by where that is.)
+  const { mkdirSync: make, realpathSync: real } = await import("node:fs");
+  const from = join(it.fakeHome, "from-here");
+  make(from);
+  createProjectFixture(join(from, "~mender"), { programSource: GOOD(0) });
+  const odd = await runNodeCommand([CLI_ENTRY, "config", "repairWith", "~mender"], { cwd: from, env: { ...process.env, HOME: it.fakeHome } });
+  assert.deepEqual([odd.exitCode, odd.stderr, it.file()], [0, "", { repairWith: join(real(from), "~mender") }]);
+  await it.trama("config", "budget.cost", "2");
+  assert.deepEqual(it.file().budget, { cost: 2 });
+  const none = await it.trama("config", "budget", "null");
+  assert.deepEqual([none.exitCode, none.stderr, "budget" in it.file()], [0, "", false]);
+});

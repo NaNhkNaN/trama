@@ -23,8 +23,15 @@ interface Verdict { ok: boolean; score: number; notes?: string }
 /** What it said of some runs, together: how many were found good, of how many, and their mean score. */
 interface Tally { ok: number; of: number; score: number }
 
-/** The rule. A version is kept where more of its runs were found good; where as many were, where their mean score is higher (by more than `margin`). A tie goes to the one before: it is the one that is known. */
-const better = (is: Tally, was: Tally, margin: number): boolean => is.ok > was.ok || (is.ok === was.ok && is.score > was.score + margin);
+/**
+ * How much oftener a version's runs were found good than another's: more than 0, 0 where as often, less where less
+ * often. By the part of them that were, and not by how many: the two are of unlike numbers of runs where a version's
+ * were made again (`confirm`) — three good of eight is not more than two of four. (Held crosswise, so that as often is
+ * exactly that.)
+ */
+const oftener = (is: Tally, was: Tally): number => is.ok * was.of - was.ok * is.of;
+/** The rule. A version is kept where a larger part of its runs was found good; where as large a part was, where their mean score is higher (by more than `margin`). A tie goes to the one before: it is the one that is known. */
+const better = (is: Tally, was: Tally, margin: number): boolean => oftener(is, was) > 0 || (oftener(is, was) === 0 && is.score > was.score + margin);
 /**
  * The rule where it is the score that is to be improved — what a run uses, say — and that the work is good is a
  * condition (`by=score`): the mean score is higher by more than `margin`, and not a smaller part of the runs was
@@ -84,7 +91,11 @@ if (!(margin >= 0) || !Number.isFinite(margin)) await ctx.fail('"margin" is by h
 if (!Number.isInteger(confirm) || confirm < 0) await ctx.fail('"confirm" is how many times the runs that decide are made again: 0 or more.');
 if (tell !== "wanting" && tell !== "all") await ctx.fail('"tell" is which runs the writer is told of: wanting, or all.');
 
-const dir = resolveProject(project), judge = resolveProject(check);
+/** A project of the user's, by its name — or the round's end, in words: a name that is no project's is no fault of this program, to be fixed. */
+const named = async (what: string, name: string): Promise<string> => {
+  try { return resolveProject(name); } catch (err) { return ctx.fail(`"${what}" names no project among yours: ${(err as Error).message}`); }
+};
+const dir = await named("project", project), judge = await named("check", check);
 const all = [...inputs, ...heldBack];
 /** Whether an input, by its place among them all, is one that decides: those held back, where there are any — else every one. */
 const decides = (n: number): boolean => heldBack.length === 0 || n >= inputs.length;
@@ -144,12 +155,35 @@ const quoted = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
  */
 async function fresh(input: Input, name: string): Promise<string | undefined> {
   if (from === undefined) return undefined;
-  const lacks = [...from.matchAll(/\{(\w+)\}/g)].map(([, key]) => key).find((key) => typeof input[key] !== "string" && typeof input[key] !== "number");
+  const lacks = [...from.matchAll(/\{(\w+)\}/g)].map(([, key]) => key).find((key) => (typeof input[key] !== "string" || input[key] === "") && typeof input[key] !== "number");
   if (lacks !== undefined) await ctx.fail(`"from" has {${lacks}}, and an input has no such argument to put there.`);
   const source = from.replace(/\{(\w+)\}/g, (_, key: string) => String(input[key]));
-  const made = await tools.shell(`rm -rf ${quoted(name)} && mkdir -p work && cp -R ${quoted(source)} ${quoted(name)}`, { timeout: 600_000 });
-  if (made.exitCode !== 0) await ctx.fail(`A fresh copy of ${source} could not be made: ${made.stderr.trim()}`);
+  // (What is in it, into a directory made for it: named so, a link to a directory is copied as what it leads to — and
+  // not as a link, which would have the run at work on the thing itself.)
+  const made = await tools.shell(`rm -rf ${quoted(name)} && mkdir -p ${quoted(name)} && cp -R ${quoted(source)}/. ${quoted(name)}`, { timeout: 600_000 });
+  if (made.exitCode !== 0) {
+    // (What there is of it is not left there: to say so is this program's end.)
+    await tools.shell(`rm -rf ${quoted(name)}`, { timeout: 600_000 }).catch(() => {});
+    await ctx.fail(`A fresh copy of ${source} could not be made: ${made.stderr.trim()}`);
+  }
   return join(process.cwd(), name);
+}
+
+/**
+ * Whether a verdict on record is the judge's, as the judge is now: made by the project it is, with the program it has
+ * (by its text) and started with what it is started with of its own — the arguments its meta.json says, by their
+ * mark: a judge by a command has its command there. A verdict from before either was changed is another judge's
+ * word, and held against this one's it would say nothing of the program. (That is what a record knows a judge by.
+ * The model that serves it, and what files it reads beside its program, are not in it.) (The judge's program is on record once it
+ * has checked anything: until then no verdict is its own.)
+ */
+async function theJudgeNow(): Promise<(said: { by: string; program?: string; with?: string }) => boolean> {
+  const judging = await readHistory(judge, { runs: 0 });
+  const program = judging.versions.find((version) => version.version === judging.current)?.sha256;
+  // (A judge whose meta.json cannot be read has no mark, and no verdict on record is taken for its own: the runs are
+  // made, their checks cannot be, and the round says so — as of any check that could not be made.)
+  const own = await inputMarkOf(judge).catch(() => undefined);
+  return (said) => program !== undefined && own !== undefined && said.by === judge && said.program === program && said.with === own;
 }
 
 /**
@@ -171,9 +205,7 @@ async function fresh(input: Input, name: string): Promise<string | undefined> {
 async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
   // (The latest runs are enough, and a call's record has room for no more than some.)
   const history = await readHistory(dir, { runs: 500 });
-  // The judge as it is now: a verdict on record is its own where the judge's program was this one. (It is on record once it has checked anything.)
-  const judging = await readHistory(judge, { runs: 0 });
-  const judgedBy = judging.versions.find((version) => version.version === judging.current)?.sha256;
+  const thisJudges = await theJudgeNow();
   // The versions that are the program as it is now — or the version that is tried: the one it is, and any before it with the same text.
   const of = tried ?? history.current;
   const text = history.versions.find((version) => version.version === of)?.sha256;
@@ -182,9 +214,9 @@ async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
   for (const [n, input] of all.entries()) {
     if (again > 0 && !decides(n)) { each.push([]); continue; }
     const mark = await inputMarkOf(dir, input);
-    const found: Verdict[] = again > 0 || of === undefined || judgedBy === undefined ? [] : history.runs
+    const found: Verdict[] = again > 0 || of === undefined ? [] : history.runs
       .filter((run) => run.version !== undefined && same.has(run.version) && run.ended === undefined && run.input === mark)
-      .flatMap(({ check: said }) => (said && said.by === judge && said.program === judgedBy && said.ok !== undefined ? [{ ok: said.ok, score: said.score ?? 0, notes: whole(said.notes, text, mark) }] : []))
+      .flatMap(({ check: said }) => (said && thisJudges(said) && said.ok !== undefined ? [{ ok: said.ok, score: said.score ?? 0, notes: whole(said.notes, text, mark) }] : []))
       .slice(-runs);
     while (found.length < runs) {
       // (Not fixed where it fails: a fix would be another version, in the middle of what is held against each other.)
@@ -192,10 +224,15 @@ async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
       const make = async (work: string) => {
         const workspaceDir = await fresh(input, work);
         // (A run that is judged is given no way to make projects, or change them: a version under judgment is not to go to itself, whatever is said of it.)
-        const ran = await runProgram({ projectDir: dir, args: input, checkWith: judge, maxRepairAttempts: 0, making: false, ...(tried !== undefined && { version: tried }), ...(workspaceDir !== undefined && { workspaceDir }) });
-        // (The judge has seen it by now: a check is part of the run. The copy has done what it was for.)
-        if (workspaceDir !== undefined) await tools.shell(`rm -rf ${quoted(work)}`, { timeout: 600_000 });
-        return ran;
+        const went = await runProgram({ projectDir: dir, args: input, checkWith: judge, maxRepairAttempts: 0, making: false, ...(tried !== undefined && { version: tried }), ...(workspaceDir !== undefined && { workspaceDir }) })
+          .then((ran) => ({ ran }), (err: unknown) => ({ err }));
+        // (The judge has seen it by now: a check is part of the run. The copy has done what it was for — also where the
+        // run could not be had at all: it is put away before that is said, for to say it is this program's end.)
+        if (workspaceDir !== undefined) await tools.shell(`rm -rf ${quoted(work)}`, { timeout: 600_000 }).catch(() => {});
+        // (A run that could not so much as be begun — an input that does not fit what the project says it takes — is
+        // no run that failed, and nothing this program got wrong: the round ends, saying so.)
+        if ("err" in went) return ctx.fail(`A run of ${project} could not be begun, started with ${JSON.stringify(input)}: ${(went.err as Error).message}`);
+        return went.ran;
       };
       let ran = await make(work);
       if (ran.status !== "done") {
@@ -240,8 +277,7 @@ async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
  */
 async function writtenBefore(was: Tally): Promise<{ tried: string[]; notJudged: string[] }> {
   const history = await readHistory(dir, { runs: 500 });
-  const judging = await readHistory(judge, { runs: 0 });
-  const judgedBy = judging.versions.find((version) => version.version === judging.current)?.sha256;
+  const thisJudges = await theJudgeNow();
   const text = history.versions.find((version) => version.version === history.current)?.sha256;
   const tried: string[] = [], notJudged: string[] = [];
   if (text === undefined) return { tried, notJudged };
@@ -259,7 +295,7 @@ async function writtenBefore(was: Tally): Promise<{ tried: string[]; notJudged: 
     const runsOf = (mark: string) => history.runs.filter((run) => run.version !== undefined && its.has(run.version) && run.ended === undefined && run.input === mark);
     // (The runs it was judged by: one that failed was made again, and is none of them.)
     const verdictsOf = (mark: string): Verdict[] => runsOf(mark)
-      .flatMap((run) => (run.status === "done" && run.check && run.check.by === judge && run.check.program === judgedBy && run.check.ok !== undefined ? [{ ok: run.check.ok, score: run.check.score ?? 0 }] : []));
+      .flatMap((run) => (run.status === "done" && run.check && thisJudges(run.check) && run.check.ok !== undefined ? [{ ok: run.check.ok, score: run.check.score ?? 0 }] : []));
     const failed = marks.findIndex((mark) => { const last = runsOf(mark).at(-1); return last !== undefined && last.status !== "done"; });
     if (failed >= 0) {
       const last = runsOf(marks[failed]).at(-1)!;
@@ -385,10 +421,11 @@ async function round(): Promise<Record<string, unknown>> {
       : !(is.score > was.score + margin) ? `Version ${from} stays: ${scores}, not higher${more}.`
       : `Version ${from} stays: ${isAll.ok} of ${isAll.of} runs of version ${to}, all inputs counted, were found good where ${wasAll.ok} of ${wasAll.of} were — a smaller part, input by input (${Number(partGood(after).toFixed(2))} where it was ${Number(wasGood.toFixed(2))}), whatever its score.`;
   } else {
-    const counts = `${is.ok} of ${is.of} runs${kept ? "" : ` of version ${to}`} were found good ${is.ok === was.ok ? "as" : "where"} ${was.ok} of ${was.of} were`;
-    const scores = is.ok === was.ok || kept ? `, at a mean score of ${is.score} where it was ${was.score}` : "";
+    const asOften = oftener(is, was) === 0;
+    const counts = `${is.ok} of ${is.of} runs${kept ? "" : ` of version ${to}`} were found good ${asOften ? "as" : "where"} ${was.ok} of ${was.of} were`;
+    const scores = asOften || kept ? `, at a mean score of ${is.score} where it was ${was.score}` : "";
     why = kept ? `Version ${to} is kept: ${counts}${scores}.`
-      : `Version ${from} stays: ${counts}${is.ok === was.ok ? `${scores} — ${margin > 0 ? `not better by more than ${margin}` : "no better"}, and the one before is the one that is known` : ""}.`;
+      : `Version ${from} stays: ${counts}${asOften ? `${scores} — ${margin > 0 ? `not better by more than ${margin}` : "no better"}, and the one before is the one that is known` : ""}.`;
   }
   if (remade > 0) why += ` ${remade} run${remade === 1 ? "" : "s"} failed and ${remade === 1 ? "was" : "were"} made again: what came of ${remade === 1 ? "it" : "them"} then is what is counted.`;
   if (confirmed > 0) why += kept ? ` The runs that decide were made again to be sure of it: ${confirmed} more, counted here.` : ` It had passed by its first runs; with the ${confirmed} made again, it does not.`;

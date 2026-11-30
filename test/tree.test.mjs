@@ -2971,3 +2971,27 @@ test("two readings tell apart what has one number only by a birth that is later,
   assert.equal(readings({ ".": dir("1:1", 0n, 20n), "f": file(N, 0n, 10n) }, { ".": dir("1:1", 0n, 90n), "g": file(N, 0n, 80n) }).after.get("g").id, N);
 });
 
+test("where a name the run spelled otherwise is left as it was, what the run did elsewhere arrives all the same: a file it made a directory of, and what it put further in", (t) => {
+  const make = (dir) => {
+    writeFileSync(join(dir, "notes.txt"), "PRECIOUS");
+    writeFileSync(join(dir, "x"), "a file, at first");
+    writeFileSync(join(dir, "other.txt"), "as it was");
+  };
+  const run = (dir) => {
+    renameSync(join(dir, "notes.txt"), join(dir, "Notes.txt"));
+    rmSync(join(dir, "x")); mkdirSync(join(dir, "x", "sub"), { recursive: true }); writeFileSync(join(dir, "x", "sub", "y"), "new");
+    writeFileSync(join(dir, "other.txt"), "by the run");
+  };
+  const real = scratch(t), copy = scratch(t);
+  make(real);
+  const oneName = existsSync(join(real, "NOTES.TXT"));
+  const held = copyTree(real, copy);
+  const before = readTree(copy);
+  run(copy);
+  const unmerged = mergeTree(copy, real, before, held);
+  // (Only the name spelled otherwise is told of — where the file system takes the two for one; nothing, where it does not.)
+  assert.deepEqual(unmerged.map((it) => `${it.path}: ${it.why}`).filter((line) => !/^[Nn]otes\.txt: /.test(line)), []);
+  assert.equal(unmerged.length, oneName ? 2 : 0);
+  const now = describe(real);
+  assert.deepEqual([now["x/sub/y"], now["other.txt"]], ['file 644 "new"', 'file 644 "by the run"']);
+});

@@ -44,6 +44,7 @@ const given = ctx.input.args as { result?: unknown; args?: unknown; workspace?: 
 const handed = isObject(given.result) ? given.result : {};
 const started = isObject(given.args) ? given.args : {};
 const seconds = Number(given.seconds ?? 60);
+if (!(seconds > 0) || !Number.isFinite(seconds)) await ctx.fail('"seconds", among this project\'s own arguments, is how long a run of what was written may take: more than 0.');
 
 /** A list a case says, held to what it is a list of — or the run failed with that, in these words: there is then no verdict. */
 async function listed<T>(name: string, fits: (one: unknown) => boolean): Promise<T[]> {
@@ -104,16 +105,23 @@ async function verdict(): Promise<Verdict> {
   // The runs, in order, of what was handed over. (Each is a run like any, of the copy as a project — not fixed where
   // it fails: a fix would be another program than the one that is judged. This checker has no way to make projects,
   // and neither have they.)
-  await workspace.write(`${at}/program.ts`, program);
+  // (What cannot be put there — the writer left a directory where the program is, or a link that leads out of where it
+  // worked — is found wanting for that, as what cannot be begun is: it is the writer's work that is so.)
+  const unput = await workspace.write(`${at}/program.ts`, program).then(() => undefined, (err: unknown) => inALine(String((err as Error)?.message ?? err)));
+  if (unput !== undefined) return { ok: false, score: 0, notes: `What was handed over could not be put where the program is, to be tried: ${unput}.` };
   const wanting: string[] = [];
   for (const one of expect) {
     const startedWith = `started with ${JSON.stringify(one.args ?? {})}`;
-    const ran = await runProgram({ projectDir: tried, args: one.args ?? {}, maxRepairAttempts: 0, timeout: seconds * 1000 });
+    // (What cannot so much as be begun — it says it takes what the case does not give it — is found wanting, as what fails is.)
+    const ran = await runProgram({ projectDir: tried, args: one.args ?? {}, maxRepairAttempts: 0, timeout: seconds * 1000 }).catch((err: unknown) => ({ unbegun: inALine(String((err as Error)?.message ?? err)) }));
+    if ("unbegun" in ran) { wanting.push(`${startedWith} it could not be begun: ${ran.unbegun}`); continue; }
     if (ran.status !== "done") { wanting.push(`${startedWith} it ${ran.status === "failed" ? "failed" : "did not end its work"}: ${inALine(ran.reason)}`); continue; }
     const gave = isObject(ran.result) ? ran.result : {}, shown = JSON.stringify(ran.result ?? null);
     const other = Object.entries(one.result ?? {}).find(([field, value]) => !asSaid(gave[field], value));
     if (other) { wanting.push(`${startedWith} it gave ${shown}, where ${JSON.stringify(other[0])} was to be ${JSON.stringify(other[1])}`); continue; }
-    if (one.shape) {
+    // (What is no object is of no shape — whatever the shape lets be absent: it is not held as an empty one.)
+    if (one.shape && !isObject(ran.result)) wanting.push(`${startedWith} it gave ${shown}, which is no object, and so of no shape: it was to be of ${JSON.stringify(one.shape)}`);
+    else if (one.shape) {
       try { heldTo(one.shape, gave); } catch (err) { wanting.push(`${startedWith} it gave ${shown}, which is not of the shape ${JSON.stringify(one.shape)}: ${(err as Error).message}`); }
     }
   }

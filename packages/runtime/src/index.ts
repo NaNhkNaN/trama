@@ -30,7 +30,7 @@ import { createWorkspace as workspaceHere, ensureWorkspaceDir } from "./workspac
 import { notInARun, parentBridge, remoteWorkspace, withOptions, type Bridge } from "./bridge-client.js";
 export { notInARun, withinARun } from "./bridge-client.js";
 import { guardPath, identityOf, realRootOf, sameProjectAs } from "./path-guard.js";
-import { printJournals } from "./journal-view.js";
+import { printJournals, whoChecked } from "./journal-view.js";
 import { openJournal } from "./journal.js";
 import { messageOf } from "./errors.js";
 
@@ -40,7 +40,8 @@ import { heldNow, readHistory as historyHere, textIsOf, textOfVersion } from "./
 import { isDeepStrictEqual } from "util";
 import { contractOf, fitted, heldIn, markOfHeld, describeProject as describeHere, describeProjects as describeAllHere, type Held } from "./contract.js";
 import type { ProjectMeta } from "./meta.js";
-import { isJsonObject } from "./serializable.js";
+import { describeJson, isJsonObject } from "./serializable.js";
+import { claimWaitedFor } from "./claim.js";
 import type { ProjectDescription } from "./contract.js";
 export type { ProjectDescription } from "./contract.js";
 export type { Budget, Check, ProgramResult, RunOptions, ReplayOptions, ReplayResult, ReplayAllResult } from "./runner-types.js";
@@ -226,7 +227,8 @@ export async function readHistory(projectDir: string, options: { runs?: number }
 export async function describeProject(name: string): Promise<ProjectDescription> {
   const bridge = parentBridge();
   if (!bridge) return describeHere(name);
-  return bridge.call("/project/describe", { name: namesAPath(name) ? resolve(name) : name });
+  // (A path is read where the program is — one that begins at the user's home too: the runner is told where it leads.)
+  return bridge.call("/project/describe", { name: resolvedNamed(name) });
 }
 
 /** The user's projects, by name, and what each says of itself (see `describeProject`): for a program that is to choose among them. */
@@ -285,7 +287,8 @@ function rollbackHere(name: string, version: number, asked: Asked = {}): RolledB
  */
 export async function showHistory(name: string, options: { runs?: boolean } = {}): Promise<void> {
   const projectDir = resolveProject(name);
-  const { versions, runs, current } = historyHere(projectDir);
+  // (Asked as a program asks for it — of its runner, where this is in a run: shown one way or as JSON, what was read is on the run's record.)
+  const { versions, runs, current } = await readHistory(projectDir);
   if (versions.length === 0 && runs.length === 0) {
     console.log(`No version of ${name} is on record: its program has not been made by trama, or run, since history was kept.`);
     return;
@@ -306,9 +309,9 @@ export async function showHistory(name: string, options: { runs?: boolean } = {}
     const asked = of.filter((run) => run.used?.calls > 0);
     console.log(`    ${count(of.length, "run")}: ${ended.map(([status, n]) => `${n} ${status}`).join(", ")}; ${seconds(mean(of.map((run) => run.ms ?? 0)))} on the mean`
       + (asked.length > 0 ? `, ${Math.round(mean(of.map((run) => run.used?.tokens ?? 0)))} tokens and $${mean(of.map((run) => run.used?.cost ?? 0)).toFixed(4)} a run` : ""));
-    // A verdict is its checker's: those of one checker — the same project, the same program — are said together, and never with another's.
+    // A verdict is its checker's: those of one checker — the same project, the same program, started with the same of its own — are said together, and never with another's.
     const checkers = new Map<string, NonNullable<(typeof runs)[number]["check"]>[]>();
-    for (const { check } of of) if (check) checkers.set(`${check.by} (program ${check.program?.slice(0, 8) ?? "missing"})`, [...(checkers.get(`${check.by} (program ${check.program?.slice(0, 8) ?? "missing"})`) ?? []), check]);
+    for (const { check } of of) if (check) checkers.set(whoChecked(check), [...(checkers.get(whoChecked(check)) ?? []), check]);
     for (const [who, checks] of checkers) {
       const made = checks.filter((check) => check.error === undefined), scores = made.flatMap((check) => (check.score !== undefined ? [check.score] : []));
       console.log(`    checked by ${who}: ${made.filter((check) => check.ok).length} of ${made.length} ok`
@@ -432,7 +435,13 @@ function saidFor(
   options?: { description?: string; parameters?: Record<string, unknown>; returns?: unknown },
 ): { meta: ProjectMeta; says?: { text: string; held: Held } } {
   const given = Object.fromEntries(CONTRACT.flatMap((field) => (options?.[field] === undefined || options[field] === null ? [] : [[field, options[field]]])));
-  if (!CONTRACT.some((field) => field in given && !isDeepStrictEqual(given[field], (meta as unknown as Record<string, unknown>)[field]))) return { meta };
+  if (!CONTRACT.some((field) => field in given && !isDeepStrictEqual(given[field], (meta as unknown as Record<string, unknown>)[field]))) {
+    // (As the project says already: held all the same. One that requires what it has no argument of its own for — a
+    // loop that is told its project at every run — cannot be validated, and that is said now, with what to do about
+    // it: not once somebody has been asked to write for it.)
+    fitsItsOwn(projectDir, meta);
+    return { meta };
+  }
   const next = { ...meta, ...given } as ProjectMeta;
   contractOf(projectDir, next, `What ${JSON.stringify(name)} is to take and give cannot be read`);
   fitsItsOwn(projectDir, next);
@@ -444,7 +453,9 @@ function fitsItsOwn(projectDir: string, meta: ProjectMeta): void {
   try {
     fitted(projectDir, undefined, meta);
   } catch (err) {
-    throw new Error(`${messageOf(err)}\n${VALIDATED_WITH}`);
+    // (That is said of arguments that do not fit. A meta.json that cannot be read at all says so of itself.)
+    const why = messageOf(err);
+    throw new Error(why.startsWith("The arguments do not fit") ? `${why}\n${VALIDATED_WITH}` : why);
   }
 }
 
@@ -478,14 +489,37 @@ export function setForProject(name: string, key: string, text?: string): void {
   // checker's, when it checks: set from inside a run, it would be the run's way round what is out of its reach.)
   notInARun("what is set of a project (trama config --project)");
   const projectDir = resolveProject(name);
+  // (Read, changed and written by one at a time, as the configuration is — see `setConfig`: of two that set an
+  // argument each at the same moment, one was lost. The claim is where the project's other claims are.)
+  // (Held first, with nothing made: what is refused leaves nothing in the project — not the place its claims are in.)
+  saidWith(projectDir, name, key, text);
+  mkdirSync(guardPath(projectDir, "history"), { recursive: true });
+  const done = claimWaitedFor(guardPath(projectDir, join("history", ".set")), 2_000);
+  if (!done) throw new Error(`Something of ${name} is being set by another trama: nothing was set.`);
+  try {
+    putInProject(projectDir, "meta.json", saidWith(projectDir, name, key, text));
+  } finally {
+    done();
+  }
+}
+
+/** A project's meta.json as it is to be with one thing of it set, or taken out: held to what such a thing is, and written by whoever asks. */
+function saidWith(projectDir: string, name: string, key: string, text?: string): string {
   const meta = readProjectMeta(projectDir) as ProjectMeta & Record<string, unknown>;
   const [top, arg, ...more] = key.split(".");
   let next: ProjectMeta & Record<string, unknown>;
   if (top === "args" && arg !== undefined && arg !== "" && more.length === 0) {
     const args = { ...(meta.input.args ?? {}) };
-    if (text === undefined) delete args[arg]; else args[arg] = text;
+    // (Defined, and not assigned: an argument named "__proto__" is a name like any — assigned, it would be nothing, and said to be set.)
+    if (text === undefined) delete args[arg]; else Object.defineProperty(args, arg, { value: text, enumerable: true, writable: true, configurable: true });
     next = { ...meta, input: { ...meta.input, args } };
-    const held = fitted(projectDir, undefined, next);
+    // Held to what the project takes — what is no number where a number is taken is refused — and not to the project's
+    // having all it requires: its own arguments are what a run of it has where the run gives none, they are set one
+    // at a time, and what is missing still a run may give. (So every one of them may be absent, for this.)
+    const each = isJsonObject(next.parameters)
+      ? { ...next, parameters: Object.fromEntries(Object.entries(next.parameters).map(([field, shape]) => [field.endsWith("?") ? field : `${field}?`, shape])) }
+      : next;
+    const held = fitted(projectDir, undefined, each);
     if (text !== undefined && held.leftOut.includes(arg)) {
       const takes = Object.keys(isJsonObject(meta.parameters) ? meta.parameters : {}).map((each) => each.replace(/\?$/, ""));
       throw new Error(`${name} does not take ${JSON.stringify(arg)}: it takes ${takes.join(", ") || "no arguments"}.`);
@@ -499,7 +533,7 @@ export function setForProject(name: string, key: string, text?: string): void {
   } else {
     throw new Error(`${JSON.stringify(key)} names nothing of a project's that is set here: checkWith, model, provider, and an argument of its own (args.<name>).`);
   }
-  putInProject(projectDir, "meta.json", JSON.stringify(next, null, 2));
+  return JSON.stringify(next, null, 2);
 }
 
 // --- Helpers ---
@@ -930,6 +964,8 @@ async function createHere(
   // project is not made with, is refused before anything is made, or asked of a model.
   const given = Object.fromEntries(CONTRACT.flatMap((field) => (options?.[field] === undefined || options[field] === null ? [] : [[field, options[field]]])));
   const proposes = CONTRACT.filter((field) => !(field in given));
+  // (Its own arguments are an object of them: from a caller that is held to no types, a text would be written as that, and the project be one no run can read.)
+  if (options?.args != null && !isJsonObject(options.args)) throw new Error(`The arguments a project is made with are an object of them: got ${Array.isArray(options.args) ? "an array" : `a ${describeJson(options.args)}`}.`);
   const first = { ...given, input: { prompt, args: options?.args ?? {} } } as ProjectMeta;
   contractOf(projectDir, first, `What ${JSON.stringify(name)} is to take and give cannot be read`);
   fitsItsOwn(projectDir, first);
@@ -1099,7 +1135,7 @@ export async function listProjects(): Promise<void> {
     try {
       const meta = readProjectMeta(projectDir);
       // (What it is for, where it says so: and what it was made with, where it does not.)
-      prompt = typeof meta.description === "string" ? meta.description : meta.input?.prompt ?? "";
+      prompt = typeof meta.description === "string" ? meta.description : typeof meta.input?.prompt === "string" ? meta.input.prompt : "";
       if (prompt.length > 60) prompt = prompt.slice(0, 57) + "...";
     } catch { /* no meta or symlink escape */ }
 

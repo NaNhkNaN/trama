@@ -1656,3 +1656,18 @@ test("a typed answer that is fenced, and holds fences of its own in what it says
   const agent = createAgent({ async ask() { return `${F}json\n{"n": 1}\n${F}\n\nand an example of something else:\n\n${F}\nnot json\n${F}`; } }, "/work");
   assert.deepEqual(await agent.generate({ prompt: "p", schema: { n: "number" } }), { n: 1 });
 });
+
+test("stripCodeFences: a fence with a word after it opens a block and closes none — a block left open before the program is not what the program is read as part of", async () => {
+  const { stripCodeFences } = await import("../packages/runtime/dist/agent.js");
+  assert.equal(stripCodeFences("Here is a draft:\n```ts\nconst draft = 1;\n\nActually, the right one:\n```ts\nconst right = 2;\n```\n"), "const right = 2;");
+  assert.equal(stripCodeFences("```ts\nconst draft = 1;\n```typescript\nconst right = 2;\n```\nThat is all."), "const right = 2;");
+  // (So where the draft was opened with more backticks than anything after it has: the fence with a word that follows opens the program's block — it is not what the draft is closed by.)
+  assert.equal(stripCodeFences("````ts\nconst draft = 1;\n\n```ts\nconst right = 2;\n```"), "const right = 2;");
+  assert.equal(stripCodeFences("````ts\nexport default 1;\n```"), "export default 1;");
+  // (And a block opened with more backticks than it is closed with is not ended by a fence of the program's own, in a comment: by the first that stands in none.)
+  assert.equal(stripCodeFences("````ts\n/*\n```\nan example\n```\n*/\nexport default 1;\n```"), "/*\n```\nan example\n```\n*/\nexport default 1;");
+  assert.equal(stripCodeFences("````ts\n/*\n```ts\nan example\n```\n*/\nexport default 1;\n```\nThat is all."), "/*\n```ts\nan example\n```\n*/\nexport default 1;");
+  // (A fence with nothing after it opens and closes, as it did; and a program's own fences, in a comment, are the program's.)
+  assert.equal(stripCodeFences("First:\n```\nconst a = 1;\n```\nThen:\n```\nconst b = 2;\n```"), "const b = 2;");
+  assert.equal(stripCodeFences("```ts\n/*\n```ts\nan example\n```\n*/\nconst kept = 1;\n```"), "/*\n```ts\nan example\n```\n*/\nconst kept = 1;");
+});

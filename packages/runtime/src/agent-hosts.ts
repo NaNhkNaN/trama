@@ -13,7 +13,7 @@
 
 import { fork, type ChildProcess } from "child_process";
 import { fileURLToPath } from "url";
-import { onAbort, throwIfAborted } from "./abort.js";
+import { onAbort, rejectOnAbort, throwIfAborted } from "./abort.js";
 import { CutOff, addReply, atLeast, nothingYet, type AgentCall, type AgentUsage, type ToolAnswer } from "./agent-backend.js";
 import { createModelRelay, relayClient, relayServer, type ModelRelay } from "./model-relay.js";
 import type { FromHost, SentCall, ToHost } from "./agent-host.js";
@@ -146,7 +146,10 @@ export function createAgentHosts(env?: Record<string, string>): AgentHosts {
     requireWatchdog();
     let child: ChildProcess;
     try {
-      child = fork(HOST, [], { detached: true, stdio: ["ignore", "inherit", "inherit", "ipc"], execArgv: [], ...(env && { env: { ...process.env, ...env } }) });
+      // (With this process's variables and the run's over them — but for what tells a process of a runner, which
+      // is nothing a host is to go by, nor the commands its agents run: those are told by the call they are of.)
+      const { TRAMA_PORT: _port, TRAMA_INIT: _init, TRAMA_RUNNER: _runner, ...own } = process.env;
+      child = fork(HOST, [], { detached: true, stdio: ["ignore", "inherit", "inherit", "ipc"], execArgv: [], env: { ...own, ...env } });
     } catch (err) {
       // (What the system refuses at once — more variables than a process can be handed — is said as what is found out later is.)
       throw new Error(`The agent's process could not be started: ${messageOf(err)}`);
@@ -240,7 +243,8 @@ export function createAgentHosts(env?: Record<string, string>): AgentHosts {
         free.push(host);
       };
       try {
-        await host.ready;
+        // (Given up with the call: a process that never comes to be there is not waited for — and is ended, below.)
+        await rejectOnAbort(host.ready, call.signal);
         return await new Promise<string>((resolve, reject) => {
           let giveUp: NodeJS.Timeout | undefined, offAbort = () => {}, isOver = false;
           // What the call last said it had used, and whether it has said what it used in the end.

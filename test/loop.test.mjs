@@ -404,6 +404,9 @@ test("the loop stops without deciding where there is nothing to decide by — no
     [{ heldBack: [1] }, /"heldBack" is to be a list of arguments/],
     [{ runs: 0 }, /"runs" is how many runs of each input: 1 or more\./],
     [{ runs: 1.5 }, /"runs" is how many runs of each input: 1 or more\./],
+    // (A name that is no project's is said so by the loop, as how its round ended: it is no fault of its program, to be fixed.)
+    [{ project: "no-such-project" }, /^"project" names no project among yours: Project "no-such-project" not found/],
+    [{ check: "no-such-judge" }, /^"check" names no project among yours: Project "no-such-judge" not found/],
   ]) {
     const { result: refused } = await never.round({ inputs: [A], ...args });
     assert.equal(refused.status, "failed", JSON.stringify(args));
@@ -446,6 +449,37 @@ test("a verdict on record is taken where it is this judge's, as the judge is now
     [[1, false, true], [1, true, false], [1, true, false], [1, true, true], [1, true, false], [2, true, true], [2, true, false]]);
 });
 
+test("a verdict on record is this judge's while the judge is started with the same of its own: one from before its own arguments were changed — its program the same — is not taken", async (t) => {
+  // A judge that is lenient where its own arguments say so (as a judge by a command is told its command there).
+  const BY_ITS_OWN = JUDGE.replace('existsSync("lenient.txt") ||', "(ctx.input.args as any).lenient === true ||");
+  assert.notEqual(BY_ITS_OWN, JUDGE);
+  const it = loopOver(t, SAYS([]), [SAYS(["a"])], BY_ITS_OWN);
+  const meta = join(it.at("judge"), "meta.json"), said = readJson(meta);
+  const started = (args) => writeJson(meta, { ...said, input: { ...said.input, args } });
+  // a was found good — by the judge while it was lenient. Its program is on record, and is the one it is.
+  started({ lenient: true });
+  const before = await withEnv({ HOME: it.fakeHome }, () => quietly(() => runProgram({ projectDir: it.words, args: A, checkWith: it.at("judge"), timeout: 30_000 })));
+  assert.equal(before.result.check.ok, true);
+  // It is lenient no more: that verdict is not this judge's word. The input is run, found wanting, and what is written for it is kept.
+  started({});
+  const { result: ran } = await it.round({ inputs: [A] });
+  assert.deepEqual([ran.result.before, ran.result.after, ran.result.kept], [{ ok: 0, of: 1, score: 0 }, { ok: 1, of: 1, score: 1 }, true]);
+  assert.deepEqual(it.lines().map((line) => [line.version, line.check.ok, line.check.with === before.result.check.with]), [[1, true, true], [1, false, false], [2, true, false]]);
+  // (And one that is this judge's, started with the same, is taken: a round after pays for no run of the program as it is.)
+  const { result: next } = await it.round({ inputs: [A] });
+  assert.deepEqual([next.result.before, it.lines().length], [{ ok: 1, of: 1, score: 1 }, 3]);
+});
+
+test("a judge whose meta.json says of itself what cannot be read makes no check, and the round says so: the loop does not die of asking what the judge is started with", async (t) => {
+  const it = loopOver(t, SAYS([]), []);
+  writeJson(join(it.at("judge"), "meta.json"), { input: { prompt: "the judge", args: "of no kind" } });
+  const { result: ran } = await it.round({ inputs: [A] });
+  assert.equal(ran.status, "done", ran.reason);
+  assert.equal(ran.result.kept, false);
+  assert.match(ran.result.why, /^Nothing was changed: a check could not be made — [^]*Malformed meta\.json in [^]*"input"\."args" is a string/);
+  assert.equal(journalsOf(it.at("improve")).at(-1).findLast((record) => record.kind === "exit").stderr, "");
+});
+
 // --- a harness over tasks: a project whose runs work in a workspace, each in a fresh copy of what it is to work on ---
 
 test("a run that worked in a workspace is checked with it: the checker is handed where the work is, beside the copy of the project it has for its own workspace", async (t) => {
@@ -483,19 +517,24 @@ await workspace.write("in.txt", "used up");
 await ctx.done({ task: (ctx.input.args as any).task });
 `;
   const JUDGES = `import { ctx } from "@trama-dev/runtime";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 const { args, workspace } = ctx.input.args as any;
 const out = readFileSync(join(workspace, "out.txt"), "utf-8"), wanted = ({ a: "ALPHA", b: "BETA" } as any)[args.task];
-await ctx.done({ ok: out === wanted, score: out === wanted ? 1 : 0, notes: out === wanted ? "as it should be" : "out.txt is to be " + wanted + ", and is " + out });
+// (Where a run worked is a fresh copy: nothing is there that something before it left.)
+if (existsSync(join(workspace, "stale.txt"))) await ctx.done({ ok: false, score: 0, notes: "the run worked where something was left from before: stale.txt" });
+else await ctx.done({ ok: out === wanted, score: out === wanted ? 1 : 0, notes: out === wanted ? "as it should be" : "out.txt is to be " + wanted + ", and is " + out });
 `;
   const { fakeHome, at } = homeWith(t, { worker: { program: DOES(false), args: { task: "a" } }, judge: { program: JUDGES }, improve: { program: LOOP } });
   const tasks = makeTempDir("trama-loop-tasks-");
   t.after(() => cleanupTempDir(tasks));
   for (const [task, text] of [["a", "alpha"], ["b", "beta"]]) {
-    mkdirSync(join(tasks, task, "deep"), { recursive: true });
-    writeFileSync(join(tasks, task, "in.txt"), text);
-    writeFileSync(join(tasks, task, "deep", "kept.txt"), "with the rest");
+    // (One of them is there by a link to where it is: what a run works on is a copy of what the link leads to — not the link, which would be the thing itself.)
+    const dir = task === "b" ? join(tasks, "where-b-is") : join(tasks, task);
+    mkdirSync(join(dir, "deep"), { recursive: true });
+    writeFileSync(join(dir, "in.txt"), text);
+    writeFileSync(join(dir, "deep", "kept.txt"), "with the rest");
+    if (task === "b") (await import("node:fs")).symlinkSync(dir, join(tasks, "b"));
   }
   const prompts = [];
   const original = llm.ask;
@@ -541,15 +580,47 @@ await ctx.done({ task: (ctx.input.args as any).task });
   assert.deepEqual([replay.same, replay.sameEnd, replay.left ?? null, linesOf(at("worker")).length], [true, true, null, 8]);
 
   // What cannot be copied from is said, and so is a place that an input has no word for.
-  for (const [from, why] of [[join(tasks, "nowhere", "{task}"), /A fresh copy of .*nowhere\/a could not be made/], [join(tasks, "{name}"), /"from" has \{name\}, and an input has no such argument to put there\./]]) {
+  // (And an argument that is an empty text is no word for a place: put there, the copy would be of all the tasks at once.)
+  for (const [from, why, more = {}] of [[join(tasks, "nowhere", "{task}"), /A fresh copy of .*nowhere\/a could not be made/], [join(tasks, "{name}"), /"from" has \{name\}, and an input has no such argument to put there\./],
+    [join(tasks, "{task}"), /"from" has \{task\}, and an input has no such argument to put there\./, { inputs: [{ task: "" }] }]]) {
     writeFileSync(join(at("worker"), "program.ts"), DOES(false)); // (another program: nothing of it is on record)
-    const { result: refused } = await round({ from });
+    const { result: refused } = await round({ from, ...more });
     assert.equal(refused.status, "failed", from);
     assert.match(refused.reason, why);
   }
 });
 
 // --- a version found the better by what a run uses, with the work held good ---
+
+test("a copy made for a run is not left where the run could not so much as be begun, nor where it could not be made whole: the round ends in words, and nothing of it is in work/", { skip: process.getuid?.() === 0 }, async (t) => {
+  const { chmodSync } = await import("node:fs");
+  const TAKES = `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ task: (ctx.input.args as any).task });\n`;
+  const { fakeHome, at } = homeWith(t, { worker: { program: TAKES, args: { task: "a" }, more: { parameters: { task: "string", "n?": "number" } } }, judge: { program: JUDGE }, improve: { program: LOOP, more: LOOP_SAYS } });
+  const tasks = makeTempDir("trama-loop-tasks-");
+  t.after(() => cleanupTempDir(tasks));
+  for (const task of ["a", "b"]) { mkdirSync(join(tasks, task)); writeFileSync(join(tasks, task, "in.txt"), task); writeFileSync(join(tasks, task, "more.txt"), task); }
+  const original = llm.ask;
+  llm.ask = async () => assert.fail("no model is to be asked");
+  t.after(() => { llm.ask = original; });
+  const round = (inputs) => withEnv({ HOME: fakeHome }, () => quietly(() =>
+    runProgram({ projectDir: at("improve"), args: { project: "worker", check: "judge", from: join(tasks, "{task}"), inputs }, label: "improve", timeout: 60_000 })));
+  const left = () => (existsSync(join(at("improve"), "work")) ? readdirSync(join(at("improve"), "work")) : []);
+  // The copy is made, and the run cannot be begun — "n" is to be a number: the round ends saying so, having put the copy away.
+  const unbegun = await round([{ task: "a", n: "many" }]);
+  assert.equal(unbegun.result.status, "failed");
+  assert.match(unbegun.result.reason, /^A run of worker could not be begun, started with \{"task":"a","n":"many"\}: /);
+  assert.deepEqual(left(), []);
+  // A copy that cannot be made whole — a file of what it is made from is not to be read: what there is of it is not left.
+  chmodSync(join(tasks, "b", "more.txt"), 0o000);
+  try {
+    const unmade = await round([{ task: "b" }]);
+    assert.equal(unmade.result.status, "failed");
+    assert.match(unmade.result.reason, /^A fresh copy of .*\/b could not be made: /);
+    assert.deepEqual(left(), []);
+  } finally {
+    chmodSync(join(tasks, "b", "more.txt"), 0o644);
+  }
+});
 
 test("a checker is handed what the run had used when its check began: the runner's own count, and nothing of what the check itself uses", async (t) => {
   const took = (tokens) => ({ model: "p/m", input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, cost: tokens / 1000 });
@@ -619,6 +690,57 @@ test("by=score: a version is kept where its mean score is higher by more than th
   const tied = loopOver(t, SPENDS({ "*": 10 }), [SPENDS({ "*": 9.5 })], WEIGHS);
   assert.equal((await tied.round({ inputs: [A, B], ask: "Use less.", margin: 0.1 })).result.result.why,
     "Version 1 stays: 2 of 2 runs of version 2 were found good as 2 of 2 were, at a mean score of 2.3539 where it was 2.3026 — not better by more than 0.1, and the one before is the one that is known.");
+});
+
+test("a run that cannot so much as be begun — an input does not fit what the project says it takes — ends the round, in the loop's words: its program has not failed, and is not what is to be fixed", async (t) => {
+  const { fakeHome, at } = homeWith(t, { words: { program: ONE, args: { word: "a" }, more: { parameters: { word: "string" } } }, judge: { program: JUDGE }, improve: { program: LOOP, more: LOOP_SAYS } });
+  const original = llm.ask;
+  llm.ask = async () => assert.fail("no model is to be asked");
+  t.after(() => { llm.ask = original; });
+  const went = await withEnv({ HOME: fakeHome }, () => quietly(() => runProgram({ projectDir: at("improve"), args: { project: "words", check: "judge", inputs: [{ word: 5 }] }, label: "improve", timeout: 60_000 })));
+  assert.equal(went.result.status, "failed");
+  assert.match(went.result.reason, /^A run of words could not be begun, started with \{"word":5\}: .*do not fit/);
+  assert.equal(journalsOf(at("improve")).at(-1).findLast((record) => record.kind === "exit").stderr, "");
+});
+
+/** One that is right in the runs of it that are named — its first, its second… — and wrong in every other: what a few runs say of it, the next do not. */
+const RIGHT_IN = (runs, cost = 10) => `import { ctx } from "@trama-dev/runtime";
+const state = ctx.state as { ran?: number };
+state.ran = (state.ran ?? 0) + 1;
+await ctx.done({ cost: ${cost}, right: ${JSON.stringify(runs)}.includes(state.ran) });
+`;
+
+test("confirm, by how often a version is found good: the runs made again are counted as runs — a version is the better by the part of its runs that were good, not by how many of them were, of however many", async (t) => {
+  // The program as it is: right on two inputs of four. A version right in three of its first four runs passes by those —
+  // and is wrong in every run made again: three of eight, where two of four were. More runs found good, and a smaller part of them.
+  const HALF_RIGHT = SPENDS({ "*": 10 }, ["c", "d"]);
+  const faded = loopOver(t, HALF_RIGHT, [RIGHT_IN([1, 2, 3])], WEIGHS);
+  const { result: back, messages } = await faded.round({ inputs: [A, B, C, D], ask: "Be right.", confirm: 1 });
+  assert.deepEqual(back.result, {
+    kept: false, from: 1, to: 2, before: { ok: 2, of: 4, score: 2.3026 }, after: { ok: 3, of: 8, score: 2.3026 }, confirmed: 4,
+    why: "Version 1 stays: 3 of 8 runs of version 2 were found good where 2 of 4 were. It had passed by its first runs; with the 4 made again, it does not.",
+  }, messages.join("\n"));
+  assert.equal(faded.program(), HALF_RIGHT);
+  // (Without the runs made again it is kept, for its four runs: that is what they are made for.)
+  const unconfirmed = loopOver(t, HALF_RIGHT, [RIGHT_IN([1, 2, 3])], WEIGHS);
+  assert.equal((await unconfirmed.round({ inputs: [A, B, C, D], ask: "Be right." })).result.result.kept, true);
+
+  // As often good at first, and passing by its score: one run found good of the four made again is no more often good — it is less.
+  const lucky = loopOver(t, HALF_RIGHT, [RIGHT_IN([1, 2, 5], 5)], WEIGHS);
+  const { result: once } = await lucky.round({ inputs: [A, B, C, D], ask: "Use less.", confirm: 1 });
+  assert.deepEqual([once.result.kept, once.result.after, once.result.why],
+    [false, { ok: 3, of: 8, score: 2.9957 }, "Version 1 stays: 3 of 8 runs of version 2 were found good where 2 of 4 were. It had passed by its first runs; with the 4 made again, it does not."]);
+  // And as often good by all of them — the same part, of twice the runs — it is held by its score, as a tie is.
+  const even = loopOver(t, HALF_RIGHT, [RIGHT_IN([1, 2, 5, 6], 5)], WEIGHS);
+  const { result: tied } = await even.round({ inputs: [A, B, C, D], ask: "Use less.", confirm: 1 });
+  assert.deepEqual([tied.result.kept, tied.result.after, tied.result.why],
+    [true, { ok: 4, of: 8, score: 2.9957 }, "Version 2 is kept: 4 of 8 runs were found good as 2 of 4 were, at a mean score of 2.9957 where it was 2.3026. The runs that decide were made again to be sure of it: 4 more, counted here."]);
+
+  // One that is what it looked is kept by all its runs.
+  const steady = loopOver(t, HALF_RIGHT, [SPENDS({ "*": 10 })], WEIGHS);
+  const { result: kept } = await steady.round({ inputs: [A, B, C, D], ask: "Be right.", confirm: 1 });
+  assert.deepEqual([kept.result.kept, kept.result.after, kept.result.why],
+    [true, { ok: 8, of: 8, score: 2.3026 }, "Version 2 is kept: 8 of 8 runs were found good where 2 of 4 were, at a mean score of 2.3026 where it was 2.3026. The runs that decide were made again to be sure of it: 4 more, counted here."]);
 });
 
 test("confirm: a version that passes is not kept for the runs that chose it alone — the runs that decide are made again, and it is kept where it passes with those too", async (t) => {

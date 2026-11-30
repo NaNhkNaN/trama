@@ -1207,3 +1207,44 @@ test("journals are in the order they were opened in, by their names: one opened 
   const last = Date.parse(JSON.parse(readFileSync(join(projectDir, "logs", "journal", `${opened.at(-1)}.jsonl`), "utf-8").split("\n")[0]).started);
   assert.ok(last - first < 5_000, String(last - first));
 });
+
+test("a record keeps a field named __proto__ as any other; a first request to a model keeps what is small of it where its messages are too many; and what was written beside a request that was cut is known not to be whole", async (t) => {
+  const { openJournal, readJournalRecords } = await import("../packages/runtime/dist/journal.js");
+  const { requestsNotWhole } = await import("../packages/runtime/dist/journal-view.js");
+  const projectDir = makeTempDir("trama-journal-");
+  t.after(() => cleanupTempDir(projectDir));
+  const journal = openJournal(projectDir, 5, { purpose: "test" });
+  journal.note("odd", JSON.parse('{"a":{"__proto__":{"x":1},"b":2}}'));
+  // A conversation too long for one record: eight messages of 200,000 characters.
+  const long = Array.from({ length: 8 }, (_, n) => ({ role: "user", content: String(n).repeat(200_000) }));
+  const said = { system: "be brief", tools: [{ name: "look" }] };
+  journal.call("/agent/complete", { messages: long, ...said }).end({ ok: true, result: null });
+  journal.call("/agent/complete", { messages: [...long, { role: "user", content: "more" }], ...said }).end({ ok: true, result: null });
+  journal.call("/agent/complete", { messages: [...long, { role: "user", content: "more" }, { role: "user", content: "and more" }], ...said }).end({ ok: true, result: null });
+  // (One that shares nothing with those is whole, whatever they were.)
+  journal.call("/agent/complete", { messages: [{ role: "user", content: "another matter" }], system: "be long" }).end({ ok: true, result: null });
+  journal.close();
+  const records = readJournalRecords(journal.path);
+  assert.equal(JSON.stringify(records.find((record) => record.kind === "odd").a), '{"__proto__":{"x":1},"b":2}');
+  const calls = records.filter((record) => record.kind === "call");
+  assert.deepEqual([calls[0].cuts.length > 0, calls[0].request.system, calls[0].request.tools], [true, "be brief", [{ name: "look" }]]);
+  assert.deepEqual([calls[1].cuts ?? null, calls[1].request.messagesBefore, calls[1].request.unchanged], [null, 8, ["system", "tools"]]);
+  assert.deepEqual([...requestsNotWhole(records)].sort(), [1, 2, 3]);
+});
+
+test("a request to a model of which the record has not even its messages — what is said once of it was too much — is known not to be whole, and so is what was written beside it", async (t) => {
+  const { openJournal, readJournalRecords } = await import("../packages/runtime/dist/journal.js");
+  const { requestsNotWhole } = await import("../packages/runtime/dist/journal-view.js");
+  const projectDir = makeTempDir("trama-journal-");
+  t.after(() => cleanupTempDir(projectDir));
+  const journal = openJournal(projectDir, 5, { purpose: "test" });
+  // Six tools, each told of in 200,000 characters: more than a record holds, before its messages are come to.
+  const said = { system: "be brief", tools: Array.from({ length: 6 }, (_, n) => ({ name: `tool${n}`, description: String(n).repeat(200_000) })) };
+  const first = [{ role: "user", content: "one" }];
+  journal.call("/agent/complete", { messages: first, ...said }).end({ ok: true, result: null });
+  journal.call("/agent/complete", { messages: [...first, { role: "user", content: "two" }], ...said }).end({ ok: true, result: null });
+  journal.close();
+  const records = readJournalRecords(journal.path), calls = records.filter((record) => record.kind === "call");
+  assert.deepEqual([calls[0].cuts.length > 0, Array.isArray(calls[0].request.messages), calls[1].request.messagesBefore], [true, false, 1]);
+  assert.deepEqual([...requestsNotWhole(records)].sort(), [1, 2]);
+});

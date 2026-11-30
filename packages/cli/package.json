@@ -7,7 +7,7 @@
   },
   "scripts": {
     "build": "rm -rf dist && tsc && chmod +x dist/index.js",
-    "prepack": "rm -rf examples && cp -R ../../examples examples",
+    "prepack": "rm -rf examples && cp -R ../../examples examples && for e in examples/*/; do rm -rf \"${e}logs\" \"${e}history\" \"${e}work\" \"${e}state.json\" \"${e}node_modules\" \"${e}.gitignore\"; done && find examples \\( -name logs -o -name node_modules -o -name '.trama-*' \\) -prune -exec rm -rf {} +",
     "postpack": "rm -rf examples"
   },
   "publishConfig": {

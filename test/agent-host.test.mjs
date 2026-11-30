@@ -684,7 +684,7 @@ await ctx.done({ answer: await agent.instruct(String(ctx.input.args.ask ?? "what
   const it = await user(t, (request, stream) => {
     // Asked what it was told, the model has the agent say so with a command; asked to run another, has it start trama.
     const asked = JSON.stringify(request.messages);
-    if (request.messages.some((message) => message.role === "tool")) { stream.says({ role: "assistant", content: "hello from the fake" }); stream.says({}, "stop"); }
+    if (asked.includes("say hello") || request.messages.some((message) => message.role === "tool")) { stream.says({ role: "assistant", content: "hello from the fake" }); stream.says({}, "stop"); }
     else if (asked.includes("run the other")) stream.calls("bash", { command: `${JSON.stringify(process.execPath)} ${JSON.stringify(CLI_ENTRY)} run other --json` });
     else stream.calls("bash", { command: 'echo "told: [$TRAMA_RUNNER|$TRAMA_PORT|$TRAMA_INIT] and before it: [$TRAMA_TEST_BEFORE]"' });
     stream.done();
@@ -713,6 +713,18 @@ await ctx.done({ answer: await agent.instruct(String(ctx.input.args.ask ?? "what
     assert.deepEqual([journalsOf(at("other")).length, below.depth, below.parent.run], [before + 1, 1, records[0].run]);
   }
   assert.equal(hostsHere(), 0, "the runs being over, their processes are gone");
+
+  // Told of a run's runner, an agent has the tools it would have had, and no other: a user whose agents are not to have
+  // pi's shell — by their settings for pi — has not got it back for a run's sake. (So of a call served in a process of its own.)
+  it.put(it.cwd, ".pi/settings.json", JSON.stringify({ defaultTools: ["read", "edit", "write"] }));
+  const ofARun = new PiAdapter({ provider: "fake", model: "plain" }, { TRAMA_TEST_GIVEN: "a run's" });
+  t.after(() => ofARun.close());
+  await withEnv(it.env, async () => {
+    assert.equal(await it.ask("say hello", { runner: join(home, "runner.json") }), "hello from the fake");
+    assert.deepEqual(it.toolsOf(it.requests.at(-1)), ["read", "edit", "write"]);
+    assert.equal(await ofARun.ask("say hello", { cwd: it.cwd, runner: join(home, "runner.json") }), "hello from the fake");
+    assert.deepEqual(it.toolsOf(it.requests.at(-1)), ["read", "edit", "write"]);
+  });
 });
 
 test("a process that waits for its hosts to be gone is held until they are: what comes after the wait comes", async (t) => {
@@ -850,4 +862,19 @@ test("whoever hears what a call used and throws has said nothing: it is not for 
   assert.equal(await it.ask("read a.txt", { tools: ["read"], sofar: breaks("sofar"), had: breaks("had") }), "hello from the fake");
   assert.deepEqual(heard, [["had", 1200], ["sofar", 1200], ["had", 2400]]);
   assert.equal(it.requests.length, 2);
+});
+
+test("a call that is given up while its process has not come to be there is given up: it does not wait for one that never does", { timeout: 60_000 }, async (t) => {
+  const it = await user(t);
+  // (A process that starts, and never comes to where it would say it is there.)
+  const never = join(it.cwd, "never-there.mjs");
+  writeFileSync(never, "setInterval(() => {}, 1000);\nawait new Promise(() => {});\n");
+  const waits = new PiAdapter({ provider: "fake", model: "plain" }, { NODE_OPTIONS: `--import ${pathToFileURL(never).href}` });
+  t.after(() => waits.close());
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 500);
+  const started = performance.now();
+  await withEnv(it.env, () => assert.rejects(waits.ask("say hello", { cwd: it.cwd, signal: stop.signal }), /Aborted/));
+  assert.ok(performance.now() - started < 10_000);
+  await waitFor(() => hostsHere() === 0, "the process to be gone", 15_000);
 });

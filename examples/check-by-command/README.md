@@ -15,9 +15,11 @@ trama examples check-by-command
 { "input": { "prompt": "…", "args": { "command": "npm test", "seconds": 600 } } }
 ```
 
+A check has the time of the run it checks, and no time of its own: where a run names none, that is the configuration's `defaultTimeout` — five minutes, as trama comes — and a command that needs the `seconds` above is given them by giving the run as long (`trama run <name> --timeout 600000`). A check that was stopped at that time says so, and is no verdict.
+
 Then name it for one run — `trama run <name> --check check-by-command`, or `runProgram({ projectDir, checkWith: "check-by-command" })` — or for every run of a project, in that project's `meta.json`: `"checkWith": "check-by-command"`.
 
-What it found is in the run's result (`check`), in a line where the run was started, and in the run's journal — `trama journal <name>` — with the hash of this program as it was when it checked: verdicts are comparable where the checker is the same. `trama run` ends with 1 where the check says the work is not good, or could not be made.
+What it found is in the run's result (`check`), in a line where the run was started, and in the run's journal — `trama journal <name>` — with the hash of this program as it was when it checked, and a mark of what it was started with of its own (`command`, `seconds`): a checker that differs in either is another checker, and its verdicts are not to be held against this one's. `trama run` ends with 1 where the check says the work is not good, or could not be made.
 
 A checker stays as it is while the program it checks is changed, by an update or a fix: that is why it is a project of its own, and no part of that program. Nothing keeps a program from reaching it all the same — there is no boundary yet — so that it was changed is what shows, by the hash.
 

@@ -98,6 +98,10 @@ test("the writer says what it is for, what it is handed and what it gives; with 
   await assert.rejects(it.inHome(() => updateProject("words", "x", { updateWith: "write-by-harness" })), /The project asked for the update failed: [^]*The harness failed: [^]*the harness has a fault of its own/);
   assert.equal(readFileSync(join(it.at("words"), "history", "index.jsonl"), "utf-8").trim().split("\n").length, 1);
   assert.equal(it.program("words"), SAYS(1));
+  // And a harness that is there, ends well, and wrote nothing — at a making, where there is no program to be left as it was: said in the writer's words, and no project is made.
+  writeJson(join(it.at("write-by-harness"), "meta.json"), { ...readJson(join(it.at("write-by-harness"), "meta.json")), input: { prompt: "p", args: {} } });
+  await assert.rejects(it.inHome(() => createProject("unmade", "Say a number.", { createWith: "write-by-harness" })), /The harness ended its work and wrote no program: there is no program\.ts where it worked\.(\n|$)/);
+  assert.equal(existsSync(it.at("unmade")), false);
 });
 
 test("the coding harness, through the writer, updates the coding harness: what it writes of itself is validated as any update is, and is the harness from then on", async (t) => {

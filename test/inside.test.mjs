@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync, readFileSync, readdirSync } from "fs";
 import { join } from "path";
+import { pathToFileURL } from "url";
 import { llm } from "./fake-llm.mjs";
 import { createProject, readHistory, replayProgram, runProgram } from "../packages/runtime/dist/index.js";
-import { REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, readJson, runNodeCommand, withEnv, writeJson, writeText } from "./helpers.mjs";
+import { REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, readJson, runNodeCommand, waitFor, withEnv, writeJson, writeText } from "./helpers.mjs";
 
 const CLI_ENTRY = join(REPO_ROOT, "packages", "cli", "dist", "index.js");
 /** The command, as a shell is to be told of it here: this tree's, by this node. */
@@ -106,12 +107,26 @@ await ctx.done({
 });
 `;
 
+/** A program that asks its runner for a slow run by a name, with its own key — and then, by the run's key, for a run by that name, and for that name to be stopped. */
+const NAMES = `import { ctx } from "@trama-dev/runtime";
+import { readFileSync } from "node:fs";
+${POST}
+const { slow, other } = ctx.input.args as { slow: string; other: string };
+const mine = JSON.parse(readFileSync(process.env.TRAMA_INIT!, "utf-8")).token;
+const first = post("/run/program", { projectDir: slow, id: "one", maxRepairAttempts: 0 }, mine);
+await new Promise((resolve) => setTimeout(resolve, 400));
+const sameName = await post("/run/program", { projectDir: other, id: "one", maxRepairAttempts: 0 });
+const stop = await post("/run/stop", { id: "one" });
+await ctx.done({ sameName, stop, ended: await first });
+`;
+const SLOW = `import { ctx } from "@trama-dev/runtime";\nawait new Promise((resolve) => setTimeout(resolve, 2000));\nawait ctx.done({ slept: true });\n`;
+
 function home(t) {
   const fakeHome = makeTempDir("trama-inside-home-");
   t.after(() => cleanupTempDir(fakeHome));
   writeJson(join(fakeHome, ".trama", "config.json"), { maxRepairAttempts: 0 });
   const at = (name) => join(fakeHome, ".trama", "projects", name);
-  const programs = { asker: ASKS, other: HELLO, judge: JUDGE, shells: BY_ITS_SHELL, commander: COMMANDS, "hands-on": HANDS_ON, loud: LOUD, broken: BROKEN, "asks-a-model": ASKS_A_MODEL, sets: SETS };
+  const programs = { asker: ASKS, other: HELLO, judge: JUDGE, shells: BY_ITS_SHELL, commander: COMMANDS, "hands-on": HANDS_ON, loud: LOUD, broken: BROKEN, "asks-a-model": ASKS_A_MODEL, sets: SETS, names: NAMES, slow: SLOW, yields: `import { ctx } from "@trama-dev/runtime";\nawait ctx.yield("waiting for a person");\n` };
   for (const [name, programSource] of Object.entries(programs)) createProjectFixture(at(name), { programSource });
   writeText(join(fakeHome, "ask.mjs"), ASK_MJS);
   writeText(join(fakeHome, "hello.ts"), HELLO);
@@ -199,6 +214,11 @@ test("what is asked by the run's key is the run's own: with the run's way to mak
     // Any other project is changed, as by a program's call — and a run asked for is a run of this run's.
     const free = await asking(at, [["/project/version", { name: "other", source: KIND }], ["/run/program", { projectDir: at("other"), maxRepairAttempts: 0 }]]);
     assert.deepEqual(free.result.went, [[200, { version: 2 }], [200, { status: "done", result: { said: "hello" } }]]);
+
+    // What the key names is the key's own: a run the program asked for by a name is not stopped by the key's saying that name,
+    // nor is the name taken for what the key asks.
+    const named = await quietly(() => runProgram({ projectDir: at("names"), args: { slow: at("slow"), other: at("other") }, timeout: 60_000 }));
+    assert.deepEqual(named.result, { sameName: [200, { status: "done", result: { said: "hello" } }], stop: [200, null], ended: [200, { status: "done", result: { slept: true } }] });
 
     // On the run's record: what was asked and how it was answered, as a kind of its own — no call of the program's —
     // and what it started, by the journal of that; which says in its turn what started it, and how deep it is.
@@ -289,9 +309,18 @@ test("a command in a run's shell is told of the run's runner by the run's key, a
     // (What a program asks of its runner is a call of the program's, by the program's own key, as it was: the run's key is for what is not the program.)
     const [ofTheAsker] = journals(at("hands-on")).slice(-1);
     assert.deepEqual(ofTheAsker.filter((record) => record.kind === "call" || record.kind === "asked").map((record) => [record.kind, record.endpoint]), [["call", "/run/program"], ["call", "/ctx/done"]]);
-    // (And a runner that was itself started with such variables hands none of them on.)
-    const under = await withEnv({ TRAMA_RUNNER: join(fakeHome, "of-another-run.json"), TRAMA_PORT: "1", TRAMA_INIT: join(fakeHome, "none.json") }, () => commanding(at, [SAYS]));
+    // (And a runner that was itself started told of a program's bridge — one that is not there, so that it runs things itself — hands none of that on.)
+    const under = await withEnv({ TRAMA_PORT: "1", TRAMA_INIT: join(fakeHome, "none.json") }, () => commanding(at, [SAYS]));
     assert.deepEqual(under.result.ran[0], [0, `${under.result.runner}||`, ""]);
+
+    // A process that is told of a program's bridge that is not there, and of a run's runner that is, asks that runner: it is
+    // of the run for the one as it would be for the other, and does not run things itself for being told of both.
+    writeText(join(fakeHome, "runs.mjs"), `import { runProgram } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages", "runtime", "dist", "index.js")).href)};\nimport { withinARun } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages", "runtime", "dist", "bridge-client.js")).href)};\nconsole.log(JSON.stringify([withinARun(), withinARun(), await runProgram({ projectDir: process.argv[2], maxRepairAttempts: 0 })]));\n`);
+    const both = await commanding(at, [`TRAMA_PORT=1 TRAMA_INIT=${JSON.stringify(join(fakeHome, "none.json"))} ${JSON.stringify(process.execPath)} ${JSON.stringify(join(fakeHome, "runs.mjs"))} ${JSON.stringify(at("other"))}`]);
+    // (Asked more than once, as a command asks: it is of the run each time.)
+    assert.deepEqual([both.result.ran[0][0], JSON.parse(both.result.ran[0][1])], [0, [true, true, { status: "done", result: { said: "hello" } }]]);
+    const [ofBoth] = journals(at("commander")).slice(-1);
+    assert.deepEqual(ofBoth.filter((record) => record.kind === "asked").map((record) => record.endpoint), ["/run/program"]);
   });
 });
 
@@ -351,9 +380,16 @@ test("the command says what its asking came to, from the runner's answer — a r
       `${TRAMA} run other --check judge`, `${TRAMA} run broken`,
       `${TRAMA} describe made --json`, `${TRAMA} history other --json`,
       `${TRAMA} run other --check judge --json`, `${TRAMA} update made "say hello again" --beside`, `${TRAMA} update made "and again"`, `${TRAMA} replay loud`,
+      `${TRAMA} history other`,
+      `${TRAMA} run yields`, `${TRAMA} rollback other abc`,
     ];
     const ran = await commanding(at, commands);
-    const [asJson, loud, made, version, back, checked, broken, described, history, checkedAsJson, beside, updated, replayed] = ran.result.ran;
+    const [asJson, loud, made, version, back, checked, broken, described, history, checkedAsJson, beside, updated, replayed, shownHistory, yielded, noVersion] = ran.result.ran;
+    // (A run that yielded is said to have, with why: the command is all its asker has of it. And what is no version's number is said to be none here, before anything is asked.)
+    assert.deepEqual(yielded, [0, "[trama] the run yielded: waiting for a person", ""]);
+    assert.deepEqual(noVersion, [1, "", "Error: A version is named by its number: 1 and up."]);
+    // (A history is asked of the runner whichever way it is to be shown: what a run was told of it is on its record.)
+    assert.deepEqual([shownHistory[0], /^v1 +found /.test(shownHistory[1]), /^v3 +rollback .* ← the program now$/m.test(shownHistory[1]), shownHistory[2]], [0, true, true, ""]);
     // (As a document, a checked run is the document and how it ended: what its check said is in it, and is said nowhere else.)
     assert.deepEqual([checkedAsJson[0], JSON.parse(checkedAsJson[1]).check.notes, checkedAsJson[2]], [1, "as it was", "Error: The run is done, and its check says the work is not good."]);
     assert.deepEqual(beside, [0, "Version 2 of made is on record, beside its program. Run with: trama run made --at-version 2", ""]);
@@ -384,7 +420,7 @@ test("the command says what its asking came to, from the runner's answer — a r
     assert.deepEqual(records.filter((record) => record.kind === "call").map((record) => record.endpoint), [...commands.map(() => "/tools/shell"), "/ctx/done"]);
     assert.deepEqual(records.filter((record) => record.kind === "asked").map((record) => record.endpoint),
       ["/run/program", "/run/program", "/project/create", "/project/version", "/project/rollback", "/run/program", "/run/program", "/project/describe", "/project/history",
-        "/run/program", "/project/update", "/project/update", "/project/replay"]);
+        "/run/program", "/project/update", "/project/update", "/project/replay", "/project/history", "/run/program"]);
     // (A run the command asks for is shown, and known, by its project's name.)
     const [first] = records.filter((record) => record.kind === "child");
     const [below] = readFileSync(first.journal, "utf-8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -453,6 +489,7 @@ await ctx.done({ n });
 
 test("a runner of its own is what trama is where it is told of no run — and where it is told of one that is not there, or told in another trama's way, it says so and is none", async (t) => {
   const { fakeHome, at } = home(t);
+  writeText(join(fakeHome, "runs.mjs"), `import { runProgram } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages", "runtime", "dist", "index.js")).href)};\nimport { withinARun } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "packages", "runtime", "dist", "bridge-client.js")).href)};\nconsole.log(JSON.stringify([withinARun(), withinARun(), await runProgram({ projectDir: process.argv[2], maxRepairAttempts: 0 })]));\n`);
   const run = (file) => runNodeCommand([CLI_ENTRY, "run", "other", "--json"], { cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome, TRAMA_RUNNER: file } });
   const told = await run(undefined);
   assert.deepEqual([told.exitCode, JSON.parse(told.stdout)], [0, { status: "done", result: { said: "hello" } }]);
@@ -473,6 +510,11 @@ test("a runner of its own is what trama is where it is told of no run — and wh
   assert.deepEqual([unlike.exitCode, unlike.stdout], [1, ""]);
   assert.equal(unlike.stderr.trim(), `Error: TRAMA_RUNNER names the file of a run's runner (${another}), which is written as version 2 of such a file: this trama reads version 1, and is another than the runner's. (To have trama be a runner of its own here, unset TRAMA_RUNNER.)`);
 
+  // (Told of a program's bridge that is not there besides: no more a runner of its own for that.)
+  const neither = await runNodeCommand([join(fakeHome, "runs.mjs"), at("other")], { cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome, TRAMA_PORT: "1", TRAMA_INIT: join(fakeHome, "none.json"), TRAMA_RUNNER: gone } });
+  assert.equal(neither.exitCode, 1);
+  assert.ok(neither.stderr.includes(`TRAMA_RUNNER names the file of a run's runner, and there is none at ${gone}: the run this was started in is over.`), neither.stderr);
+
   // (A file that is there, of a runner that is not: the run ended since.)
   const dead = join(fakeHome, "dead.json");
   writeJson(dead, { v: 1, port: 9, key: "k".repeat(64) });
@@ -480,4 +522,42 @@ test("a runner of its own is what trama is where it is told of no run — and wh
   assert.deepEqual([unanswered.exitCode, unanswered.stdout], [1, ""]);
   assert.match(unanswered.stderr.trim(), /^Error: The run's runner does not answer \(.+\): the run this was started in is over\. \(To have trama be a runner of its own here, unset TRAMA_RUNNER\.\)$/);
   assert.equal(journals(at("other")).length, runsBefore);
+});
+
+test("once a run's program is over, nothing more is asked of its runner: what it left behind asks too late — while the run is ending — and that is not carried out, and is on no record", async (t) => {
+  const { fakeHome, at } = home(t);
+  // A program that leaves two things: a process of a session of its own, which asks the runner by the run's key a moment
+  // later — and a command still going, deaf for two seconds to being told to stop: the run is that long in ending.
+  createProjectFixture(at("leaves"), { programSource: `import { ctx, tools } from "@trama-dev/runtime";
+const { later } = ctx.input.args as { later: string };
+await tools.shell(later);
+void tools.shell("trap '' TERM; sleep 2.5", { timeout: 60000 }).catch(() => {});
+await new Promise((resolve) => setTimeout(resolve, 300));
+await ctx.done({ left: true });
+process.exit(0);
+` });
+  const late = join(fakeHome, "asked-late.txt");
+  // (It has the key from the first: the file it is in goes with the program.)
+  writeText(join(fakeHome, "asks-late.mjs"), `import { readFileSync } from "node:fs";
+const { port, key } = JSON.parse(readFileSync(process.env.TRAMA_RUNNER, "utf-8"));
+await new Promise((resolve) => setTimeout(resolve, 1200));
+const res = await fetch("http://127.0.0.1:" + port + "/run/program", { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key }, body: process.argv[2] });
+process.stdout.write(JSON.stringify([res.status, await res.text()]));
+`);
+  const asks = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(fakeHome, "asks-late.mjs"))} '${JSON.stringify({ projectDir: at("other"), maxRepairAttempts: 0 })}' > ${JSON.stringify(late)} 2>&1`;
+  writeText(join(fakeHome, "apart.mjs"), `import { spawn } from "node:child_process";\nspawn("sh", ["-c", process.argv[2]], { detached: true, stdio: "ignore" }).unref();\n`);
+  const later = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(fakeHome, "apart.mjs"))} ${JSON.stringify(asks)}`;
+  await withEnv({ HOME: fakeHome }, async () => {
+    const began = performance.now();
+    const ran = await quietly(() => runProgram({ projectDir: at("leaves"), args: { later }, timeout: 60_000 }));
+    assert.deepEqual(ran, { status: "done", result: { left: true } });
+    assert.ok(performance.now() - began > 2_000, "the run was to be a while in ending");
+    // It asked — while the run was ending — and was not answered: there was no program to ask for.
+    const said = () => (existsSync(late) ? readFileSync(late, "utf-8") : "");
+    await waitFor(() => said() !== "", "what was left behind to have asked, and to have been let go of");
+    assert.ok(!said().startsWith("["), said().slice(0, 300));
+    const [records] = journals(at("leaves")).slice(-1);
+    assert.deepEqual(records.filter((record) => record.kind === "asked" || record.kind === "answered" || record.kind === "child").map((record) => record.kind), []);
+    assert.equal(existsSync(join(at("other"), "logs", "journal")), false);
+  });
 });

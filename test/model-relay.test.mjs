@@ -2018,3 +2018,17 @@ test("a provider of an extension's that passes what the agent asked with on to a
     assert.deepEqual(used, [1200], how);
   }
 });
+
+test("a reply that ends with no last event is said to have ended: whoever asked is not left waiting for one", { timeout: 10_000 }, async () => {
+  const { relayServer, relayClient } = await import("../packages/runtime/dist/model-relay.js");
+  const model = { provider: "fake", id: "plain" };
+  const cutShort = { ask: async () => (async function* () { yield { type: "text_delta", delta: "half of it" }; })() };
+  let client;
+  const server = relayServer(cutShort, (answer) => setImmediate(() => client.heard(answer.relayed)));
+  client = relayClient((message) => server.heard(message));
+  const reply = await client.relay.ask({ model, context: "one", options: {} });
+  const events = [];
+  for await (const event of reply) events.push(event);
+  assert.deepEqual(events.map((event) => [event.type, event.reason ?? null]), [["text_delta", null], ["error", "error"]]);
+  assert.equal(events.at(-1).error.errorMessage, "The model's reply ended before it was whole: it came to no end of its own.");
+});

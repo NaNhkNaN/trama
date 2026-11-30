@@ -515,6 +515,10 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
 
 export function createIPCServer(backends: IpcBackends): Server {
   const routes = buildRoutes(backends);
+  // What is asked by the run's key is carried out as what the program asks is — and named apart: the names a caller
+  // gives to what it may want stopped are its own, so that whoever has the one key can stop nothing the other asked
+  // for, nor take a name of the other's.
+  const byTheKey = buildRoutes(backends);
 
   return createServer((req, res) => {
     const connectionClosed = new Promise<void>(resolve => res.once("close", resolve));
@@ -554,6 +558,9 @@ export function createIPCServer(backends: IpcBackends): Server {
     });
     req.on("end", async () => {
       if (overflow) return;
+      // Once the program is over, nothing more is asked of its runner. Whoever asks then — something the program left
+      // behind, with a key it kept — asks while the run is ending: it is not written down, and not carried out.
+      if (backends.programOver()) return void res.destroy();
       // Written down as soon as it can be read, and again when it is answered.
       // What comes back for a caller that is gone is not an answer, and is not
       // recorded as one: a call nobody was left to answer has no result.
@@ -565,7 +572,8 @@ export function createIPCServer(backends: IpcBackends): Server {
         } catch {
           return reply(400, "The request body is not valid JSON");
         }
-        const route = req.url && Object.hasOwn(routes, req.url) ? routes[req.url] : undefined;
+        const asked = byKey ? byTheKey : routes;
+        const route = req.url && Object.hasOwn(asked, req.url) ? asked[req.url] : undefined;
         if (!route) return reply(404, "Not found");
         if (byKey && !OF_THE_RUNNER.has(req.url!)) {
           return reply(403, `This was asked by the run's key, which opens what a runner does — a run, a project made, changed, gone back in, read, described or replayed — and nothing else: ${req.url} is the program's own.`);

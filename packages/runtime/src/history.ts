@@ -12,6 +12,7 @@ import {
 import { join } from "path";
 import { createHash } from "crypto";
 import { guardPath } from "./path-guard.js";
+import { claim } from "./claim.js";
 import { isJsonObject } from "./serializable.js";
 import { heldIn, markOfHeld, type Held } from "./contract.js";
 import { readProjectMeta } from "./meta.js";
@@ -96,6 +97,8 @@ export function recordVersion(
 ): (() => void) & { version: number } {
   const historyDir = guardPath(projectDir, "history");
   const indexPath = guardPath(projectDir, join("history", "index.jsonl"));
+  // (A project nothing was recorded of yet has no such directory: a first version makes it.)
+  mkdirSync(historyDir, { recursive: true });
   const versions = readdirSync(historyDir)
     .filter(f => /^\d+\.ts$/.test(f))
     .map(f => parseInt(f, 10))
@@ -234,9 +237,6 @@ export function versionWith(projectDir: string, sha256: string): number | undefi
   return (has.filter((version) => !version.aside).at(-1) ?? has.at(-1))?.version;
 }
 
-/** How long a claim to record a program as found is taken for somebody's who is still at it. */
-const STALE_CLAIM_MS = 60_000;
-
 /** Whether what the project is held to, as it is, is what a version of that mark was made under. (A meta.json that cannot be read says nothing against it.) */
 const heldAs = (projectDir: string, mark: string | undefined): boolean => {
   const now = heldNow(projectDir);
@@ -276,24 +276,12 @@ export function recordAsFound(projectDir: string): void {
   if (isTheLatest()) return;
   const historyDir = guardPath(projectDir, "history");
   mkdirSync(historyDir, { recursive: true });
-  const claim = join(historyDir, `.found-${sha256.slice(0, 16)}`);
-  const claimed = (): boolean => {
-    try { closeSync(openSync(claim, "wx")); return true; } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      return false;
-    }
-  };
-  if (!claimed()) {
-    // Somebody else's — unless whoever made it is long gone, and left it.
-    const made = statSync(claim, { throwIfNoEntry: false })?.mtimeMs;
-    if (made !== undefined && Date.now() - made < STALE_CLAIM_MS) return;
-    rmSync(claim, { force: true });
-    if (!claimed()) return;
-  }
+  const done = claim(join(historyDir, `.found-${sha256.slice(0, 16)}`));
+  if (!done) return; // (Somebody else's to record.)
   try {
     if (!isTheLatest()) recordVersion(projectDir, source, "found");
   } finally {
-    rmSync(claim, { force: true });
+    done();
   }
 }
 
@@ -307,12 +295,26 @@ const RUNS = join("history", "runs.jsonl"), RUNS_ASIDE = join("history", "runs.1
  * place of the one put aside before it, and a new one begun: so there are
  * always the last thousand or so, and never more than two files of them.
  * (Put aside by a rename, and not cut down by writing it again: a line
- * another runner adds at that moment is in one file or the other, and not lost.)
+ * another runner adds at that moment is in one file or the other, and not lost.
+ * And by one runner at a time — who that is, is settled by a claim, and the
+ * file looked at again by whoever has it: of two that found it full at the
+ * same moment the second would else put the file the first has just begun in
+ * the place of the full one it put aside, and a thousand runs with it.)
  */
 export function noteRun(projectDir: string, run: HistoryRun): void {
   const runs = guardPath(projectDir, RUNS);
   mkdirSync(guardPath(projectDir, "history"), { recursive: true });
-  if ((statSync(runs, { throwIfNoEntry: false })?.size ?? 0) >= MAX_RUNS_FILE) renameSync(runs, guardPath(projectDir, RUNS_ASIDE));
+  const full = () => (statSync(runs, { throwIfNoEntry: false })?.size ?? 0) >= MAX_RUNS_FILE;
+  if (full()) {
+    const done = claim(guardPath(projectDir, join("history", ".runs-aside")));
+    if (done) {
+      try {
+        if (full()) renameSync(runs, guardPath(projectDir, RUNS_ASIDE));
+      } finally {
+        done();
+      }
+    }
+  }
   appendFileSync(runs, `${JSON.stringify(run)}\n`);
 }
 
@@ -348,7 +350,7 @@ export function readHistory(projectDir: string, options: { runs?: number } = {})
   return { versions, runs, ...(current !== undefined && { current }) };
 }
 
-/** Save the current program.ts as the next version of the project, and record why. */
-export function copyToHistory(projectDir: string, reason: string, detail?: string, more: Record<string, unknown> = {}): void {
-  recordVersion(projectDir, readFileSync(guardPath(projectDir, "program.ts")), reason, detail, [], more);
+/** Save the current program.ts as the next version of the project, and record why. Returns the version it is. */
+export function copyToHistory(projectDir: string, reason: string, detail?: string, more: Record<string, unknown> = {}): number {
+  return recordVersion(projectDir, readFileSync(guardPath(projectDir, "program.ts")), reason, detail, [], more).version;
 }

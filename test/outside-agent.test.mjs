@@ -398,3 +398,15 @@ test("a program that is being made is validated with its agents from outside cal
   assert.deepEqual([answered.ok, answered.result.ok, answered.result.text], [true, true, started[0].started.cwd]);
   assert.equal(records.filter((record) => record.kind === "outside-usage").length, 1);
 });
+
+test("an agent from outside has the time its call gives it, however long that is — and is not started at all in a run that is stopped already", async (t) => {
+  // (More than a timer can count: 2^31 milliseconds, which a timer takes for one.)
+  const it = scene(t);
+  const result = await it.ask("Count the files.", { says: ["done"] }, { timeout: 2 ** 31 });
+  assert.deepEqual([result.ok, result.text], [true, "done"]);
+  const stopped = scene(t);
+  stopped.stop.abort();
+  // (Said as that: started and stopped at once, it would end as one that was stopped while at work.)
+  await assert.rejects(stopped.ask("Do it.", { says: ["done"] }), /The run was stopped before an agent from outside was started/);
+  assert.deepEqual(stopped.sent(), []);
+});

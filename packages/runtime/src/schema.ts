@@ -65,9 +65,10 @@ function worded(word: string): { kind: string; description: string } {
 export function shapeOf(declared: unknown, where: Where = null): Shape {
   if (Array.isArray(declared)) {
     if (declared.length !== 1) {
-      throw new Error(`Schema validation failed: the list at "${where}" is written with ${declared.length} elements — it takes one, the shape of every item`);
+      throw new Error(`Schema validation failed: the list${where === null ? "" : ` at "${where}"`} is written with ${declared.length} elements — it takes one, the shape of every item`);
     }
-    return { items: shapeOf(declared[0], `${where}[]`) };
+    // (Of a list at the root there is no name to say its items by: they are said as that.)
+    return { items: shapeOf(declared[0], `${where ?? ""}[]`) };
   }
   if (isJsonObject(declared)) {
     const fields: Array<[string, Shape]> = [], mayBeAbsent: string[] = [];
@@ -85,7 +86,7 @@ export function shapeOf(declared: unknown, where: Where = null): Shape {
   const named = typeof declared === "string" ? worded(declared).kind : JSON.stringify(declared);
   if (named === ANY || named === OBJECT) return named;
   if (!isPrimitive(named)) {
-    throw new Error(`Schema validation failed: unsupported schema type "${named}" for key "${where}" (${HOW_WRITTEN})`);
+    throw new Error(`Schema validation failed: unsupported schema type "${named}"${where === null ? "" : ` for key "${where}"`} (${HOW_WRITTEN})`);
   }
   return named;
 }
@@ -153,7 +154,8 @@ const said = (value: unknown): string =>
  * how many a caller says "none" — a model calling a tool among them.)
  */
 export function conform(value: unknown, shape: Shape, where: Where = null): unknown {
-  const mismatch = (expected: string) => new Error(`Schema validation failed: ${where}: expected ${expected}, got ${said(value)}`);
+  const mismatch = (expected: string) => new Error(`Schema validation failed: ${where === null ? "" : `${where}: `}expected ${expected}, got ${said(value)}`);
+  // (Any value — and none: a null is none by the time it has crossed a bridge, and is a value all the same.)
   if (shape === ANY) return value;
   if (shape === OBJECT) {
     if (!isJsonObject(value)) throw mismatch("an object");

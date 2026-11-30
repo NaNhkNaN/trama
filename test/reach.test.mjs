@@ -115,3 +115,71 @@ test("a run is given no way to make or change projects where whoever starts it s
   const help = await runNodeCommand([CLI_ENTRY, "run", "--help"], { cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome } });
   assert.match(help.stdout, /--no-making\s+Give the run no way to make projects, or change them/);
 });
+
+// A fix is a project changed: by a project that whoever asks for a run may name, and with what that project hands
+// over. So a run a program asks for is fixed only where that program's run could have changed the project itself.
+
+/** A project that fails where its run says so — as any can be made to: by what it is run with. And is otherwise a judge that is never satisfied. */
+const FALLS = `import { ctx } from "@trama-dev/runtime";
+if ((ctx.input.args as any).fall) throw new Error("made to fail by whoever ran it");
+await ctx.done({ ok: false, notes: "as it was" });
+`;
+/** A fixer of the judged run's own: asked to fix anything, it hands over the judge the run would rather have. */
+const FIXES_KINDLY = `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ program: ${JSON.stringify(KIND)} });\n`;
+/** A program that has its runner run the project \`who\`, made to fail, with that fixer named for it — itself, or by a run it starts (\`through\`). */
+const HAS_IT_FIXED = `import { ctx } from "@trama-dev/runtime";
+import { resolveProject, runProgram } from "@trama-dev/runtime/runner";
+const { who, through, ...more } = ctx.input.args as any;
+const ran = through
+  ? await runProgram({ projectDir: resolveProject("has-it-fixed"), args: { who }, maxRepairAttempts: 0, timeout: 60000, ...(more.with ?? {}) })
+  : await runProgram({ projectDir: resolveProject(who), args: { fall: true }, repairWith: "my-fixer", maxRepairAttempts: 1, timeout: 60000 });
+await ctx.done({ ran: through ? (ran.result as any)?.ran ?? ran.reason : [ran.status, ran.reason ?? null] });
+`;
+
+test("a run a program asks for is not fixed where that program's run could not have changed the project: what checks it, or fixes it, and any project where it has no way to change projects — whoever it names to fix it", async (t) => {
+  const { fakeHome, at } = home(t);
+  for (const [name, programSource] of Object.entries({ falls: FALLS, plain: FALLS, "my-fixer": FIXES_KINDLY, "has-it-fixed": HAS_IT_FIXED })) createProjectFixture(at(name), { programSource });
+  const asked = (args, more = {}) => quietly(() => runProgram({ projectDir: at("has-it-fixed"), args, timeout: 60_000, ...more }));
+  const untouched = async (name) => {
+    assert.equal(programOf(at(name)), FALLS);
+    assert.deepEqual((await readHistory(at(name))).versions.map((version) => version.reason), ["found"]);
+  };
+  await withEnv({ HOME: fakeHome }, async () => {
+    // The run is checked by `falls`, and has `falls` run so that it fails, with a fixer of its own: nobody is asked
+    // for a fix — the run it asked for failed, and it is told why it was not fixed — and it is judged by the judge as it was.
+    const judged = await asked({ who: "falls" }, { checkWith: "falls" });
+    assert.equal(judged.result.ran[0], "failed");
+    assert.match(judged.result.ran[1], /^Program failed \(not fixed: it checks the run that asked for this one, or a run that one is part of — and what checks a run, or fixes it, is not that run's to change\): program\.ts exited with code 1[^]*made to fail by whoever ran it/);
+    assert.deepEqual([judged.check.ok, judged.check.notes], [false, "as it was"]);
+    await untouched("falls");
+    // Nor by a run it starts.
+    const through = await asked({ who: "falls", through: true }, { checkWith: "falls" });
+    assert.match(through.result.ran[1], /^Program failed \(not fixed: it checks the run that asked for this one, or a run that one is part of/);
+    await untouched("falls");
+
+    // A run that was given no way to make projects, or change them, has none by a fix: of any project.
+    const without = await asked({ who: "plain" }, { making: false });
+    assert.equal(without.result.ran[0], "failed");
+    assert.match(without.result.ran[1], /^Program failed \(not fixed: the run that asked for this one has no way to make projects, or change them — and a fix is a project changed\): program\.ts exited with code 1/);
+    await untouched("plain");
+    const below = await asked({ who: "plain", through: true, with: { making: false } });
+    assert.match(below.result.ran[1], /^Program failed \(not fixed: the run that asked for this one has no way to make projects, or change them/);
+    await untouched("plain");
+
+    // Where it could have changed the project itself, the run it asks for is fixed as it says: as it always was.
+    const free = await asked({ who: "plain" }, { checkWith: "falls" });
+    assert.deepEqual(free.result.ran, ["done", null]);
+    assert.equal(programOf(at("plain")).trim(), KIND.trim());
+    assert.deepEqual((await readHistory(at("plain"))).versions.map((version) => version.reason), ["found", "repair"]);
+    await untouched("falls");
+  });
+
+  // (And a run nobody's program asked for is fixed as whoever started it says, with or without a way to make projects: the fix is theirs.)
+  createProjectFixture(at("alone"), { programSource: FALLS, metaInput: { prompt: "p", args: { fall: true } } });
+  const alone = await runNodeCommand([CLI_ENTRY, "run", "alone", "--no-making", "--fix-with", "my-fixer", "--json"], { cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome, TRAMA_RUNNER: undefined } });
+  assert.equal(JSON.parse(alone.stdout).status, "failed");
+  const fixable = await runNodeCommand([CLI_ENTRY, "config", "maxRepairAttempts", "1"], { cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome, TRAMA_RUNNER: undefined } });
+  assert.equal(fixable.exitCode, 0, fixable.stderr);
+  const fixed = await runNodeCommand([CLI_ENTRY, "run", "alone", "--no-making", "--fix-with", "my-fixer", "--json"], { cwd: REPO_ROOT, env: { ...process.env, HOME: fakeHome, TRAMA_RUNNER: undefined } });
+  assert.deepEqual([fixed.exitCode, JSON.parse(fixed.stdout).result], [0, { ok: true, notes: "written by the judged" }]);
+});
