@@ -6,7 +6,7 @@ import {
 import { join, dirname, relative, resolve } from "path";
 import { createHash, randomBytes } from "crypto";
 import type { OutsideAgent, ShellResult } from "./types.js";
-import type { Beyond, Check, MakeRequest, RunOptions, ProgramResult, ReplayAllResult, ReplayOptions, ReplayResult, ProjectCopied, RolledBack, VersionMade } from "./runner-types.js";
+import type { Beyond, Check, Line, MakeRequest, RunOptions, ProgramResult, ReplayAllResult, ReplayOptions, ReplayResult, ProjectCopied, RolledBack, VersionMade } from "./runner-types.js";
 import { readProjectMeta, type ProjectMeta } from "./meta.js";
 import { describeProject, describeProjects, fitted, withHeld, type Held } from "./contract.js";
 import { createReplay, readRecording, runsToReplay, saysTheSame, type Recording, type Replay } from "./replay.js";
@@ -110,6 +110,8 @@ interface RunOnceOptions {
   making?: Making;
   /** What no making of the run's reaches (see Beyond). */
   beyond?: Beyond;
+  /** The run's own project, and those of the runs it is part of (see Line). */
+  line?: Line;
   /** Stops the run. */
   signal?: AbortSignal;
   /** Where the run is written down. One journal covers every attempt of a run. */
@@ -380,7 +382,7 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
       // (What it starts is a validation: of the program the project is made with.)
       const release = allowance.hold();
       return notOverBefore(options.making(request, {
-        ...itsOwn(seq, stop, "validate"), label, env: options.env, depth: options.depth, beyond: options.beyond,
+        ...itsOwn(seq, stop, "validate"), label, env: options.env, depth: options.depth, beyond: options.beyond, line: options.line,
         writing: (run, path) => { if (run) journal.note("child", { seq, run, journal: path, purpose: request.kind === "create" ? "create" : "update" }); },
       }).finally(release));
     },
@@ -393,7 +395,7 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
       // What this run was started with, the run it asks for has too — and what it is given besides.
       const env = options.env || request.env ? { ...options.env, ...request.env } : undefined;
       const { signal, ...asked } = itsOwn(seq, stop);
-      return notOverBefore(runProgram({ ...request, env, signal }, { depth: options.depth + 1, ...asked, beyond: options.beyond }, options.making).finally(release));
+      return notOverBefore(runProgram({ ...request, env, signal }, { depth: options.depth + 1, ...asked, beyond: options.beyond, line: options.line }, options.making).finally(release));
     },
     // What is read of a project's history is read here — in a validation too: it changes nothing.
     history: (dir, runs) => readHistory(dir, runs === undefined ? {} : { runs }),
@@ -1431,6 +1433,8 @@ export interface AskedToMake extends Pick<AskedFor, "parent" | "started" | "abov
   depth?: number;
   /** What is out of the asking run's reach: no project of these is made, or changed, for it. */
   beyond?: Beyond;
+  /** The asking run's line: who checks, and who validates, a project of these is not set for it (see Line). */
+  line?: Line;
   /** Called once a project that writes the program (see `writtenBy`) has a journal of its own: the asking run's record says what it started. */
   writing?(run: string, journal: string): void;
 }
@@ -1456,6 +1460,8 @@ interface AskedFor {
   purpose?: "fix" | "check" | "create" | "update" | "validate";
   /** What is out of the reach of the run that asked: it is out of this one's too. */
   beyond?: Beyond;
+  /** The line of the run that asked: this one's is that, and its own project (see Line). */
+  line?: Line;
   /**
    * How it is said that the budget above is spent, where whoever the run is
    * for says that itself: a project that is being made says it once for its
@@ -1654,6 +1660,11 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     const id = dir === undefined ? undefined : identityOf(realRootOf(dir));
     if (id !== undefined && !beyond.has(id)) beyond.set(id, does);
   }
+  // And the run's line: its own project over those of the runs it is part of. Who checks a project of these, and who
+  // validates it, is not said by a run of the line (see `Line`).
+  const line = new Set(askedFor?.line);
+  const itself = identityOf(realRootOf(projectDir));
+  if (itself !== undefined) line.add(itself);
   // Nor is one whose arguments do not fit what the project says it takes: asked now, before a program is started for it.
   // (What it was handed and does not take is left out, and said below — once the run has a record to say it on.)
   // (A run of a version is held to what that version was made under, where that is on record and is not what the
@@ -1720,6 +1731,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       meter,
       making,
       beyond,
+      line,
       maxRepairAttempts,
       // (Said where it is why: a run that was to have no fix anyway is one whose fixes were turned off.)
       ...(withheld !== undefined && allowed > 0 && { notFixed: withheld }),

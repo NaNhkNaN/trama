@@ -35,7 +35,7 @@ const MAX_STOPPED_AHEAD = 1024;
  */
 const OF_THE_RUNNER = new Set([
   "/run/program", "/run/stop",
-  "/project/create", "/project/update", "/project/version", "/project/rollback", "/project/copy",
+  "/project/create", "/project/update", "/project/version", "/project/rollback", "/project/copy", "/project/set",
   "/project/history", "/project/mark", "/project/describe", "/project/replay",
 ]);
 
@@ -460,6 +460,12 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     "/project/copy": route(
       { name: "string", from: "string", id: "optional string" },
       ({ id, ...asked }, connectionClosed, { seq }) => lasting(id, connectionClosed, stop => make({ kind: "copy", ...asked }, stop, seq)),
+    ),
+    // What stands for a project beside its program — who checks it, who validates it, its model, its own arguments —
+    // is part of the project: set by the runner, as a project is made or changed by it. (No `text`: taken out.)
+    "/project/set": route(
+      { name: "string", key: "string", text: "optional string", id: "optional string" },
+      ({ id, ...asked }, connectionClosed, { seq }) => lasting(id, connectionClosed, stop => make({ kind: "set", ...asked }, stop, seq)),
     ),
     // What a program reads of a project's history, it reads by its runner — files though they are, which it
     // could read itself: so it is on the run's record, and a replay is told what the run was told, and not

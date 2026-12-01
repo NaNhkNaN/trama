@@ -410,13 +410,13 @@ cli
 cli
   .command("config [key] [value]")
   .description("What stands where a command says nothing — who writes (createWith, updateWith), who fixes (repairWith), the model, how many fixes are tried, what a run may use (budget.cost), the agents from outside (agents.<name>, as JSON): yours, in ~/.trama/config.json. With nothing, all of it as it holds; with a key, that; with a value, it is set")
-  .option("--project <name>", "Of a project, and not yours: who checks its runs (checkWith), who validates its versions (validateWith), its model and provider, and its own arguments (args.<name>) — what a run of it has where the run gives none")
+  .option("--project <name>", "Of a project, and not yours: who checks its runs (checkWith), who validates its versions (validateWith), its model and provider, and its own arguments (args.<name>) — what a run of it has where the run gives none. (A checker, and a validator, to begin from are among the examples: trama examples)")
   .option("--unset", "Take the key out")
   .action(command(async (key: string | undefined, value: string | undefined, opts: { project?: string; unset?: boolean }) => {
     if (opts.unset && value !== undefined) throw new Error("--unset takes a thing out: it is given no value.");
     if (opts.unset && key === undefined) throw new Error("--unset takes a thing out: say which.");
     if (key !== undefined && (value !== undefined || opts.unset)) {
-      if (opts.project !== undefined) setForProject(opts.project, key, value);
+      if (opts.project !== undefined) await setForProject(opts.project, key, value);
       else setConfig(key, value);
       return;
     }

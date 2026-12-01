@@ -100,9 +100,9 @@ await ctx.done({ went });
 /** A program that calls what sets the user's configuration and a project's, itself: the runner package's own functions. */
 const SETS = `import { ctx } from "@trama-dev/runtime";
 import { configuration, projectSettings, setConfig, setForProject } from "@trama-dev/runtime/runner";
-const told = (set: () => void) => { try { set(); return "SET"; } catch (err: any) { return String(err.message); } };
+const told = async (set: () => unknown) => { try { await set(); return "SET"; } catch (err: any) { return String(err.message); } };
 await ctx.done({
-  went: [told(() => setConfig("maxRepairAttempts", "3")), told(() => setForProject("other", "model", "another")), told(() => setForProject("judge", "args.lenient", "true"))],
+  went: [await told(() => setConfig("maxRepairAttempts", "3")), await told(() => setForProject("other", "model", "another")), await told(() => setForProject("judge", "args.lenient", "true"))],
   read: [configuration().maxRepairAttempts, projectSettings("other").args],
 });
 `;
@@ -340,7 +340,8 @@ test("trama, started in a run's shell, asks that run's runner: it makes nothing 
     // What checks the run is out of its reach by the command too — a version of it, a going back, and what it is run with.
     const judged = await commanding(at, [`${TRAMA} add-version judge ${kind}`, `${TRAMA} rollback judge 1`, `${TRAMA} config --project judge args.lenient true`, `${TRAMA} config --project judge model another`], { checkWith: "judge" });
     for (const n of [0, 1]) assert.match(judged.result.ran[n][2], /^Error: .*Project "judge" is the one that checks this run, or a run it is part of: what checks a run, or fixes it, is not that run's to change\./);
-    for (const n of [2, 3]) assert.match(judged.result.ran[n][2], /^Error: In a run, trama changes nothing but by the run's runner, and what is set of a project \(trama config --project\) is no move of a runner's: it is set from outside a run\.$/);
+    // (What is set of a project is the runner's to set, since 2026-11-30 — and of what checks the run, refused as a making is.)
+    for (const n of [2, 3]) assert.match(judged.result.ran[n][2], /^Error: .*Project "judge" is the one that checks this run, or a run it is part of: what checks a run, or fixes it, is not that run's to change\./);
     assert.deepEqual(judged.result.ran.map(([exitCode, stdout]) => [exitCode, stdout]), [[1, ""], [1, ""], [1, ""], [1, ""]]);
     assert.deepEqual([judged.check.ok, judged.check.notes], [false, "as it was"]);
     assert.equal(programOf(at("judge")), JUDGE);
@@ -358,11 +359,10 @@ test("trama, started in a run's shell, asks that run's runner: it makes nothing 
 
     // And so of a program that calls what sets them itself — the runner package's own functions, with no command in it: a judged run is judged as it was.
     const itself = await quietly(() => runProgram({ projectDir: at("sets"), checkWith: "judge", making: false, timeout: 60_000 }));
-    assert.deepEqual(itself.result.went, [
-      "In a run, trama changes nothing but by the run's runner, and what is yours to set (trama config) is no move of a runner's: it is set from outside a run.",
-      "In a run, trama changes nothing but by the run's runner, and what is set of a project (trama config --project) is no move of a runner's: it is set from outside a run.",
-      "In a run, trama changes nothing but by the run's runner, and what is set of a project (trama config --project) is no move of a runner's: it is set from outside a run.",
-    ]);
+    assert.equal(itself.result.went[0], "In a run, trama changes nothing but by the run's runner, and what is yours to set (trama config) is no move of a runner's: it is set from outside a run.");
+    // (What is set of a project is asked of the runner — which, for a run that was given no way to change projects, changes none.)
+    for (const n of [1, 2]) assert.match(itself.result.went[n], /This run has no way to make projects, or change them: it was started without one/);
+    assert.equal(itself.result.went.length, 3);
     assert.deepEqual(itself.result.read, [0, {}]);
     assert.deepEqual([itself.check.ok, itself.check.notes], [false, "as it was"]);
   });

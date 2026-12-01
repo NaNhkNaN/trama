@@ -167,6 +167,15 @@ export interface RunOptions {
  */
 export type Beyond = ReadonlyMap<string, "checks" | "fixes" | "validates">;
 
+/**
+ * A run's line: its own project, and those of every run it is part of —
+ * each by what it is (its `identityOf`). A run may change the program of a
+ * project of its line, and what else stands for it; who checks its runs,
+ * and who validates its versions, it does not say: named from inside, the
+ * judge of a project would be its runs' to choose.
+ */
+export type Line = ReadonlySet<string>;
+
 /** What a replay is asked with (see `replayProgram`). */
 export interface ReplayOptions {
   /** The project whose recorded run is replayed, and whose program is run against it. */
@@ -320,7 +329,9 @@ export type MakeRequest =
   /** A project changed by going back to a version of its program (see `rollbackProject`). */
   | { kind: "rollback"; name: string; version: number }
   /** A project made as a copy of a directory that is a project (see `copyProject`): nothing is run for it. */
-  | { kind: "copy"; name: string; from: string };
+  | { kind: "copy"; name: string; from: string }
+  /** One thing that stands for a project set, or taken out where there is no `text` (see `setForProject`): by a key, as a command line says it. */
+  | { kind: "set"; name: string; key: string; text?: string };
 
 /** A version that was made: its number in the project's history. */
 export interface VersionMade { version: number }

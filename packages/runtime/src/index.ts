@@ -27,7 +27,7 @@ import {
   rollbackTo, whyNotReplaceable, withTempDir, writtenFrom, type Prepared,
 } from "./staging.js";
 import { createWorkspace as workspaceHere, ensureWorkspaceDir } from "./workspace.js";
-import { notInARun, parentBridge, remoteWorkspace, withOptions, type Bridge } from "./bridge-client.js";
+import { parentBridge, remoteWorkspace, withOptions, type Bridge } from "./bridge-client.js";
 export { notInARun, withinARun } from "./bridge-client.js";
 import { guardPath, identityOf, realRootOf, sameProjectAs } from "./path-guard.js";
 import { printJournals, whoChecked } from "./journal-view.js";
@@ -100,6 +100,7 @@ const resolvedNamed = (name: string | undefined): string | undefined =>
 const making: Making = async (request, asked) =>
   (withinReach(request, asked), request.kind === "rollback") ? rollbackHere(request.name, request.version, asked)
     : request.kind === "copy" ? copyHere(request.from, request.name, { signal: asked.signal })
+    : request.kind === "set" ? setHere(request.name, request.key, request.text, asked)
     : request.kind === "version" ? addVersionHere(request.name, request.source, {
       parent: request.parent, detail: request.detail, description: request.description, parameters: request.parameters, returns: request.returns, signal: asked.signal,
     }, asked)
@@ -388,6 +389,7 @@ export function programGuide(): string {
     `A program you wrote yourself is made a project by trama create <name> "<what it is for>" --program <file> (with --contract and --arg, as it needs them): it is validated as it is, and is the project's first version — and one that is there is given a version more by trama add-version <name> <file>. A program does the same of its runner: createProject(name, prompt, { program }), addVersion(name, source).\n\n` +
     `Whole programs to start from — a harness, the loop that improves a project, a judge of a run — come with the command line: trama examples.\n\n` +
     `A project is made as a copy of another — one of yours by its name, or a directory that is a project by its path — by trama copy <project> <name>: all that is in it, but the record of its runs. A program does the same of its runner: copyProject(from, name).\n\n` +
+    `What stands for a project beside its program — who checks its runs ("checkWith"), who validates its versions ("validateWith"), its model, and its own arguments — is set by trama config --project <name> <key> <value> (an argument of its own by args.<name>). A program does the same of its runner: setForProject(name, key, text). In a run it is the runner that sets it: nothing of what judges the run, and not who checks or validates the run's own project.\n\n` +
     `The runtime's API:\n${RUNTIME_TYPES}\n\n` +
     `Programs, for what one looks like:\n${examples}`
   );
@@ -488,14 +490,35 @@ export function projectSettings(name: string): Record<string, unknown> {
  * its own by its name (args.<name>), as text. An argument is held to what
  * the project says it takes, and kept as what it is read as there; who
  * checks is to be a project that is there, and another than this one.
- * Written only where the project, with it, is one that can be run — and
- * from outside a run: in one it is refused (see `notInARun`).
+ * Written only where the project, with it, is one that can be run.
+ *
+ * Called from inside a running program — or by a command a run started —
+ * it is carried out by that run's runner, as a making is: on the run's
+ * record, and not where the run has no way to make projects or change them.
+ * And held there to what is the run's to set. Nothing of a project that is
+ * out of its reach: who checks a project's runs, and what a run of it has
+ * where none is given, is read when the run is made — a checker's, when it
+ * checks — and a run that set them would have a way round its judge (see
+ * `Beyond`). Nor who checks, or who validates, a project of its own line
+ * (see `Line`): what else stands for its own project is its to set, as its
+ * program is its to change.
  */
-export function setForProject(name: string, key: string, text?: string): void {
-  // (Who checks a project's runs, and what a run of it has where none is given, is read when the run is made — a
-  // checker's, when it checks: set from inside a run, it would be the run's way round what is out of its reach.)
-  notInARun("what is set of a project (trama config --project)");
+export async function setForProject(name: string, key: string, text?: string): Promise<void> {
+  const bridge = parentBridge();
+  if (!bridge) return setHere(name, key, text);
+  await overBridge(bridge, "/project/set", { name, key, ...(text !== undefined && { text }) });
+}
+
+function setHere(name: string, key: string, text?: string, asked?: Pick<AskedToMake, "line">): void {
   const projectDir = resolveProject(name);
+  // (Who judges a project is not said by a run of that project, or by one that run asked for: see `Line`.)
+  const [top] = key.split(".");
+  if ((top === "checkWith" || top === "validateWith") && asked?.line?.size) {
+    const id = identityOf(realRootOf(projectDir));
+    if (id !== undefined && asked.line.has(id)) {
+      throw new Error(`Project ${JSON.stringify(name)} is the one this run is a run of, or a run it is part of: who checks its runs, and who validates its versions, is not that run's to say.`);
+    }
+  }
   // (Read, changed and written by one at a time, as the configuration is — see `setConfig`: of two that set an
   // argument each at the same moment, one was lost. The claim is where the project's other claims are.)
   // (Held first, with nothing made: what is refused leaves nothing in the project — not the place its claims are in.)
