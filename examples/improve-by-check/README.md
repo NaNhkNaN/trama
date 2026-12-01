@@ -24,7 +24,7 @@ What it is told:
 - `project` — the project to improve, by its name among your projects.
 - `check` — the project that judges a run of it, by its name. Its verdict is `{ ok, score?, notes? }`.
 - `inputs` — what to run the project on: a list of arguments. Of these, what was found wanting is shown to the model that writes the update: the input, and the judge's notes.
-- `heldBack` — more inputs, run and judged as the others and **never shown**. Where there are any, they alone decide. A program can be written to the inputs its writer was told of; what decides is to be out of reach of what is decided on.
+- `heldBack` — more inputs, run and judged as the others and **never shown**. Where there are any, they alone decide. (Of them the writer is told one thing: how many of their runs were found wanting — so a program that is good on all it is shown, and not on these, is still asked to be better.) A program can be written to the inputs its writer was told of; what decides is to be out of reach of what is decided on.
 - `runs` — how many runs of each input (1). The default is a default, and no advice: one run does not rank two versions.
 - `ask` — what is wanted, in words: beside what was found wanting, or where nothing was.
 - `by` — how a version is found the better: `good` (the rule above: how often it is found good, then its score) or `score` — the mean score, provided it is no less often good. For when the work is done right already and it is something else that is to be better: what a run uses, say, with a judge whose score is of that (it is handed `used`, the runner's own count of what the run used of a model).

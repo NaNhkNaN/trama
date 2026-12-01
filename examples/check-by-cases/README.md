@@ -47,13 +47,25 @@ What this is not: the validation a writing gets from `trama create` and `trama u
 
 Neither the error nor the record of a case was written by hand: each was taken from the failure itself, by a fixer that wrote down what it was handed — with the place it was taken in written as `/home/you`. Their paths are of that place, and not of where the fixer works. That is as it is where the runner asks for a fix: the fixer works in a copy, and what the failure says is of the project. What is not as it is there: the copy has nothing of the project's earlier runs (`history/`, `logs/`), and the record is a file in it.
 
+## As a project's validator
+
+A project may name who says whether a new version of its program will do (`"validateWith"`, in its `meta.json`), in the place of trama's own rule — one run that does not fail. Named so, this project is handed a version by no run, and holds it to the case that is its own: `expect`, `files`, `says` (or `none`), among its arguments.
+
+```sh
+trama examples check-by-cases --as my-cases
+trama config --project my-cases args.expect '[{ "args": { "n": 2 }, "result": { "sum": 3 } }, { "shape": { "sum": "number" } }]'
+trama config --project <name> validateWith my-cases
+```
+
+From then on a version of `<name>` — written by `trama update`, or handed over by `trama add-version` — is run on that case in a copy of the project, and is the project's where it does all the case says; one that does not is refused, with what it did not do. (The runs are real runs of the version: what its program asks of a model is asked. `examples/validate-by-replay` validates by the project's record, and uses nothing.)
+
 ## A version of a writer held against another: with the loop
 
 The loop (`improve-by-check`) improves a project by a judge, and a writer is a project:
 
 ```sh
 trama examples improve-by-check --as improve
-cp -R ~/.trama/projects/program-writer ~/.trama/projects/my-writer
+trama copy program-writer my-writer
 
 trama run improve \
   --arg project=my-writer --arg check=check-by-cases \
@@ -72,7 +84,7 @@ A round runs the writer on every case — each in a fresh copy of the case's pro
 ## A version of a fixer, the same way
 
 ```sh
-cp -R ~/.trama/projects/program-fixer ~/.trama/projects/my-fixer
+trama copy program-fixer my-fixer
 
 trama run improve \
   --arg project=my-fixer --arg check=check-by-cases \

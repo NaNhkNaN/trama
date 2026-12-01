@@ -346,15 +346,15 @@ test("trama, started in a run's shell, asks that run's runner: it makes nothing 
     assert.equal(programOf(at("judge")), JUDGE);
     assert.deepEqual(readJson(join(at("judge"), "meta.json")).input.args, {});
 
-    // Nor is what is the user's set from inside a run, nor an example copied among the projects: neither is a move of a runner's. What is read is read.
+    // Nor is what is the user's set from inside a run: that is no move of a runner's. An example copied among the projects is one — a making — and is made by the run's runner. What is read is read.
     const set = await commanding(at, [`${TRAMA} config maxRepairAttempts 3`, `${TRAMA} config agents.claude '{"command":"claude"}'`, `${TRAMA} examples check-by-command`, `${TRAMA} config maxRepairAttempts`, `${TRAMA} config --project other args`, `${TRAMA} examples`]);
     for (const n of [0, 1]) assert.match(set.result.ran[n][2], /^Error: In a run, trama changes nothing but by the run's runner, and what is yours to set \(trama config\) is no move of a runner's: it is set from outside a run\.$/);
-    assert.match(set.result.ran[2][2], /^Error: In a run, trama changes nothing but by the run's runner, and a copy of an example among your projects \(trama examples <name>\) is no move of a runner's: it is made from outside a run\.$/);
-    assert.deepEqual(set.result.ran.slice(0, 3).map(([exitCode, stdout]) => [exitCode, stdout]), [[1, ""], [1, ""], [1, ""]]);
+    assert.deepEqual([set.result.ran[2][0], set.result.ran[2][1].split("\n")[0], set.result.ran[2][2]], [0, `check-by-command is among your projects: ${at("check-by-command")}`, ""]);
+    assert.deepEqual(set.result.ran.slice(0, 2).map(([exitCode, stdout]) => [exitCode, stdout]), [[1, ""], [1, ""]]);
     assert.deepEqual(set.result.ran.slice(3, 5), [[0, "0", ""], [0, "{}", ""]]);
     assert.deepEqual([set.result.ran[5][0], /check-by-command — /.test(set.result.ran[5][1])], [0, true]);
     assert.deepEqual(readJson(join(fakeHome, ".trama", "config.json")), { maxRepairAttempts: 0 });
-    assert.equal(existsSync(at("check-by-command")), false);
+    assert.equal(existsSync(join(at("check-by-command"), "program.ts")), true);
 
     // And so of a program that calls what sets them itself — the runner package's own functions, with no command in it: a judged run is judged as it was.
     const itself = await quietly(() => runProgram({ projectDir: at("sets"), checkWith: "judge", making: false, timeout: 60_000 }));

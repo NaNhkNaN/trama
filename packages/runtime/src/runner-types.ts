@@ -161,10 +161,11 @@ export interface RunOptions {
 
 /**
  * What is out of a run's reach, by its runner's own calls: the projects that
- * check it and fix it, and those of every run it is part of — each by what
- * it is (its `identityOf`), with what it does.
+ * check it and fix it, the one that validates the versions of its project,
+ * and those of every run it is part of — each by what it is (its
+ * `identityOf`), with what it does.
  */
-export type Beyond = ReadonlyMap<string, "checks" | "fixes">;
+export type Beyond = ReadonlyMap<string, "checks" | "fixes" | "validates">;
 
 /** What a replay is asked with (see `replayProgram`). */
 export interface ReplayOptions {
@@ -277,7 +278,7 @@ export interface HistoryRun {
   /** A mark of what it was started with (a hash of its arguments): runs with the same mark had the same. */
   input: string;
   /** What the runner made the run for, where it made it itself: a fix asked of this project, a check asked of it, a project's first program or an update it was asked to write. */
-  for?: "fix" | "check" | "create" | "update";
+  for?: "fix" | "check" | "create" | "update" | "validate";
 }
 
 /** A project's history (see `readHistory`): facts on record, in the order they came. */
@@ -317,10 +318,15 @@ export type MakeRequest =
   /** A version handed over as a text, to be kept beside the program (see `addVersion`). */
   | { kind: "version"; name: string; source: string; parent?: number; detail?: string; description?: string; parameters?: Record<string, unknown>; returns?: unknown }
   /** A project changed by going back to a version of its program (see `rollbackProject`). */
-  | { kind: "rollback"; name: string; version: number };
+  | { kind: "rollback"; name: string; version: number }
+  /** A project made as a copy of a directory that is a project (see `copyProject`): nothing is run for it. */
+  | { kind: "copy"; name: string; from: string };
 
 /** A version that was made: its number in the project's history. */
 export interface VersionMade { version: number }
+
+/** A project that was made as a copy: where it is. */
+export interface ProjectCopied { dir: string }
 
 /**
  * What a rollback came to: the version the program now is, and the one gone

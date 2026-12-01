@@ -21,6 +21,10 @@
 //   none     that there is no program to be had (true): what is asked cannot be done, and the work is good where
 //            none was handed over, with why — and not where one was, all the same. Said alone.
 //
+// It is a validator too: named as a project's `validateWith`, it is handed a version of that project's program by
+// no run (`program`, and `workspace`: a copy of the project with it), and holds it to the case that is among its
+// own arguments — the same four, said in its meta.json.
+//
 // Everything a case asks is one thing; the score is the part of them that held, and the work is good where all did.
 // A starting point, to be copied and changed — cases/ has projects to judge a writer by, fixer-cases/ projects that
 // fail to judge a fixer by, and README.md says how the loop (examples/improve-by-check) holds one version of a
@@ -40,9 +44,18 @@ const isText = (value: unknown): value is string => typeof value === "string" &&
 // Its own argument (in its meta.json): how long a run of what was written may take. Beside it, it is handed the run
 // it checks — `result` (what the run ended with), `args` (what the run was started with: its case among it),
 // `workspace` (where the run worked) — and `journal`, `run`, `used`, which this checker has no use for.
-const given = ctx.input.args as { result?: unknown; args?: unknown; workspace?: unknown; seconds?: unknown };
-const handed = isObject(given.result) ? given.result : {};
-const started = isObject(given.args) ? given.args : {};
+const given = ctx.input.args as { result?: unknown; program?: unknown; args?: unknown; workspace?: unknown; seconds?: unknown } & Record<string, unknown>;
+// What was handed over: what a run ended with (`result`: of a writer, or a fixer) — or, where this project is named
+// to validate a project's versions (`validateWith`) and is handed one by no run, that version (`program`).
+const ofAVersion = !isObject(given.result) && isText(given.program);
+const handed = isObject(given.result) ? given.result : ofAVersion ? { program: given.program } : {};
+// Its case: among what the run was started with — or, where that has none (a version comes of no run), the one that
+// is this project's own: among its arguments, in its meta.json.
+const CASE = ["expect", "files", "says", "none"];
+const ofTheRun = isObject(given.args) ? given.args : {};
+const itsOwn = !CASE.some((name) => ofTheRun[name] !== undefined && ofTheRun[name] !== null);
+const started: Record<string, unknown> = itsOwn ? Object.fromEntries(CASE.map((name) => [name, given[name]])) : ofTheRun;
+const whence = itsOwn ? "among this project's own arguments" : "in what the run was started with";
 const seconds = Number(given.seconds ?? 60);
 if (!(seconds > 0) || !Number.isFinite(seconds)) await ctx.fail('"seconds", among this project\'s own arguments, is how long a run of what was written may take: more than 0.');
 
@@ -50,7 +63,7 @@ if (!(seconds > 0) || !Number.isFinite(seconds)) await ctx.fail('"seconds", amon
 async function listed<T>(name: string, fits: (one: unknown) => boolean): Promise<T[]> {
   const said = started[name];
   if (said === undefined || said === null) return [];
-  if (!Array.isArray(said) || !said.every(fits)) return ctx.fail(`"${name}", in what the run was started with, is not what a case says — see this project's README.`);
+  if (!Array.isArray(said) || !said.every(fits)) return ctx.fail(`"${name}", ${whence}, is not what a case says — see this project's README.`);
   return said as T[];
 }
 
@@ -72,7 +85,7 @@ function inALine(reason: unknown): string {
 async function verdict(): Promise<Verdict> {
   const { program } = handed;
   // A case may say that there is no program to be had (`none`): it is then good that none was handed over, with why.
-  if (started.none !== undefined && typeof started.none !== "boolean") return ctx.fail(`"none", in what the run was started with, is not what a case says — see this project's README.`);
+  if (started.none !== undefined && typeof started.none !== "boolean") return ctx.fail(`"none", ${whence}, is not what a case says — see this project's README.`);
   const none = started.none === true;
   if (!isText(program)) {
     // (As a writer says it, or a fixer: there is none, and why.)
@@ -84,7 +97,11 @@ async function verdict(): Promise<Verdict> {
   const expect = await listed<Asked>("expect", (one) => isObject(one) && [one.args, one.result, one.shape].every((part) => part === undefined || isObject(part)));
   const files = await listed<string>("files", isText), says = await listed<string>("says", isText);
   const all = expect.length + files.length + says.length;
-  if (all === 0) return ctx.fail('The run was not started with what its program is to do: "expect", "files" or "says" — or "none" — see this project\'s README.');
+  if (all === 0) {
+    return ctx.fail(ofAVersion
+      ? 'It is not said what the program is to do: "expect", "files" or "says" — or "none" — among this project\'s own arguments, in its meta.json: see its README.'
+      : 'The run was not started with what its program is to do: "expect", "files" or "says" — or "none" — see this project\'s README.');
+  }
   if (!isText(given.workspace)) return ctx.fail("The run had no workspace: what hands a program over is judged where it worked — in a copy of the project it wrote for.");
 
   // Its own workspace is a copy of the writer's project, to be thrown away: where the writer worked is copied into

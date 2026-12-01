@@ -1,0 +1,5 @@
+{
+  "name": "validate-by-replay",
+  "private": true,
+  "type": "module"
+}

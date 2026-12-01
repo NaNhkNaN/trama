@@ -16,6 +16,13 @@ export interface ProjectMeta {
   provider?: string;
   /** The project a run of this one is checked by, where the run names none (see RunOptions.checkWith): by a name, or by a path from here. */
   checkWith?: string;
+  /**
+   * The project a version of this one's program is validated by (see
+   * `validateProgram`): by a name, or by a path from here. Where there is
+   * none, a version is validated by the runtime's own rule — a run of it,
+   * with the project's own arguments, that does not fail.
+   */
+  validateWith?: string;
   /** What the project is for, in words: for whoever chooses among projects (see contract.ts). */
   description?: string;
   /** What a run of the project is given, written as a tool's parameters are: a run whose arguments do not fit is not begun. */

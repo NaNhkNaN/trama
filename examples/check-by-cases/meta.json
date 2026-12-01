@@ -1,5 +1,5 @@
 {
-  "description": "A checker for a run that hands a program over — a writer's, a fixer's: runs what was written, in a copy of where it was written, on what the run's case says, and says whether it does that. Named as such a run's checkWith; cases to judge a writer by, and a fixer, come with it.",
+  "description": "A checker for a run that hands a program over — a writer's, a fixer's: runs what was written, in a copy of where it was written, on what the run's case says, and says whether it does that. Named as such a run's checkWith; cases to judge a writer by, and a fixer, come with it. A validator too: named as a project's validateWith, it holds a version of that project's program to the case among its own arguments.",
   "parameters": {
     "seconds?": "number: how long a run of what was written may take (60) — the checker's own, said in its meta.json",
     "result?": "json: what the run ended with ({ program }, of a writer or a fixer) — handed by the runner to whoever checks a run, as all that follows is",
@@ -7,7 +7,14 @@
     "journal?": "string: the path of the run's record",
     "run?": "string: the run's id",
     "used?": "object: what the run had used of a model when its check began: { calls, tokens, cost }",
-    "workspace?": "string: where the run worked: the copy of a project its writer wrote in"
+    "workspace?": "string: where the run worked: the copy of a project its writer wrote in — or, of a version to be validated, a copy of the project with it",
+    "program?": "string: a version of a project's program, its text — handed by the runner where this is named to validate one (validateWith), with project and reason",
+    "project?": "string: where the project is whose version it is",
+    "reason?": "string: what the version is for — update, or version",
+    "expect?": ["object: a run asked of what was written — { args?, result?, shape? }: this project's own case, for what it is handed with none — a version, which comes of no run"],
+    "files?": ["string: a path that is to be there beside the program"],
+    "says?": ["string: what the project is to say of itself by then: description, parameters, returns"],
+    "none?": "boolean: that there is no program to be had"
   },
   "returns": {
     "ok": "boolean: whether what was written does all its case says",

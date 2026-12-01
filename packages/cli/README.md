@@ -42,12 +42,13 @@ trama create summarise "Summarise text and list risks" \
 
 ## Programmable Harnesses & Evolution
 
-In trama, every policy is a program you can copy, inspect, customize, and replace. Seven ready-to-use projects ship with the CLI:
+In trama, every policy is a program you can copy, inspect, customize, and replace. Eight ready-to-use projects ship with the CLI:
 
 - **`coding-harness`** — A ~500-line programmable coding agent built on `agent.complete()`.
 - **`harness-by-agent`** — Wraps an external ACP coding agent (e.g. Claude Code) in the same harness slot.
 - **`check-by-command`** — Evaluates a run by executing a command (e.g. `npm test`) in a temporary copy.
 - **`check-by-cases`** — Evaluates a run that hands a program over (a writer's or a fixer's) by running that program against the run's case; ships with writer and fixer cases, so `improve-by-check` can improve the writer and fixer themselves.
+- **`validate-by-replay`** — Decides whether a new version of a project will do by replaying the project's recorded runs against it (no model calls); name it as a project's `validateWith` in place of the runtime's run-once rule. `check-by-cases` can be named the same way, with cases among its own arguments.
 - **`improve-by-check`** — Runs evolutionary improvement rounds with held-back test inputs.
 - **`write-by-harness`** / **`repair-harness`** — Harness-driven alternatives to the bundled `program-writer` and `program-fixer`.
 
@@ -78,10 +79,11 @@ Add `--arg programs=true` to give the model inside `coding-harness` access to yo
 | `trama add-version <name> <file>` | Validate and archive a hand-written program file as a candidate version (`--parent`, `--detail`, `--contract`). |
 | `trama history <name>` | View version history and per-version run outcomes (`--runs`, `--json`). |
 | `trama rollback <name> <version>` | Restore an earlier version (code and contract) as the active program. |
+| `trama copy <project> <name>` | Make a new project as a copy of another — one of yours by name, or a project directory by path — without its run records, history, or state. |
 | `trama describe [name]` | Inspect project descriptions and I/O contracts (`--json` includes JSON Schema). |
 | `trama journal <name> [run]` | View every call, response, and token/cost usage of a run (`--list`). |
 | `trama replay <name> [run]` | Re-run a program answering bridge calls from recorded journals without spending model calls (`--all`, `--loose`). |
-| *(inside a run)* | A `trama` started by a run (in its shell, by its agent) finds `TRAMA_RUNNER` and asks that run's runner: `run`, `create`, `update`, `add-version`, `rollback`, `replay`, `describe`, and `history` count against the run's budget and appear in its journal; `config <key> <value>` and `examples <name>` are refused there. Unset `TRAMA_RUNNER` to run a standalone runner. |
+| *(inside a run)* | A `trama` started by a run (in its shell, by its agent) finds `TRAMA_RUNNER` and asks that run's runner: `run`, `create`, `update`, `add-version`, `copy`, `examples <name>`, `rollback`, `replay`, `describe`, and `history` count against the run's budget and appear in its journal; `config <key> <value>` is refused there. Unset `TRAMA_RUNNER` to run a standalone runner. |
 | `trama config [key] [value]` | View or edit global `~/.trama/config.json` (`createWith`, `updateWith`, `repairWith`, `provider`, `model`, `budget.*`, `agents.*`, etc.) or per-project settings (`--project <name>` for `checkWith`, `provider`, `model`, `args.<name>`). Use `--unset` to remove a key. |
 | `trama examples [name]` | List bundled examples or copy one into `~/.trama/projects/` (`--as <name>`). |
 | `trama api` | Print the full program authoring guide, TypeScript API, and schema syntax. |

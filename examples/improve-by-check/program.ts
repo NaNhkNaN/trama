@@ -338,7 +338,7 @@ const deciding = (each: Verdict[][]): Tally => tally(each.filter((_, n) => decid
  * How each input went, in the order they were given — those held back after the others, and marked: what the
  * program came to on it, and the version that was tried where one was. For whoever runs the loop: what decides is
  * one count, a project's history is by version, and neither says which input it was that went wrong. (No writer
- * is told it: of the inputs held back a writer hears the one count, as before.)
+ * is told it: of the inputs held back a writer hears one count — how many of their runs were found wanting.)
  */
 const eachOf = (before: Verdict[][], after?: Verdict[][]) =>
   all.map((input, n) => ({ input, heldBack: n >= inputs.length, before: tally([before[n]]), ...(after && { after: tally([after[n]]) }) }));
@@ -367,7 +367,11 @@ async function round(): Promise<Record<string, unknown>> {
   // each. (And, where it is asked for, what the judge said of the latest that was found good.)
   const said = (ok: boolean) => inputs.flatMap((input, n) => before[n].filter((verdict) => verdict.ok === ok).slice(-1).map((verdict) => `- started with ${startedWith(input)}: ${verdict.notes ?? (ok ? "found good" : "found not good")}`));
   const wanting = said(false), good = tell === "all" ? said(true) : [];
-  if (wanting.length === 0 && !ask) {
+  // And of the inputs held back, how many of their runs were found wanting — that, and no more: where they decide, a
+  // program may be good on all it is shown and wanting still, and whoever writes is to know there is something to
+  // mend. (No more than a writer hears of them anyway: what a version that was tried came to on what decides is told.)
+  const held = before.slice(inputs.length).flat(), heldWanting = held.filter((verdict) => !verdict.ok).length;
+  if (wanting.length === 0 && heldWanting === 0 && !ask) {
     return { kept: false, from, before: was, each: eachOf(before), why: "Nothing was asked for: no run that may be shown was found wanting, and no `ask` says what else is wanted." };
   }
   const checked = "Runs of the program as it is were checked, and these";
@@ -379,6 +383,7 @@ async function round(): Promise<Record<string, unknown>> {
       ask,
       wanting.length > 0 && `${checked} were found wanting:\n${wanting.join("\n")}`,
       good.length > 0 && `${wanting.length > 0 ? "And these" : checked} were found good — what the judge said of each:\n${good.join("\n")}`,
+      heldWanting > 0 && `Runs of the program as it is on inputs that are held back, and not shown here, decide: ${heldWanting} of ${held.length} ${heldWanting === 1 ? "was" : "were"} found wanting.`,
       tried.length > 0 && `Tried before, from the program as it is — none was kept. Write something else:\n${tried.join("\n")}`,
       notJudged.length > 0 && `Written before, from the program as it is, and not judged: a run of each failed, and failed when it was made again. Whether that was the version's doing is not known — where it was, do not write that again:\n${notJudged.join("\n")}`,
     ].filter(Boolean).join("\n\n"), { install: false, ...(write !== undefined && { updateWith: write }) }));

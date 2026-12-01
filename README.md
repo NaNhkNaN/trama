@@ -146,7 +146,7 @@ The writer and the fixer are projects too, so the same loop improves them. `chec
 
 ```bash
 trama examples check-by-cases
-cp -R ~/.trama/projects/program-writer ~/.trama/projects/my-writer   # judge a copy, not the live default
+trama copy program-writer my-writer   # judge a copy, not the live default
 
 trama run improve \
   --arg project=my-writer --arg check=check-by-cases \
@@ -182,6 +182,7 @@ Nothing strategic is hardcoded in the runtime. Every role defaults to a real pro
 | **Program Writer** (`create` / `update`) | `program-writer` | `write-by-harness` | `create --with`, `update --with`, `trama config createWith` / `updateWith` |
 | **Crash Fixer** (auto-repair) | `program-fixer` | `repair-harness` | `run --fix-with`, `trama config repairWith` |
 | **Run Evaluator** (independent judge) | *(none)* | `check-by-command`, `check-by-cases` | `run --check`, `trama config --project <name> checkWith` |
+| **Version Validator** (what counts as "validated") | *(runtime rule: one run that does not fail)* | `validate-by-replay`, `check-by-cases` | `trama config --project <name> validateWith` |
 | **Coding Harness** | `pi` via `agent.instruct` | `coding-harness`, `harness-by-agent` | Run the harness project directly |
 | **Evolution Loop** | *(none)* | `improve-by-check` | Run the loop project directly |
 
@@ -288,7 +289,7 @@ const ran = await runProgram({
 await ctx.done({ status: ran.status, passed: ran.check?.ok ?? false });
 ```
 
-Also exported on `@trama-dev/runtime/runner`: `createProject`, `updateProject`, `addVersion`, `rollbackProject`, `readHistory`, `describeProject`, `describeProjects`, `replayProgram`, `replayAll`, `createWorkspace`, and `programGuide`.
+Also exported on `@trama-dev/runtime/runner`: `createProject`, `updateProject`, `addVersion`, `copyProject`, `rollbackProject`, `readHistory`, `describeProject`, `describeProjects`, `replayProgram`, `replayAll`, `createWorkspace`, and `programGuide`.
 
 Run `trama api` anytime to print the complete API reference, schema syntax, and example programs.
 
@@ -315,6 +316,7 @@ Run `trama api` anytime to print the complete API reference, schema syntax, and 
 | `trama add-version <name> <file>` | Validate and record a hand-written file as a candidate version without installing it (`--parent`, `--detail`, `--contract`). |
 | `trama history <name>` | Show version lineage and run outcomes (`--runs`, `--json`). |
 | `trama rollback <name> <version>` | Restore an earlier version (code and contract) as a new active version. |
+| `trama copy <project> <name>` | Make a new project as a copy of another (by name, or a project directory by path): its files, without its run records, history, or state. |
 | `trama describe [name]` | Show project description and I/O contracts (`--json` includes JSON Schema). |
 | `trama journal <name> [run]` | Inspect every bridge call and token/cost usage of a run (`--list`). |
 | `trama replay <name> [run]` | Re-run a program answering bridge calls from recorded journals (`--all`, `--loose`). |
@@ -353,17 +355,17 @@ Per-project defaults are managed with `trama config --project <name>`: `checkWit
 
 - **No sandboxing.** Programs, shell commands, and external agents run with the runner's OS permissions and environment variables (including API keys). `history/` and other project files are ordinary files on disk that a program with filesystem access can modify directly. If you need isolation, place it below trama — a container, VM, or dedicated OS user.
 - **Bridge-only replay.** `trama replay` intercepts calls that cross the runtime IPC bridge (`agent`, `tools`, `workspace`, runner). It does not intercept direct Node `fs`/network calls made outside the bridge, nor does it freeze system clocks or randomness.
-- **Validation executes the program.** `create`, `update`, and `add-version` run the program with the project's default arguments to verify it. Long-running servers pass 2 seconds after `ctx.ready()`; programs that invoke runner APIs (`runProgram`, `createProject`, etc.) pass when they make that call without executing the nested side effect.
+- **Validation executes the program — unless the project names its validator.** By default `create`, `update`, and `add-version` run the program with the project's default arguments to verify it. A project whose `meta.json` names a `validateWith` project has its new versions (`update`, `add-version`) judged by that project instead: the runtime does not run the candidate itself, a version found wanting is refused with the validator's notes, and it is not sent to the fixer. Under the default rule: Long-running servers pass 2 seconds after `ctx.ready()`; programs that invoke runner APIs (`runProgram`, `createProject`, etc.) pass when they make that call without executing the nested side effect.
 - **Temporary copies protect project files only.** Repair trials, validations, and checks work in copies of the project directory, but absolute paths, `--workspace` directories, and network requests hit the real system.
 - **Runner-API reach guard only.** The runner blocks a run (and its sub-runs) from modifying its own checker or fixer via runner APIs, and `--no-making` blocks all project mutations through the runner. OS-level filesystem protection remains your environment's responsibility.
-- **A `trama` inside a run belongs to that run — by default, not by force.** Everything a run starts (its shell commands, its program's process, pi's shell, an external agent) is told where the run's runner is through `TRAMA_RUNNER`. A `trama run`, `create`, `update`, `add-version`, `rollback`, `replay`, `describe`, or `history` started there asks that runner: it is metered under the run's budget, recorded in its journal (`asked` / `answered`), and held by `--no-making` and the reach guard like a call from the program. `trama config <key> <value>` and `trama examples <name>` are refused inside a run. A process that unsets `TRAMA_RUNNER` is a standalone runner again — this is routing, not a sandbox.
+- **A `trama` inside a run belongs to that run — by default, not by force.** Everything a run starts (its shell commands, its program's process, pi's shell, an external agent) is told where the run's runner is through `TRAMA_RUNNER`. A `trama run`, `create`, `update`, `add-version`, `copy`, `examples <name>`, `rollback`, `replay`, `describe`, or `history` started there asks that runner: it is metered under the run's budget, recorded in its journal (`asked` / `answered`), and held by `--no-making` and the reach guard like a call from the program. `trama config <key> <value>` is refused inside a run. A process that unsets `TRAMA_RUNNER` is a standalone runner again — this is routing, not a sandbox.
 - **Journals store call payloads.** Kept owner-readable for the last `journalRuns` runs; note that anything passed across the bridge (including credentials handled by a program) appears in the journal.
 
 **Where it stands (0.x):**
 
 trama ships as two packages — [`@trama-dev/runtime`](packages/runtime/README.md) and [`@trama-dev/cli`](packages/cli/README.md) — and is under active development (minor versions may change APIs; see [CHANGELOG.md](CHANGELOG.md)).
 
-- **Policy-as-programs is live:** `program-writer`, `program-fixer`, and all seven example harnesses/judges/loops are standalone TypeScript projects. Only `agent.generate` still formats schema instructions inside the runtime.
+- **Policy-as-programs is live:** `program-writer`, `program-fixer`, and all eight example harnesses/judges/validators/loops are standalone TypeScript projects. Only `agent.generate` still formats schema instructions inside the runtime.
 - **Early experimental evidence:** `coding-harness --arg programs=true` has been run modifying itself and creating tools, and `improve-by-check` has run improvement loops on both task programs and harnesses — so far only on small tasks and a single model family. Whether an evolved harness improves — and transfers to held-out tasks or other/weaker models — is empirical and model-dependent, not guaranteed by the runtime; trama supplies the versioning, held-back judging, and rollback machinery to measure what actually holds up. Evaluating the meta-programs themselves (writers and fixers) is bundled as `check-by-cases`; with real models from two providers (small cases), starting from a writer or fixer with one instruction deliberately removed so that some cases failed, the loop kept a better version in 18 of 18 runs — 12 of them decided by cases the rewriting agent was never shown — and, asked for a version that drops an instruction the cases need, rejected it as worse in 4 of 4. (A removal that no shown case exposed led to no rewrite at all.) The intact originals ship with the runtime and were within the rewriting agent's reach, so this is evidence that selection selects, not that a lost capability is rediscovered unaided.
 - **Not yet implemented:** Live mid-run resume from a journal (unlike durable execution engines, `trama replay` answers calls in a dry run rather than resuming live work from step N) and Windows support.
 

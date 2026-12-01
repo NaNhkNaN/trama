@@ -1,0 +1,19 @@
+{
+  "description": "A validator: says whether a version of a project's program will do by the runs of the project that are on record — the version is run with every call answered from the record, nothing carried out and nothing used, and is good where it gets through them all. Named as a project's validateWith.",
+  "parameters": {
+    "strict?": "boolean: whether a version is to ask what was asked and end with what the run ended with — for a change that is meant to change nothing (false) — the validator's own, said in its meta.json",
+    "program?": "string: the version, its text — handed by the runner to whoever validates a version, as all that follows is",
+    "workspace?": "string: where a copy of the project is, with the version for its program",
+    "project?": "string: where the project is: its record is there",
+    "reason?": "string: what the version is for — update, or version (one handed over)"
+  },
+  "returns": {
+    "ok": "boolean: whether the version gets through every run on record",
+    "notes": "string: which runs it does not get through, and where — or that it gets through each"
+  },
+  "input": {
+    "prompt": "A validator: holds a version of a project's program to the runs of the project that are on record.",
+    "args": {}
+  },
+  "createdAt": "2026-11-30T00:00:00.000Z"
+}

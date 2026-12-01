@@ -385,7 +385,7 @@ export function projectNamed(given: string, baseDir?: string): string {
   return join(projectsDir(), given);
 }
 
-export type RoleName = (typeof ROLES)[number] | "checkWith";
+export type RoleName = (typeof ROLES)[number] | "checkWith" | "validateWith";
 
 /**
  * The project a role names (`createWith`, `updateWith`, `repairWith`,

@@ -412,7 +412,7 @@ test("the loop holds one version of a fixer against another, by this checker and
 test("the checker says what it is for, takes and gives, and type-checks against the API a program has, as it is written", async (t) => {
   const said = await describeProject(EXAMPLE);
   assert.ok(said.description.length > 40);
-  assert.deepEqual(Object.keys(said.parameters), ["seconds?", "result?", "args?", "journal?", "run?", "used?", "workspace?"]);
+  assert.deepEqual(Object.keys(said.parameters), ["seconds?", "result?", "args?", "journal?", "run?", "used?", "workspace?", "program?", "project?", "reason?", "expect?", "files?", "says?", "none?"]);
   assert.deepEqual(said.schema.returns.required, ["ok", "score", "notes"]);
   const dir = makeTempDir("trama-types-");
   t.after(() => cleanupTempDir(dir));
@@ -462,4 +462,26 @@ test("what was handed over cannot be put where the program is — the writer lef
   assert.deepEqual([out.said.ok, out.said.score], [false, 0]);
   assert.match(out.said.notes, /^What was handed over could not be put where the program is, to be tried: .*Path escapes/);
   assert.doesNotMatch(readFileSync("/etc/hosts", "utf-8"), /ctx\.done/);
+});
+
+test("check-by-cases is a project's validator too: named as a project's validateWith it is handed a version, and no run — and holds it to the case that is among its own arguments", async (t) => {
+  const { addVersion } = await import("../packages/runtime/dist/index.js");
+  const CLI_ENTRY = join(REPO_ROOT, "packages", "cli", "dist", "index.js");
+  const home = makeTempDir("trama-cases-home-");
+  t.after(() => cleanupTempDir(home));
+  writeJson(join(home, ".trama", "config.json"), { maxRepairAttempts: 0 });
+  const at = (name) => join(home, ".trama", "projects", name);
+  createProjectFixture(at("counts"), { programSource: SAYS(1) });
+  cpSync(EXAMPLE, at("by-cases"), { recursive: true });
+  writeJson(join(at("counts"), "meta.json"), { ...readJson(join(at("counts"), "meta.json")), validateWith: "by-cases" });
+  // Its case, said from the command line as its other arguments are — text there, read as the list it writes.
+  execFileSync(process.execPath, [CLI_ENTRY, "config", "--project", "by-cases", "args.expect", '[{ "result": { "n": 2 } }, { "args": { "more": 1 }, "shape": { "n": "number" } }]'], { env: { ...process.env, HOME: home, TRAMA_RUNNER: "" }, stdio: "pipe" });
+  assert.deepEqual(readJson(join(at("by-cases"), "meta.json")).input.args, { seconds: 60, expect: [{ result: { n: 2 } }, { args: { more: 1 }, shape: { n: "number" } }] });
+  const quietly = (fn) => withEnv({ HOME: home }, () => captureConsole("warn", () => captureConsole("log", fn))).then(({ result }) => result.result);
+  assert.deepEqual(await quietly(() => addVersion("counts", SAYS(2))), { version: 2 });
+  await assert.rejects(quietly(() => addVersion("counts", SAYS(3))),
+    /The version is not put on record\.\nIt was found wanting by .*by-cases: What was written does not do what its case says \(1 of 2\): started with \{\} it gave \{"n":3\}, where "n" was to be 2\.$/);
+  // (With no case of its own, and handed none, it has no verdict to give: the version is not validated, and that is said.)
+  writeJson(join(at("by-cases"), "meta.json"), { ...readJson(join(at("by-cases"), "meta.json")), input: { prompt: "p", args: { seconds: 60 } } });
+  await assert.rejects(quietly(() => addVersion("counts", SAYS(2))), /It could not be validated by .*by-cases: The project asked for the validation failed: [^]*It is not said what the program is to do: "expect", "files" or "says"/);
 });

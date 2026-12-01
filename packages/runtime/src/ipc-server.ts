@@ -11,7 +11,7 @@ import type { ToolsWithCleanup } from "./tools.js";
 import type { Said } from "./outside-agent.js";
 import type { RunnerAgent } from "./agent.js";
 import type { RunContext } from "./context.js";
-import type { MakeRequest, ProgramResult, ProjectHistory, ReplayAllResult, ReplayRequest, ReplayResult, RolledBack, RunRequest, VersionMade } from "./runner-types.js";
+import type { MakeRequest, ProgramResult, ProjectCopied, ProjectHistory, ReplayAllResult, ReplayRequest, ReplayResult, RolledBack, RunRequest, VersionMade } from "./runner-types.js";
 import type { ProjectDescription } from "./contract.js";
 import { OFF_THE_RECORD, recordable, type Journal, type RecordedCall } from "./journal.js";
 import { LeftTheRecord, askAgain, besideTheRecord, type Replay, type RecordedCall as Replayed } from "./replay.js";
@@ -35,7 +35,7 @@ const MAX_STOPPED_AHEAD = 1024;
  */
 const OF_THE_RUNNER = new Set([
   "/run/program", "/run/stop",
-  "/project/create", "/project/update", "/project/version", "/project/rollback",
+  "/project/create", "/project/update", "/project/version", "/project/rollback", "/project/copy",
   "/project/history", "/project/mark", "/project/describe", "/project/replay",
 ]);
 
@@ -252,7 +252,7 @@ export interface IpcBackends {
    */
   run(request: RunRequest, stop: AbortSignal, seq: number): Promise<ProgramResult>;
   /** Make a project, or change one, on the program's behalf — until it is done or `stop` says to stop. */
-  make(request: MakeRequest, stop: AbortSignal, seq: number): Promise<RolledBack | VersionMade | void>;
+  make(request: MakeRequest, stop: AbortSignal, seq: number): Promise<RolledBack | VersionMade | ProjectCopied | void>;
   /** A project's history as it is on file: all of it, or the latest so many of its runs. */
   history(projectDir: string, runs?: number): ProjectHistory;
   /** The mark of what a run of a project is started with, where it is asked for with these arguments (see `inputMarkOf`). */
@@ -455,6 +455,11 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     "/project/rollback": route(
       { name: "string", version: "number", id: "optional string" },
       ({ id, ...asked }, connectionClosed, { seq }) => lasting(id, connectionClosed, stop => make({ kind: "rollback", ...asked }, stop, seq)),
+    ),
+    // A project made as a copy of one that is there: a making like any, though nothing is written for it, or run.
+    "/project/copy": route(
+      { name: "string", from: "string", id: "optional string" },
+      ({ id, ...asked }, connectionClosed, { seq }) => lasting(id, connectionClosed, stop => make({ kind: "copy", ...asked }, stop, seq)),
     ),
     // What a program reads of a project's history, it reads by its runner — files though they are, which it
     // could read itself: so it is on the run's record, and a replay is told what the run was told, and not

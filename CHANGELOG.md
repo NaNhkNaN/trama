@@ -2,6 +2,28 @@
 
 Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together under one version. (Through 0.8.0 there was a third with them, `@trama-dev/session`: see what 0.9.0 removed.)
 
+## Unreleased
+
+### Added
+
+- **What counts as validated is a project's to say: `validateWith`.** A version of a project's program — written by `trama update`, kept beside it (`--beside`), or handed over (`trama add-version`) — was validated by the runtime's one rule: a run of it in a copy, with the project's own arguments, that does not fail. That rule holds a program that asks its runner for something as far as its first asking, a writer or a judge by a branch written for it ("run by itself"), and a harness by asking a model, and paying. Now a project may name who validates its versions — `"validateWith"`, in its meta.json; `trama config --project <name> validateWith <project>` — as `checkWith` names who checks its runs. Where it does, the runtime does not run the candidate: it runs that project, handed `program` (the candidate's text), `workspace` (a copy of the project with the candidate for its program: a project that can be run), `project` (where the project is: its record is there) and `reason` (`update`, or `version`), and what it ends with is the verdict — `{ ok, notes? }`. A version found wanting is refused, with what the validator said, and is not sent to be mended: that is for a program that failed. A validation that could not be made — the validator failed, or ended with no verdict — is said as that. Who is named is found before anybody is asked to write.
+  - The validator's run is a run for that and nothing more, as a check's is: with a copy of the copy for its own workspace, no way to make projects or change them, not fixed, not checked, under the count the version is made under, on the validation's record (who it was, by its program and by what it was started with of its own; what it said) and with a journal of its own; `trama journal` shows it, and its own history says what its run was for (`for: "validate"`).
+  - **Who validates a project is out of the reach of that project's runs**, as who checks them is: a run cannot have its validator changed by its runner, and then have itself made anew.
+  - The refusal of 0.11.0 — a project that requires what it has no argument of its own for cannot be given a version — is of the runtime's own rule: a project that names who validates it is run, to be validated, with whatever that project runs it with.
+  - Where a project names nobody, everything is as it was. A project's first program (`trama create`) is validated by the runtime's rule still.
+- **A project made as a copy of another: `trama copy <project> <name>`, `copyProject(from, name)`.** Of one of yours by its name, or of any directory that is a project by its path: all that is in it, as it is — but the record of its runs, the history of its program, and what its program kept from run to run, which are that project's; a link in it is the link it was. Never over what bears the name. Nothing is run for it, and nothing validated: its program is on record from its first run, as one found. It is a making, and the runner's: in a run it is asked of the run's runner — by the run's program, or by a `trama` in its shell — on the run's record, and is not made where the run has no way to make projects (`--no-making`). (For "judge a copy, not the live one", where the READMEs said `cp -R`.)
+- **`validate-by-replay`**, an example: a validator by the record. A version is held to every run of the project that is on record — replayed with the version in the program's place, each call answered from the record, nothing carried out and nothing used — and is good where it gets through them all; with `strict`, where it asks what was asked and ends as the run ended. With no run on record it has no verdict, and says so.
+- **`check-by-cases` is a validator too**: named as a project's `validateWith`, it is handed a version by no run and holds it to the case among its own arguments (`expect`, `files`, `says`, `none` — set as its other arguments are: `trama config --project <copy> args.expect '[…]'`).
+
+### Changed
+
+- **`trama examples <name>` is a copy made by the same way**, and so in a run is made by the run's runner, where 0.11.0 refused it there. An example is copied where it is a project — what it says of itself can be read, and it has a program — and one that is taken says so with the command's own word on it (`--as <project>`).
+- **The loop (`improve-by-check`) tells whoever writes how many runs of the inputs held back were found wanting** — the count, and nothing of what they were. A program that was good on every input shown and wanting on those held back was asked for nothing ("Nothing was asked for"), and a round did nothing; it is asked to be better now. A round with nothing wanting anywhere, and no `ask`, asks for nothing, as before.
+
+### Known, and not decided
+
+- **A `trama` in a run's shell that was given another `HOME` than its runner's finds no project by its name where it looks for the project itself before it asks**: `trama run <name>`, `trama replay`, `trama history`, `trama journal`, `trama list` look in the home the command has. What is asked of the runner by a name — `create`, `update`, `add-version`, `copy`, `rollback`, `describe` — is among the runner's user's projects, whatever home the command has. (Found by a test written for it; a run whose shell has its runner's home, which is every run that does not say otherwise, is as it was.)
+
 ## 0.11.0 — 2026-11-30
 
 ### Added

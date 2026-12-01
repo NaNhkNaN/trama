@@ -232,6 +232,7 @@ function printJournal(path: string, records: JournalRecord[]): void {
           ? `${at}  the fix is asked of a project: run ${record.run}`
           : (record.purpose === "create" || record.purpose === "update") && record.seq === undefined ? `${at}  the program is asked of a project: run ${record.run}`
           : record.purpose === "check" ? `${at}  the check is asked of a project: run ${record.run}`
+          : record.purpose === "validate" && record.seq === undefined ? `${at}  the validation is asked of a project: run ${record.run}`
           : `${at}  #${String(record.seq).padEnd(3)} started ${record.purpose === "validate" ? "validation" : "run"} ${record.run}`);
         break;
       case "fix-request":
@@ -244,9 +245,11 @@ function printJournal(path: string, records: JournalRecord[]): void {
       case "check": {
         const who = `by ${whoChecked(record)}`;
         const used = record.used ? `  ${spentIn([asUsage(record.used)])}` : "";
+        // (On the record of a validation it is a version that was held, and not a run: said as that.)
+        const done = head?.purpose === "validate" ? "validated" : "checked";
         console.log(record.error !== undefined
-          ? `${at}  not checked ${who}: ${oneLine(record.error, 100)}${used}`
-          : `${at}  checked ${who}: ${record.ok ? "ok" : "not ok"}${record.score !== undefined ? `  score ${record.score}` : ""}${record.notes ? `  ${oneLine(record.notes, 80)}` : ""}${used}`);
+          ? `${at}  not ${done} ${who}: ${oneLine(record.error, 100)}${used}`
+          : `${at}  ${done} ${who}: ${record.ok ? "ok" : "not ok"}${record.score !== undefined ? `  score ${record.score}` : ""}${record.notes ? `  ${oneLine(record.notes, 80)}` : ""}${used}`);
         break;
       }
       case "exit": {

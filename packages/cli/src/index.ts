@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command } from "commander";
@@ -21,14 +21,12 @@ import {
   describeProject,
   describeProjects,
   failureOf,
-  projectsDir,
-  validateProjectName,
   configuration,
   setConfig,
   projectSettings,
   setForProject,
-  notInARun,
   withinARun,
+  copyProject,
   saidOfCheck,
   saidOfRollback,
 } from "@trama-dev/runtime/runner";
@@ -340,26 +338,21 @@ cli
     }
     // (By its name among them, and by nothing else: a path is no name.)
     if (!there.some((each) => each.name === name)) throw new Error(`There is no example named ${JSON.stringify(name)}: there are ${there.map((each) => each.name).join(", ")}.`);
-    // (A project among the user's that no runner made: not from inside a run, where nothing is changed but by the run's runner.)
-    notInARun("a copy of an example among your projects (trama examples <name>)", "made");
+    // (A making like any: the runner's — in a run, that run's, which is told where this command has the example.)
     const as = opts.as ?? name;
-    validateProjectName(as);
-    const to = join(projectsDir(), as);
-    mkdirSync(projectsDir(), { recursive: true });
-    // The name is taken by making its directory, which fails where anything is there: a copy is never laid over a project.
-    try {
-      mkdirSync(to);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      throw new Error(`There is a project named ${JSON.stringify(as)} already: give the copy another name (--as <project>).`);
-    }
-    try {
-      cpSync(join(from, name), to, { recursive: true });
-    } catch (err) {
-      rmSync(to, { recursive: true, force: true });
-      throw err;
-    }
+    const { dir: to } = await copyProject(join(from, name), as).catch((err: Error) => {
+      // (The copy's name is this command's to give: said how, where the one it has is taken.)
+      throw err.message.endsWith("give the copy another name.") ? new Error(`${err.message.slice(0, -1)} (--as <project>).`) : err;
+    });
     console.log(`${name} is among your projects${as === name ? "" : ` as ${as}`}: ${to}\nIt is yours, to read and change: its README.md says how it is used, and trama describe ${as} what it takes and gives.`);
+  }));
+
+cli
+  .command("copy <project> <name>")
+  .description("Make a project that is a copy of another — one of yours by its name, or a directory that is a project by its path: all that is in it, but the record of its runs")
+  .action(command(async (project: string, name: string) => {
+    const { dir } = await copyProject(project, name);
+    console.log(`${name} is among your projects, a copy of ${project}: ${dir}`);
   }));
 
 cli
@@ -417,7 +410,7 @@ cli
 cli
   .command("config [key] [value]")
   .description("What stands where a command says nothing — who writes (createWith, updateWith), who fixes (repairWith), the model, how many fixes are tried, what a run may use (budget.cost), the agents from outside (agents.<name>, as JSON): yours, in ~/.trama/config.json. With nothing, all of it as it holds; with a key, that; with a value, it is set")
-  .option("--project <name>", "Of a project, and not yours: who checks its runs (checkWith), its model and provider, and its own arguments (args.<name>) — what a run of it has where the run gives none")
+  .option("--project <name>", "Of a project, and not yours: who checks its runs (checkWith), who validates its versions (validateWith), its model and provider, and its own arguments (args.<name>) — what a run of it has where the run gives none")
   .option("--unset", "Take the key out")
   .action(command(async (key: string | undefined, value: string | undefined, opts: { project?: string; unset?: boolean }) => {
     if (opts.unset && value !== undefined) throw new Error("--unset takes a thing out: it is given no value.");

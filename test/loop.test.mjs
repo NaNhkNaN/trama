@@ -326,6 +326,26 @@ test("inputs held back decide, and are never shown: a version written to the inp
   assert.equal((await shown.round({ inputs: [A, B] })).result.result.kept, true);
 });
 
+test("a program found wanting on inputs held back alone is asked to be better all the same: whoever writes is told how many of those runs were wanting — and nothing of what they were", async (t) => {
+  // Good on what is shown, and not on what is held back: there is nothing to show, and something to mend.
+  const it = loopOver(t, SAYS(["a"]), [SAYS(["a", "c", "d"])]);
+  const { result: ran } = await it.round({ inputs: [A], heldBack: [C, D], runs: 2 });
+  assert.equal(ran.status, "done", ran.reason);
+  assert.deepEqual([ran.result.kept, ran.result.before, ran.result.after], [true, { ok: 0, of: 4, score: 0 }, { ok: 4, of: 4, score: 1 }]);
+  assert.equal(it.prompts[0].split("\n\nOutput the complete updated program.ts.")[0],
+    "Runs of the program as it is on inputs that are held back, and not shown here, decide: 4 of 4 were found wanting.");
+  // (With runs that may be shown found wanting too, it is said after them — and of one run, as of one.)
+  const both = loopOver(t, SAYS([]), [SAYS(["a", "c"])]);
+  await both.round({ inputs: [A], heldBack: [C] });
+  assert.equal(both.prompts[0].split("\n\nOutput the complete updated program.ts.")[0],
+    'Runs of the program as it is were checked, and these were found wanting:\n- started with {"word":"a"}: it is to say A, and said a\n\n' +
+    "Runs of the program as it is on inputs that are held back, and not shown here, decide: 1 of 1 was found wanting.");
+  // (And where none of them is wanting, nothing is said of them: a round with nothing to ask for asks for nothing.)
+  const { result: again } = await it.round({ inputs: [A], heldBack: [C, D], runs: 2 });
+  assert.match(again.result.why, /^Nothing was asked for/);
+  assert.equal(it.prompts.length, 1);
+});
+
 test("a round says how each input went, beside what decided: in the order they were given, those held back marked as that — what the program came to on it, and the version that was tried where one was", async (t) => {
   const it = loopOver(t, SAYS(["a"]), [SAYS(["a", "b", "c"])]);
   const { result: ran } = await it.round({ inputs: [A, B], heldBack: [C], runs: 2 });
@@ -802,8 +822,8 @@ test("tell=all: the writer is told what the judge said of the runs found good to
   const wanting = 'Runs of the program as it is were checked, and these were found wanting:\n- started with {"word":"b"}: used 10, and got it wrong';
   assert.equal(await told(SPENDS({ "*": 10 }, ["b"]), {}), `Use less.\n\n${wanting}`);
   assert.equal(await told(SPENDS({ "*": 10 }, ["b"]), { tell: "all" }), `Use less.\n\n${wanting}\n\nAnd these were found good — what the judge said of each:\n- started with {"word":"a"}: used 10`);
-  // (Nothing of what was held back, either way; and where none was wanting, what was said of the good is all there is to tell.)
-  assert.equal(await told(SPENDS({ a: 7, "*": 10 }, ["c"]), { tell: "all" }), 'Use less.\n\nRuns of the program as it is were checked, and these were found good — what the judge said of each:\n- started with {"word":"a"}: used 7\n- started with {"word":"b"}: used 10');
+  // (Of what was held back, how many of its runs were wanting and no more — its word, what the judge said of it, are not there; and where none that is shown was wanting, what was said of the good is told first.)
+  assert.equal(await told(SPENDS({ a: 7, "*": 10 }, ["c"]), { tell: "all" }), 'Use less.\n\nRuns of the program as it is were checked, and these were found good — what the judge said of each:\n- started with {"word":"a"}: used 7\n- started with {"word":"b"}: used 10\n\nRuns of the program as it is on inputs that are held back, and not shown here, decide: 1 of 1 was found wanting.');
   assert.equal(await told(SPENDS({ "*": 10 }), {}), "Use less.");
 });
 

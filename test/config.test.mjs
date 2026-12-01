@@ -104,7 +104,7 @@ await ctx.done({ sum: a + b });
   for (const [key, value, why] of [
     ["args.a", "two", /The arguments do not fit what .*sum takes/],
     ["args.c", "1", /sum does not take "c": it takes a, b\./],
-    ["args", "1", /"args" names nothing of a project's that is set here: checkWith, model, provider, and an argument of its own \(args\.<name>\)\./],
+    ["args", "1", /"args" names nothing of a project's that is set here: checkWith, validateWith, model, provider, and an argument of its own \(args\.<name>\)\./],
     ["checkWith", "nobody", /checkWith names no project: there is none at /],
     ["checkWith", "sum", /A project is not asked to check itself/],
     ["model", "", /"model" must be a non-empty string/],

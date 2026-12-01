@@ -62,7 +62,7 @@ const result = await runProgram({
 
 Key exports:
 - **Execution & evaluation:** `runProgram`, `replayProgram`, `replayAll`, `createWorkspace`
-- **Project & version lifecycle:** `createProject`, `updateProject`, `addVersion`, `rollbackProject`, `readHistory`, `describeProject`, `describeProjects`, `resolveProject`
+- **Project & version lifecycle:** `createProject`, `updateProject`, `addVersion`, `copyProject`, `rollbackProject`, `readHistory`, `describeProject`, `describeProjects`, `resolveProject`
 - **Configuration & inspection:** `configuration`, `setConfig`, `projectSettings`, `setForProject`, `programGuide`, `failureOf`
 
 ---
@@ -76,6 +76,7 @@ The runtime enforces mechanisms and hardcodes no policy:
 - **Versioned contracts:** `description`, `parameters`, and `returns` in `meta.json` validate inputs/outputs and snapshot with every version so rollbacks restore code and contract together.
 - **Version history:** Every `create`, `update`, `addVersion`, `repair`, and `rollback` is kept on record in `history/` with lineage and run verdicts. Run any past or candidate version without touching the live program (`version` option).
 - **Copy-on-trial repair:** Crashes are repaired in a temporary copy of the project's files and installed only if validation succeeds.
+- **Validation is the project's to define:** by default a new version (`createProject`, `updateProject`, `addVersion`) is validated by one run in a copy that does not fail. A project that names `validateWith` in its `meta.json` has its versions judged by that project instead — handed `{ program, workspace, project, reason }`, answering `{ ok, notes? }`.
 - **Independent checks & runner reach guards:** `checkWith` runs a separate judge project in a throwaway copy of the project after `ctx.done()`. The runner blocks any run (and its children) from modifying its own checker or fixer through the runner API; `making: false` disables project mutations through the runner. *(trama does not provide OS-level sandboxing.)*
 
 ### Bundled self-hosted policy programs

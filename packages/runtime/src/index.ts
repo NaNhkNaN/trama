@@ -1,15 +1,15 @@
 // @trama-dev/runtime runner surface — exported via "@trama-dev/runtime/runner"
 
 import { randomUUID } from "crypto";
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, statSync, rmSync } from "fs";
-import { join, resolve } from "path";
+import { cpSync, readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, statSync, rmSync } from "fs";
+import { join, relative, resolve, sep } from "path";
 import { piVersion } from "./pi-adapter.js";
 import { onAbort, throwIfAborted } from "./abort.js";
 import { createMeter, usageSince, type Meter, type UsageCount } from "./budget.js";
 import { LATEST_LOG_PATH } from "./context.js";
 import { readProjectMeta } from "./meta.js";
 import {
-  ensureProjectScaffold, isDirectory, loadConfig, loadProjectConfig, loadState, namesAPath,
+  ensureProjectScaffold, hasProjectMeta, isDirectory, loadConfig, loadProjectConfig, loadState, namesAPath,
   projectNamed, projectsDir, putInProject,
   resolveProject, validateProjectName,
 } from "./project.js";
@@ -19,7 +19,7 @@ import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import {
   validateProgram, writtenBy, shownPaths, RUNTIME_TYPES,
   runProgram as runHere, replayProgram as replayHere, replayAll as replayAllHere,
-  inputMarkOf as markHere, standingChecker,
+  inputMarkOf as markHere, standingChecker, validatorOf,
   tagged, failureOf, type AskedToMake, type Making,
 } from "./runner.js";
 import {
@@ -34,8 +34,8 @@ import { printJournals, whoChecked } from "./journal-view.js";
 import { openJournal } from "./journal.js";
 import { messageOf } from "./errors.js";
 
-export type { HistoryRun, HistoryVersion, ProjectHistory, RolledBack, VersionMade } from "./runner-types.js";
-import type { MakeRequest, ProjectHistory, RolledBack, VersionMade } from "./runner-types.js";
+export type { HistoryRun, HistoryVersion, ProjectCopied, ProjectHistory, RolledBack, VersionMade } from "./runner-types.js";
+import type { MakeRequest, ProjectCopied, ProjectHistory, RolledBack, VersionMade } from "./runner-types.js";
 import { heldNow, readHistory as historyHere, textIsOf, textOfVersion } from "./history.js";
 import { isDeepStrictEqual } from "util";
 import { contractOf, fitted, heldIn, markOfHeld, describeProject as describeHere, describeProjects as describeAllHere, type Held } from "./contract.js";
@@ -88,6 +88,7 @@ function withinReach(request: MakeRequest, asked: AskedToMake): void {
   let id: string | undefined;
   try { id = identityOf(realRootOf(resolveProject(request.name))); } catch { return; }
   const does = id === undefined ? undefined : asked.beyond.get(id);
+  if (does === "validates") throw new Error(`Project ${JSON.stringify(request.name)} is the one that validates this run's project, or that of a run it is part of: what checks a run, fixes it, or validates its project, is not that run's to change.`);
   if (does) throw new Error(`Project ${JSON.stringify(request.name)} is the one that ${does} this run, or a run it is part of: what checks a run, or fixes it, is not that run's to change.`);
 }
 
@@ -98,6 +99,7 @@ const resolvedNamed = (name: string | undefined): string | undefined =>
 /** How this runner makes or changes a project for a program that asks it to (see Making). */
 const making: Making = async (request, asked) =>
   (withinReach(request, asked), request.kind === "rollback") ? rollbackHere(request.name, request.version, asked)
+    : request.kind === "copy" ? copyHere(request.from, request.name, { signal: asked.signal })
     : request.kind === "version" ? addVersionHere(request.name, request.source, {
       parent: request.parent, detail: request.detail, description: request.description, parameters: request.parameters, returns: request.returns, signal: asked.signal,
     }, asked)
@@ -379,12 +381,13 @@ export function programGuide(): string {
     `A program is TypeScript, run as it is. What it has of the runtime it imports from "@trama-dev/runtime" (ctx, agent, tools, workspace): what a run was started with is ctx.input.args, and what the run gives is what the program hands to ctx.done(result), which ends it. Where what was asked cannot be done — an argument that is no good, a model that could not be asked — the program ends the run with ctx.fail(reason): the run has failed with those words, and no fix of the program is asked for, as one is where a program throws.\n\n` +
     `What a project takes and gives is said in its meta.json — "description", "parameters", "returns" — and a run of it is held to that: arguments that do not fit are a run that is not begun, a result that does not fit is a done that failed, and what either has beside what was said is left out, and said. ` +
     `From a command line every argument is text (--arg name=value): where a number, a boolean, an object or a list is declared, text that writes one is read as it (--arg 'opts={"deep": true}'). ` +
-    `What a run is given is laid over the project's own arguments — those it was made with (trama create --arg; "input"."args" in its meta.json), which it is also validated with: a parameter the project has an argument of its own for is never missing from a run of it, required or not. ` +
+    `What a run is given is laid over the project's own arguments — those it was made with (trama create --arg; "input"."args" in its meta.json), which it is also validated with where it names nobody to validate its versions ("validateWith"): a parameter the project has an argument of its own for is never missing from a run of it, required or not. ` +
     `It is written as a Schema is: a field by its kind — "string", "number", "boolean", "object" for an object whatever its fields, "json" for any value (and, where that is the whole of what a project gives, for none) — with what it is after a colon, an object by its fields, a list by the shape of its items in brackets, and a field that may be absent with a "?" at the end of its name:\n` +
     `  { "description": "Counts the words of a text.", "parameters": { "text": "string: the text", "loud?": "boolean" }, "returns": { "words": "number", "lines": [{ "n": "number" }] } }\n` +
     `It is the project's, and not its program's: an update of the program does not change it — unless whoever asks for the update says what it is to be from then on (trama update --contract). A version is a program and what the project took and gave when it was made: trama rollback goes back to both, and a version is run by its number (--at-version) under its own.\n\n` +
     `A program you wrote yourself is made a project by trama create <name> "<what it is for>" --program <file> (with --contract and --arg, as it needs them): it is validated as it is, and is the project's first version — and one that is there is given a version more by trama add-version <name> <file>. A program does the same of its runner: createProject(name, prompt, { program }), addVersion(name, source).\n\n` +
     `Whole programs to start from — a harness, the loop that improves a project, a judge of a run — come with the command line: trama examples.\n\n` +
+    `A project is made as a copy of another — one of yours by its name, or a directory that is a project by its path — by trama copy <project> <name>: all that is in it, but the record of its runs. A program does the same of its runner: copyProject(from, name).\n\n` +
     `The runtime's API:\n${RUNTIME_TYPES}\n\n` +
     `Programs, for what one looks like:\n${examples}`
   );
@@ -450,6 +453,9 @@ function saidFor(
 
 /** A project's own arguments held to what it takes: a project that cannot be run with what it is made with cannot be validated. */
 function fitsItsOwn(projectDir: string, meta: ProjectMeta): void {
+  // (The runtime's own rule, and its alone: a project that names who validates its versions is run, to be
+  // validated, with whatever that project runs it with.)
+  if (meta.validateWith != null) return;
   try {
     fitted(projectDir, undefined, meta);
   } catch (err) {
@@ -469,6 +475,7 @@ export function projectSettings(name: string): Record<string, unknown> {
   const meta = readProjectMeta(resolveProject(name));
   return {
     ...(meta.checkWith != null && { checkWith: meta.checkWith }),
+    ...(meta.validateWith != null && { validateWith: meta.validateWith }),
     ...(meta.provider != null && { provider: meta.provider }),
     ...(meta.model != null && { model: meta.model }),
     args: meta.input.args ?? {},
@@ -525,13 +532,14 @@ function saidWith(projectDir: string, name: string, key: string, text?: string):
       throw new Error(`${name} does not take ${JSON.stringify(arg)}: it takes ${takes.join(", ") || "no arguments"}.`);
     }
     next.input = { ...next.input, args: held.args ?? {} };
-  } else if ((top === "checkWith" || top === "model" || top === "provider") && arg === undefined) {
+  } else if ((top === "checkWith" || top === "validateWith" || top === "model" || top === "provider") && arg === undefined) {
     next = { ...meta };
     if (text === undefined) delete next[top]; else next[top] = text;
     if (top === "checkWith" && text !== undefined) standingChecker(projectDir, text);
+    if (top === "validateWith" && text !== undefined) validatorOf(projectDir, next);
     loadProjectConfig(projectDir, next);
   } else {
-    throw new Error(`${JSON.stringify(key)} names nothing of a project's that is set here: checkWith, model, provider, and an argument of its own (args.<name>).`);
+    throw new Error(`${JSON.stringify(key)} names nothing of a project's that is set here: checkWith, validateWith, model, provider, and an argument of its own (args.<name>).`);
   }
   return JSON.stringify(next, null, 2);
 }
@@ -643,7 +651,7 @@ function keepPrepared(prepared: Prepared, label?: string): void {
 async function validateCandidate(
   projectDir: string, backend: Backend, candidate: string, config: TramaConfig, prepared: Prepared,
   signal: AbortSignal | undefined, asked: Asked, byItself = false,
-  more: { meter?: Meter; writtenBy?: { by: string; used: { calls: number; tokens: number; cost: number } }; says?: string; maxRepairAttempts?: number } = {},
+  more: { meter?: Meter; reason?: "create" | "update"; writtenBy?: { by: string; used: { calls: number; tokens: number; cost: number } }; says?: string; maxRepairAttempts?: number } = {},
 ): Promise<{ validated: Awaited<ReturnType<typeof validateProgram>>; kept: boolean }> {
   let as: string | undefined, alone: string | undefined;
   if (config.agentChanges === "keep" && !byItself) {
@@ -785,7 +793,7 @@ async function writeValidateInstall(projectDir: string, how: {
     onRecord = true;
     // (A version that is to be kept beside the program is the program's text and no more: it is validated in the
     // project as it is, where it will be run — not with what its writer made beside it, which is not kept.)
-    const { validated, kept } = await validateCandidate(projectDir, backend, candidate, config, prepared, signal, asked, how.beside !== undefined, { meter: how.meter, ...(by && { writtenBy: by }), ...(how.says && { says: how.says.text }), ...(how.handed !== undefined && { maxRepairAttempts: 0 }) });
+    const { validated, kept } = await validateCandidate(projectDir, backend, candidate, config, prepared, signal, asked, how.beside !== undefined, { meter: how.meter, reason: how.reason, ...(by && { writtenBy: by }), ...(how.says && { says: how.says.text }), ...(how.handed !== undefined && { maxRepairAttempts: 0 }) });
     stillTheProject();
     if (how.beside) return keepBeside(projectDir, validated, how.prompt, how.beside.parent, how.says?.held);
     const version = installValidatedProgram(projectDir, validated, how.reason, how.prompt, how.from?.version, how.says);
@@ -916,7 +924,11 @@ async function addVersionHere(
     // What it is made to take and give, where whoever hands it over says: it is validated under that, and kept under it.
     const { says } = saidFor(projectDir, name, readProjectMeta(projectDir), options);
     shownUnder(asked.label).log(`Validating a version of "${name}"...`);
-    const validated = await validateProgram(projectDir, backendFor(config, asked), source, {
+    // (The count it is made under: what a project that validates it uses of a model is counted there.)
+    const meter = meterFor(config, asked);
+    const validated = await validateProgram(projectDir, backendFor(config, asked, meter), source, {
+      meter,
+      reason: "version",
       timeout: config.defaultTimeout,
       // (As it was handed over, or not at all: a fix would be another text than the one its writer answers for.)
       maxRepairAttempts: 0,
@@ -1080,6 +1092,8 @@ async function updateHere(
     // (A state that cannot be read is said now, and nothing is asked for: whoever writes is shown what the program has kept.)
     loadState(projectDir);
     const meta = readProjectMeta(projectDir);
+    // (Who validates it, where the project names somebody: found now — before anybody is asked to write, and paid.)
+    validatorOf(projectDir, meta);
     // What the project is to take and give from this version on, where whoever asks says.
     const { says } = saidFor(projectDir, name, meta, options);
     otherwise = says !== undefined && markOfHeld(projectDir, says.held) !== heldNow(projectDir)?.mark;
@@ -1109,6 +1123,74 @@ async function updateHere(
   say.log(beside ? `Version ${version} of ${name} is on record, beside its program. Run with: trama run ${name} --at-version ${version}` : `Updated ${name}. Run with: trama run ${name}`);
   if (otherwise && !beside) say.log(`${name} takes and gives otherwise from version ${version} on (trama describe ${name}).`);
   return { version };
+}
+
+/**
+ * Make a project that is a copy of a directory that is a project: one of
+ * the user's by its name, or any by its path — an example, a judge to be
+ * changed for one use. All that is in it is in the copy, as it is; but what
+ * the runtime made there of its runs — their record, the history of its
+ * program, what its program kept from run to run — is that project's, and
+ * the copy begins with none. Nothing is run for it, and nothing validated:
+ * its program is on record from its first run, as one found.
+ *
+ * Never over what bears the name already. Resolves with where the copy is.
+ *
+ * Called from inside a running program it is carried out by that program's
+ * runner, as a making is: on the run's record, and not where the run has no
+ * way to make projects.
+ */
+export async function copyProject(from: string, name: string, options?: { signal?: AbortSignal }): Promise<ProjectCopied> {
+  const bridge = parentBridge();
+  if (!bridge) return copyHere(from, name, options);
+  // (A path a program names is named from where the program is: the runner does not share its working directory.)
+  return overBridge(bridge, "/project/copy", { name, from: resolvedNamed(from) }, options?.signal);
+}
+
+/** What the runtime makes in a project of its runs: no part of a copy of it. */
+const OF_ITS_RUNS = ["logs", "history", "state.json"];
+
+async function copyHere(from: string, name: string, options?: { signal?: AbortSignal }): Promise<ProjectCopied> {
+  validateProjectName(name);
+  if (typeof from !== "string" || from.trim() === "") throw new Error("A copy is of a project: one of yours by its name, or a directory by its path.");
+  const named = projectNamed(from);
+  let source: string | undefined;
+  try {
+    const root = realRootOf(named);
+    if (statSync(root, { throwIfNoEntry: false })?.isDirectory() && hasProjectMeta(root) && statSync(join(root, "program.ts"), { throwIfNoEntry: false })?.isFile()) source = root;
+  } catch { /* (What cannot be looked at is no project to copy.) */ }
+  if (source === undefined) throw new Error(`${named} is no project: a project is a directory with what it says of itself (meta.json) and its program (program.ts).`);
+  // (And what it says of itself is to be read: a copy of what no run could read would be a project in name.)
+  readProjectMeta(source);
+  throwIfAborted(options?.signal);
+
+  const projectDir = join(projectsDir(), name);
+  mkdirSync(projectsDir(), { recursive: true });
+  try {
+    // The name is taken by making its directory, which fails where anything is there: a copy is never laid over a project.
+    mkdirSync(projectDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`There is a project named ${JSON.stringify(name)} already: give the copy another name.`);
+    throw err;
+  }
+  const made = identityOf(projectDir);
+  try {
+    const root = source;
+    cpSync(root, projectDir, {
+      recursive: true,
+      // (A link in it is the link it was: to what is beside it in the copy, and not back into what it was copied from.)
+      verbatimSymlinks: true,
+      filter: (path) => {
+        const within = relative(root, path);
+        return !(within !== "" && !within.includes(sep) && (OF_ITS_RUNS.includes(within) || within.startsWith(".trama-")));
+      },
+    });
+  } catch (err) {
+    // (The directory made just now, and it alone, is taken away again.)
+    if (identityOf(projectDir) === made) rmSync(projectDir, { recursive: true, force: true });
+    throw err;
+  }
+  return { dir: projectDir };
 }
 
 export async function listProjects(): Promise<void> {

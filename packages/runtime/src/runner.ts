@@ -6,8 +6,8 @@ import {
 import { join, dirname, relative, resolve } from "path";
 import { createHash, randomBytes } from "crypto";
 import type { OutsideAgent, ShellResult } from "./types.js";
-import type { Beyond, Check, MakeRequest, RunOptions, ProgramResult, ReplayAllResult, ReplayOptions, ReplayResult, RolledBack, VersionMade } from "./runner-types.js";
-import { readProjectMeta } from "./meta.js";
+import type { Beyond, Check, MakeRequest, RunOptions, ProgramResult, ReplayAllResult, ReplayOptions, ReplayResult, ProjectCopied, RolledBack, VersionMade } from "./runner-types.js";
+import { readProjectMeta, type ProjectMeta } from "./meta.js";
 import { describeProject, describeProjects, fitted, withHeld, type Held } from "./contract.js";
 import { createReplay, readRecording, runsToReplay, saysTheSame, type Recording, type Replay } from "./replay.js";
 import { onAbort, rejectOnAbort, throwIfAborted } from "./abort.js";
@@ -971,9 +971,14 @@ export async function validateProgram(
      * in has this for its meta.json — and not under what the project says yet.
      */
     says?: string;
+    /** What the candidate is for: a project's first program, its next, or a version handed over. (Told to who validates it, where the project names somebody.) */
+    reason?: "create" | "update" | "version";
   },
 ): Promise<{ source: string; repairedError?: string; alone?: string }> {
   const { journalRuns = 0, signal, as = projectDir, timeout, maxRepairAttempts, label, env, askedFor } = options;
+  // Who validates it, where the project names somebody: found before anything is begun — a version that could not be
+  // validated as it was to be is not tried.
+  const validator = validatorOf(projectDir);
   // (What is written down, and handed on, is what a validation is known to take: nothing else that came with it.)
   const limits = { timeout, maxRepairAttempts };
   // Recorded with the project, though run in a copy of it. `budget` is for the record: the backend is what holds to it.
@@ -1005,6 +1010,13 @@ export async function validateProgram(
     const { says } = options;
     if (says !== undefined) inDirOfCopy(realRootOf(trialDir), () => stageFile(trialDir, "meta.json", says).commit());
 
+    // Where the project names who validates its versions, that project says whether this one will do, and the
+    // runtime's own rule — the run below — is not applied: the candidate is as it was handed over, or it is refused.
+    if (validator !== undefined) {
+      const result = await validatedBy(validator, candidate, trialDir, { projectDir, reason: options.reason, timeout, label, env, signal, meter: options.meter, journal });
+      return { result, repair: undefined, left: candidate };
+    }
+
     const execution = await executeProgram({
       ...limits,
       projectDir: trialDir,
@@ -1031,7 +1043,8 @@ export async function validateProgram(
     }
   });
   const { result, repair, left } = await journalled(journal, backend, async () => (await validatedIn(as)) ?? (await validatedIn(projectDir))!);
-  if (result.status === "failed") throw new Error(failureOf(result.reason));
+  // (What a validator said is said in its words: it is no program that failed.)
+  if (result.status === "failed") throw new Error(validator !== undefined ? String(result.reason) : failureOf(result.reason));
   return { source: left, repairedError: repair?.error, ...(alone === undefined ? {} : { alone }) };
 }
 
@@ -1055,11 +1068,31 @@ function checkerOf(options: RunOptions): string | undefined {
  * and another than the one that names it.
  */
 export function standingChecker(projectDir: string, named: unknown): string {
-  if (typeof named !== "string" || named.trim() === "") {
-    throw new Error(`Malformed meta.json in ${projectDir} — "checkWith" is to name a project: by a path, or by its name among the user's projects.`);
-  }
   // (A path the project says is said from where the project is: not from wherever its runner happens to be.)
-  return checkerAt(projectDir, named, projectAt(projectDir));
+  return checkerAt(projectDir, namedFor("checkWith", projectDir, named), projectAt(projectDir));
+}
+
+/** What a project names for a role of its own, in its meta.json — who checks its runs, who validates its versions: held to what such a name is. */
+function namedFor(role: "checkWith" | "validateWith", projectDir: string, named: unknown): string {
+  if (typeof named !== "string" || named.trim() === "") {
+    throw new Error(`Malformed meta.json in ${projectDir} — "${role}" is to name a project: by a path, or by its name among the user's projects.`);
+  }
+  return named;
+}
+
+/**
+ * Who judges — the checker of a run, the validator of a version — said by
+ * what it is, and not only by where: one that was changed is another. By its
+ * program; and by what it is started with of its own — the arguments its
+ * meta.json says, under what it is handed: a checker by a command whose
+ * command was changed is another checker too, its program the same.
+ */
+function whoJudges(project: string): { by: string; program?: string; with?: string } {
+  let program: string | undefined;
+  try { program = fingerprint(guardPath(project, "program.ts"))?.sha256; } catch { /* (It has none to be told by: its run will say so.) */ }
+  let own: string | undefined;
+  try { own = inputMarkOf(project); } catch { /* (What it says of itself is not to be read: its run will say so.) */ }
+  return { by: project, ...(program !== undefined && { program }), ...(own !== undefined && { with: own }) };
 }
 
 function checkerAt(projectDir: string, named: string, baseDir?: string): string {
@@ -1068,15 +1101,17 @@ function checkerAt(projectDir: string, named: string, baseDir?: string): string 
   return checker;
 }
 
+const NO_VERDICT_OF_A_VERSION = "The project asked for the validation answered with no verdict: its result is to be { ok, notes? } — whether the version will do (true or false), and why where it says (a text).";
 const NO_VERDICT = "The project asked for the check answered with no verdict: its result is to be { ok, score?, notes? } — whether the work is good (true or false), how good where it says (a number), and why where it says (a text).";
 const STOPPED_CHECK = "The run was stopped before its check was made.";
+const STOPPED_VALIDATION = "It was stopped before it was validated.";
 
 /** What a checker ended with, held to what a verdict is: that, and nothing else it said. */
-function verdictOf(ended: unknown): Pick<Check, "ok" | "score" | "notes"> {
+function verdictOf(ended: unknown, none = NO_VERDICT): Pick<Check, "ok" | "score" | "notes"> {
   const { ok, score, notes } = (ended !== null && typeof ended === "object" ? ended : {}) as Record<string, unknown>;
-  if (typeof ok !== "boolean") throw new Error(NO_VERDICT);
-  if (score != null && (typeof score !== "number" || !Number.isFinite(score))) throw new Error(NO_VERDICT);
-  if (notes != null && typeof notes !== "string") throw new Error(NO_VERDICT);
+  if (typeof ok !== "boolean") throw new Error(none);
+  if (score != null && (typeof score !== "number" || !Number.isFinite(score))) throw new Error(none);
+  if (notes != null && typeof notes !== "string") throw new Error(none);
   return { ok, ...(score != null && { score }), ...(notes != null && { notes }) };
 }
 
@@ -1106,14 +1141,7 @@ async function checkedBy(
 ): Promise<Check> {
   const { projectDir, journal, signal } = run;
   const began = performance.now(), before = run.meter.counted();
-  // Who checks is said by what it is, and not only by where: a checker that was changed is another checker.
-  let program: string | undefined;
-  try { program = fingerprint(guardPath(checker, "program.ts"))?.sha256; } catch { /* (It has none to be told by: its run will say so.) */ }
-  // And by what it is started with of its own — the arguments its meta.json says, under what it is handed of the run:
-  // a checker by a command whose command was changed is another checker too, its program the same.
-  let own: string | undefined;
-  try { own = inputMarkOf(checker); } catch { /* (What it says of itself is not to be read: its run will say so.) */ }
-  const by = { by: checker, ...(program !== undefined && { program }), ...(own !== undefined && { with: own }) };
+  const by = whoJudges(checker);
   let found: Pick<Check, "ok" | "score" | "notes"> | { error: string };
   try {
     if (signal?.aborted) throw new Error(STOPPED_CHECK);
@@ -1163,6 +1191,97 @@ async function checkedBy(
   const check: Check = { ...by, ...found };
   console.log(tagged(run.label, saidOfCheck(check)));
   return check;
+}
+
+// --- A version validated by a project (see ProjectMeta.validateWith) ---
+
+/**
+ * The project a version of a project's program is validated by, where the
+ * project names one (`validateWith`, in its meta.json): held to what such a
+ * name is, a project that is there, and another than the one that names it.
+ * None, where it names none: a version is then validated by the runtime's
+ * own rule (see `validateProgram`).
+ */
+export function validatorOf(projectDir: string, meta?: ProjectMeta): string | undefined {
+  // (Of a project that is there: one that somebody moved away is said to be gone, and not that a file of it cannot be read.)
+  const named: unknown = (meta ?? readProjectMeta(projectAt(projectDir))).validateWith;
+  if (named == null) return undefined;
+  // (A path the project says is said from where the project is: as of who checks its runs.)
+  const validator = resolveRoleProject("validateWith", namedFor("validateWith", projectDir, named), { baseDir: projectAt(projectDir) });
+  if (realRootOf(validator) === realRootOf(projectDir)) throw new Error("A project is not asked to validate itself: validateWith names the project itself.");
+  return validator;
+}
+
+/**
+ * Have a candidate program validated by a project: the validator's program
+ * is run, and what it ends with is the verdict — `{ ok, notes? }`. It is
+ * handed the candidate (`program`: its text), where a copy of the project
+ * is with the candidate for its program (`workspace`: a project that can be
+ * run, and the one the candidate would be validated in by the runtime's own
+ * rule), where the project itself is (`project`: its record is there), and
+ * what the candidate is for (`reason`). How it validates is its own: runs of
+ * the copy, a replay of the project's record, cases — or nothing.
+ *
+ * Its run is a run for that and nothing more, as a check's is: with a copy
+ * of the copy for its own workspace, no way to make projects or change
+ * them, not fixed where it fails, not checked, under the count the
+ * validation is made under, on the validation's record — and with a journal
+ * of its own in the validator's project.
+ *
+ * What comes of it is how the validation ended: done, where the validator
+ * found the candidate good; failed, with what it said, where it did not —
+ * or with why no verdict was had. It does not throw. (A candidate found
+ * wanting is not sent to be mended: that is for a program that failed.)
+ */
+async function validatedBy(
+  validator: string,
+  candidate: string,
+  trialDir: string,
+  held: {
+    projectDir: string; reason?: string; timeout: number; label?: string;
+    env?: Record<string, string>; signal?: AbortSignal; meter?: Meter; journal: Journal;
+  },
+): Promise<ProgramResult> {
+  const { journal, signal, meter } = held;
+  const began = performance.now(), before = meter?.counted();
+  const who = whoJudges(validator);
+  let found: Pick<Check, "ok" | "score" | "notes"> | { error: string };
+  try {
+    if (signal?.aborted) throw new Error(STOPPED_VALIDATION);
+    found = await withTempDir("trama-validator-", async (privateDir) => {
+      // (A copy of the copy, and its own: what the validator does there is thrown away with it, and the one it is
+      // handed is as it was for whatever it then does with that.)
+      const { copy } = copyProjectWith(trialDir, privateDir);
+      const ended = await runRoleProgram({
+        project: validator,
+        purpose: "validate",
+        asking: "validation",
+        workspaceDir: copy,
+        timeout: held.timeout,
+        parentLabel: held.label,
+        env: held.env,
+        signal,
+        args: { program: candidate, workspace: trialDir, project: realRootOf(held.projectDir), ...(held.reason !== undefined && { reason: held.reason }) },
+      }, {
+        depth: 1,
+        parent: { run: journal.run, journal: journal.path },
+        started: (started, path) => { if (started) journal.note("child", { run: started, journal: path, purpose: "validate" }); },
+        above: meter,
+      });
+      return verdictOf(ended, NO_VERDICT_OF_A_VERSION);
+    });
+  } catch (err) {
+    found = { error: signal?.aborted ? STOPPED_VALIDATION : messageOf(err) };
+  }
+  const used = meter !== undefined && before !== undefined ? usageSince(meter, before) : undefined;
+  journal.note("check", { ...who, ms: Math.round(performance.now() - began), ...(used !== undefined && used.calls > 0 && { used }), ...found });
+  const inALine = (text: string) => { const line = text.replace(/\s+/g, " ").trim(); return line.length > 200 ? `${line.slice(0, 200)}…` : line; };
+  if ("error" in found) {
+    console.log(tagged(held.label, `[trama] not validated by ${validator}: ${inALine(found.error)}`));
+    return { status: "failed", reason: `It could not be validated by ${validator}: ${found.error}` };
+  }
+  console.log(tagged(held.label, `[trama] validated by ${validator}: ${found.ok ? "ok" : "not ok"}${found.notes ? ` — ${inALine(found.notes)}` : ""}`));
+  return found.ok ? { status: "done" } : { status: "failed", reason: `It was found wanting by ${validator}${found.notes ? `: ${found.notes}` : "."}` };
 }
 
 // --- Replaying a recorded run (see replay.ts) ---
@@ -1320,7 +1439,7 @@ export interface AskedToMake extends Pick<AskedFor, "parent" | "started" | "abov
  * The runner is handed it by what starts runs (the runner surface): it is
  * that which knows how a program is written, and it stands on this.
  */
-export type Making = (request: MakeRequest, asked: AskedToMake) => Promise<RolledBack | VersionMade | void>;
+export type Making = (request: MakeRequest, asked: AskedToMake) => Promise<RolledBack | VersionMade | ProjectCopied | void>;
 
 /** What a run is told when a program asked for it, rather than a person or a host. */
 interface AskedFor {
@@ -1333,7 +1452,7 @@ interface AskedFor {
   /** The count of what the run that asked uses of a model: what this one uses is counted there too, and held to it. */
   above?: Meter;
   /** What the runner made the run for, where it made it itself: a fix asked of a project, a check, the writing of a project's first program or of an update. (A check is not checked in its turn, whatever its project says.) */
-  purpose?: "fix" | "check" | "create" | "update";
+  purpose?: "fix" | "check" | "create" | "update" | "validate";
   /** What is out of the reach of the run that asked: it is out of this one's too. */
   beyond?: Beyond;
   /**
@@ -1495,7 +1614,9 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   requireProject(projectDir);
   // Nor is it fixed where the project is out of the asking run's reach: what checks that run, or fixes it (see `Beyond`).
   const itDoes = askedFor?.beyond?.get(identityOf(realRootOf(projectDir)) ?? "");
-  const withheld = askerCannot ?? (itDoes && `it ${itDoes} the run that asked for this one, or a run that one is part of — and what checks a run, or fixes it, is not that run's to change`);
+  const withheld = askerCannot ?? (itDoes && (itDoes === "validates"
+    ? `it validates the project of the run that asked for this one, or of a run that one is part of — and what checks a run, fixes it, or validates its project, is not that run's to change`
+    : `it ${itDoes} the run that asked for this one, or a run that one is part of — and what checks a run, or fixes it, is not that run's to change`));
 
   const config = loadProjectConfig(projectDir);
   const timeout = checkedTimeout(options.timeout ?? config.defaultTimeout);
@@ -1518,11 +1639,17 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
         say: (line) => console.log(tagged(options.label, line)),
       });
   // Who checks the run, where it is checked: found now as well — a run that could not be checked as it was to be is not begun.
-  const checkWith = askedFor?.purpose === "check" ? undefined : checkerOf(options);
+  // (A check is not checked in its turn, nor is a validation.)
+  const checkWith = askedFor?.purpose === "check" || askedFor?.purpose === "validate" ? undefined : checkerOf(options);
   // What is out of the run's reach, by its runner: who checks it and who fixes it — and whatever was out of the
   // reach of the run that asked for it. What judges a run is not that run's to change.
   const beyond = new Map(askedFor?.beyond);
-  for (const [dir, does] of [[checkWith, "checks"], [repairWith, "fixes"]] as const) {
+  // (And who validates the versions of its project: a run that could change that could have itself made anew by
+  // what it then passes. One that is named and cannot be found is nothing a run is kept from: it is said where a
+  // version is asked for.)
+  let validator: string | undefined;
+  try { validator = validatorOf(projectDir); } catch { /* (Said where it is needed.) */ }
+  for (const [dir, does] of [[checkWith, "checks"], [repairWith, "fixes"], [validator, "validates"]] as const) {
     const id = dir === undefined ? undefined : identityOf(realRootOf(dir));
     if (id !== undefined && !beyond.has(id)) beyond.set(id, does);
   }

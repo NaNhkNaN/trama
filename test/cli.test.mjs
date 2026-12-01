@@ -369,7 +369,7 @@ test("the command line says what a program is, for whoever writes one themselves
   assert.ok(api.stdout.includes(`A project is a directory — ${join(fakeHome, ".trama", "projects")}/<name> — with its program (program.ts) and what it says of itself (meta.json).`), api.stdout.slice(0, 400));
   assert.match(api.stdout, /imports from "@trama-dev\/runtime"[^\n]*ctx\.input\.args[^\n]*ctx\.done\(result\)/);
   // And that a run's arguments are laid over the project's own, so that what the project has one for is never missing.
-  assert.match(api.stdout, /What a run is given is laid over the project's own arguments — those it was made with \(trama create --arg; "input"\."args" in its meta\.json\), which it is also validated with: a parameter the project has an argument of its own for is never missing from a run of it, required or not\./);
+  assert.match(api.stdout, /What a run is given is laid over the project's own arguments — those it was made with \(trama create --arg; "input"\."args" in its meta\.json\), which it is also validated with where it names nobody to validate its versions \("validateWith"\): a parameter the project has an argument of its own for is never missing from a run of it, required or not\./);
   // And nothing of what an earlier trama had and this one has not: a count of iterations and a bound on them, a session.
   assert.doesNotMatch(api.stdout, /maxIterations|ctx\.iteration|\biteration: number|in a session|session layer/);
   // How what a project takes and gives is written: in words, and once as it looks.
@@ -533,14 +533,16 @@ test("the examples go where the command line goes: they are in what is packed of
   mkdirSync(installed, { recursive: true });
   for (const entry of ["package.json", "dist"]) cpSync(join(CLI, entry), join(installed, entry), { recursive: true });
   symlinkSync(join(REPO_ROOT, "node_modules"), join(installed, "node_modules"), "dir");
-  writeJson(join(installed, "examples", "only-here", "meta.json"), { description: "The one that came with it." });
+  // (An example is a project: what it says of itself can be read, and it has a program.)
+  writeJson(join(installed, "examples", "only-here", "meta.json"), { description: "The one that came with it.", input: { prompt: "p", args: {} } });
   writeText(join(installed, "examples", "only-here", "program.ts"), "// here\n");
   // (Three directories above an installed command line's dist is node_modules: a package named examples is nobody's examples.)
   writeJson(join(apart, "node_modules", "examples", "not-this", "meta.json"), { description: "Somebody else's package." });
   // And among them: what says nothing of what it is for, what is no project at all, and one that cannot be read whole.
   writeJson(join(installed, "examples", "silent", "meta.json"), {});
   writeText(join(installed, "examples", "notes", "read-me.txt"), "no project");
-  writeJson(join(installed, "examples", "broken", "meta.json"), { description: "Cannot be copied." });
+  writeJson(join(installed, "examples", "broken", "meta.json"), { description: "Cannot be copied.", input: { prompt: "p", args: {} } });
+  writeText(join(installed, "examples", "broken", "program.ts"), "// here too\n");
   writeText(join(installed, "examples", "broken", "sealed.txt"), "kept from being read");
   chmodSync(join(installed, "examples", "broken", "sealed.txt"), 0o000);
   const trama = (...args) => runNodeCommand([join(installed, "dist", "index.js"), ...args], { cwd: apart, env: { ...process.env, HOME: fakeHome } });
@@ -555,6 +557,10 @@ test("the examples go where the command line goes: they are in what is packed of
   assert.match(half.stderr, /^Error: .*EACCES/);
   assert.deepEqual(readdirSync(join(fakeHome, ".trama", "projects")), ["only-here"]);
   assert.equal((await trama("examples", "notes")).exitCode, 1);
+  // Nor is one copied that is a project in name: it says nothing a run could read of what it is started with.
+  const silent = await trama("examples", "silent");
+  assert.equal(silent.exitCode, 1, silent.stdout);
+  assert.deepEqual(readdirSync(join(fakeHome, ".trama", "projects")), ["only-here"]);
 });
 
 test("what goes with the command line is the runtime, and nothing else of trama's: there is no session layer — not among the packages, not in what the command line depends on, not in what is built, published, or shown to whoever writes a program", async () => {
