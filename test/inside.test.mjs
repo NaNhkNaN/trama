@@ -296,7 +296,7 @@ test("a command in a run's shell is told of the run's runner by the run's key, a
     const ran = await commanding(at, [SAYS, `cat "$TRAMA_RUNNER"`]);
     assert.equal(typeof ran.result.runner, "string");
     assert.deepEqual(ran.result.ran[0], [0, `${ran.result.runner}||`, ""]);
-    assert.deepEqual(Object.keys(JSON.parse(ran.result.ran[1][1])).sort(), ["key", "port", "v"]);
+    assert.deepEqual(Object.keys(JSON.parse(ran.result.ran[1][1])).sort(), ["dir", "key", "port", "v"]);
     const inWorkspace = await commanding(at, [SAYS], { args: { commands: [SAYS], where: "workspace" }, workspaceDir: where });
     assert.deepEqual(inWorkspace.result.ran[0], [0, `${inWorkspace.result.runner}||`, ""]);
     // (A command that is given variables of its own has them, and is told of the runner all the same — by the runner, and not by them.)
@@ -560,4 +560,52 @@ process.stdout.write(JSON.stringify([res.status, await res.text()]));
     assert.deepEqual(records.filter((record) => record.kind === "asked" || record.kind === "answered" || record.kind === "child").map((record) => record.kind), []);
     assert.equal(existsSync(join(at("other"), "logs", "journal")), false);
   });
+});
+
+test("in a run, trama's own directory is the runner's: a trama in the run's shell that was given another HOME runs, lists and reads the runner's user's projects, and so does the run's program — and a runner's file that does not say where leaves a command the home it has", async (t) => {
+  const { fakeHome, at } = home(t);
+  const elsewhere = makeTempDir("trama-inside-elsewhere-");
+  t.after(() => cleanupTempDir(elsewhere));
+  // A program that finds a project by its name itself, and reads what is the user's: with what it has of the runtime.
+  createProjectFixture(at("finds"), { programSource: `import { ctx } from "@trama-dev/runtime";
+import { configuration, projectsDir, resolveProject } from "@trama-dev/runtime/runner";
+await ctx.done({ other: resolveProject("other"), projects: projectsDir(), attempts: configuration().maxRepairAttempts, home: process.env.HOME });
+` });
+  await withEnv({ HOME: fakeHome }, async () => {
+    const ran = await quietly(() => runProgram({ projectDir: at("commander"), timeout: 300_000, args: { env: { HOME: elsewhere }, commands: [
+      `${TRAMA} run other --json`, `${TRAMA} history other --json`, `${TRAMA} list`, `${TRAMA} journal other --list`, `${TRAMA} config maxRepairAttempts`, "echo $HOME",
+    ] } }));
+    assert.equal(ran.status, "done", ran.reason);
+    const [run, history, list, journal, config, itsHome] = ran.result.ran;
+    assert.deepEqual([run[0], JSON.parse(run[1] || "null"), run[2]], [0, { status: "done", result: { said: "hello" } }, ""]);
+    assert.deepEqual([history[0], JSON.parse(history[1] || "null")?.versions.length, history[2]], [0, 1, ""]);
+    assert.deepEqual([list[0], /^\s*other\b/m.test(list[1]), /^\s*commander\b/m.test(list[1]), list[2]], [0, true, true, ""], list[1]);
+    assert.deepEqual([journal[0], journal[1].trim().split("\n").length >= 1 && !/No /.test(journal[1]), journal[2]], [0, true, ""], journal[1]);
+    // (The configuration that holds for the run: the runner's user's has 0, and a home with none has what holds by itself.)
+    assert.deepEqual(config, [0, "0", ""]);
+    // The command had the home it was given, and nothing was looked for, or made, there.
+    assert.deepEqual([itsHome[1], readdirSync(elsewhere)], [elsewhere, []]);
+
+    // And the run's program, started with another home.
+    const found = await quietly(() => runProgram({ projectDir: at("finds"), timeout: 60_000, env: { HOME: elsewhere } }));
+    assert.deepEqual(found.result, { other: at("other"), projects: join(fakeHome, ".trama", "projects"), attempts: 0, home: elsewhere });
+    assert.deepEqual(readdirSync(elsewhere), []);
+  });
+
+  // A file that says where the runner is and not where its directory is — an older runner's — or says it as no path is
+  // said, or is of another version: a command told of it has its own home's projects. (What is only read asks no runner.)
+  const own = makeTempDir("trama-inside-own-");
+  t.after(() => cleanupTempDir(own));
+  createProjectFixture(join(own, ".trama", "projects", "only-here"), { programSource: HELLO });
+  for (const [n, said] of [{ v: 1, port: 1, key: "k".repeat(64) }, { v: 1, port: 1, key: "k".repeat(64), dir: [join(fakeHome, ".trama")] }, { v: 1, port: 1, key: "k".repeat(64), dir: "relative/.trama" }, { v: 2, port: 1, key: "k".repeat(64), dir: join(fakeHome, ".trama") }].entries()) {
+    const file = join(own, `runner-${n}.json`);
+    writeJson(file, said);
+    const listed = await runNodeCommand([CLI_ENTRY, "list"], { cwd: REPO_ROOT, env: { ...process.env, HOME: own, TRAMA_RUNNER: file } });
+    assert.deepEqual([listed.exitCode, /^\s*only-here\b/m.test(listed.stdout), /^\s*other\b/m.test(listed.stdout)], [0, true, false], JSON.stringify(said));
+  }
+  // (And one that says it: the directory it names.)
+  const says = join(own, "runner-says.json");
+  writeJson(says, { v: 1, port: 1, key: "k".repeat(64), dir: join(fakeHome, ".trama") });
+  const listed = await runNodeCommand([CLI_ENTRY, "list"], { cwd: REPO_ROOT, env: { ...process.env, HOME: own, TRAMA_RUNNER: says } });
+  assert.deepEqual([listed.exitCode, /^\s*only-here\b/m.test(listed.stdout), /^\s*other\b/m.test(listed.stdout)], [0, false, true], listed.stdout);
 });

@@ -18,7 +18,7 @@ import { stageFileInProject, stagedNameFor } from "./replace-file.js";
 import { readProjectMeta } from "./meta.js";
 import { describeJson, isJsonObject } from "./serializable.js";
 import { messageOf } from "./errors.js";
-import { notInARun } from "./bridge-client.js";
+import { dirOfTheRunner, notInARun } from "./bridge-client.js";
 import { claimWaitedFor } from "./claim.js";
 
 // --- Locating the runtime itself ---
@@ -41,8 +41,13 @@ export function runtimeVersion(): string | undefined {
   return cachedRuntimeVersion;
 }
 
-/** Where the user's trama data lives (`~/.trama`). */
-export const tramaDir = (): string => join(homedir(), ".trama");
+/**
+ * Where the user's trama data lives: `~/.trama` — or, of a process that a
+ * run started, where the run's runner has it (see `dirOfTheRunner`): in a
+ * run there is one such directory, the runner's, whatever home a program or
+ * a command of the run was given.
+ */
+export const tramaDir = (): string => dirOfTheRunner() ?? join(homedir(), ".trama");
 
 /** Where the user's projects live (`~/.trama/projects`), each a directory by its name. */
 export const projectsDir = (): string => join(tramaDir(), "projects");

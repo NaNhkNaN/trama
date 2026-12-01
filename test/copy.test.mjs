@@ -139,9 +139,7 @@ test("in a run a copy is the runner's to make: asked by the run's program, and b
 });
 
 test("what a trama in a run's shell asks its runner for by a name — a project described, a copy made — is among the runner's user's projects, whatever home the command was given: nothing is looked for, or made, in that home", async (t) => {
-  // (So far, and no further: a command that finds a project itself before it asks — trama run <name>, trama history,
-  // trama journal, trama list — looks in the home it was given, and finds none there. Known, and not decided: see the
-  // CHANGELOG. This holds what is so by design.)
+  // (And so of a command that finds a project itself before it asks — trama run <name>, trama history: see inside.test.mjs.)
   const it = home(t);
   const elsewhere = makeTempDir("trama-copy-elsewhere-");
   t.after(() => cleanupTempDir(elsewhere));

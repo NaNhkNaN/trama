@@ -17,12 +17,9 @@ Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together und
 
 ### Changed
 
+- **In a run, trama's own directory is the runner's.** The file a run's runner writes for what the run starts (`TRAMA_RUNNER`) says where that runner's directory is (`dir`: its user's `~/.trama` — configuration, projects), and a process of the run — its program, a command in its shell — has that one, whatever `HOME` it was given. A `trama run <name>`, `replay`, `history`, `journal`, `list` or `config <key>` typed in a run's shell that was started with another home looked for the project, or the configuration, in that home, and found none; what was asked of the runner by a name (`create`, `update`, `describe`) was the runner's already. A file that does not say — a runner's before this — leaves a command the home it has, as before; the file's version is 1 still, and an older `trama` in a newer run reads it as it did. `~/…` is the process's own home, as before.
 - **`trama examples <name>` is a copy made by the same way**, and so in a run is made by the run's runner, where 0.11.0 refused it there. An example is copied where it is a project — what it says of itself can be read, and it has a program — and one that is taken says so with the command's own word on it (`--as <project>`).
 - **The loop (`improve-by-check`) tells whoever writes how many runs of the inputs held back were found wanting** — the count, and nothing of what they were. A program that was good on every input shown and wanting on those held back was asked for nothing ("Nothing was asked for"), and a round did nothing; it is asked to be better now. A round with nothing wanting anywhere, and no `ask`, asks for nothing, as before.
-
-### Known, and not decided
-
-- **A `trama` in a run's shell that was given another `HOME` than its runner's finds no project by its name where it looks for the project itself before it asks**: `trama run <name>`, `trama replay`, `trama history`, `trama journal`, `trama list` look in the home the command has. What is asked of the runner by a name — `create`, `update`, `add-version`, `copy`, `rollback`, `describe` — is among the runner's user's projects, whatever home the command has. (Found by a test written for it; a run whose shell has its runner's home, which is every run that does not say otherwise, is as it was.)
 
 ## 0.11.0 — 2026-11-30
 

@@ -27,7 +27,7 @@ import { RUNNER_FILE_VERSION } from "./bridge-client.js";
 import { openJournal, type Journal } from "./journal.js";
 import { messageOf } from "./errors.js";
 import { canonicalJson } from "./serializable.js";
-import { checkedRepairAttempts, checkedTimeout, ensureProjectScaffold, loadProjectConfig, loadState, requireProject, saveState } from "./project.js";
+import { checkedRepairAttempts, checkedTimeout, ensureProjectScaffold, loadProjectConfig, loadState, requireProject, saveState, tramaDir } from "./project.js";
 import { ownProgram, OWN_FIXER, resolveRoleProject } from "./own-programs.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import { contractForVersion, copyToHistory, noteRun, programHashOf, readHistory, recordAsFound, textOfVersion, versionWith } from "./history.js";
@@ -447,8 +447,9 @@ async function runProgramOnce(options: RunOnceOptions): Promise<RunOnceResult> {
         resumed: ctx.resumed,
         yieldReason: ctx.yieldReason,
       });
-      // Beside it, and as private: where the runner is and the run's other key, for what the run starts.
-      runnerFile = writeInitFile(initDir, { v: RUNNER_FILE_VERSION, port, key }, "runner.json");
+      // Beside it, and as private: where the runner is and the run's other key, for what the run starts — and where
+      // this runner's own directory is: what the run starts looks there, and not in whatever home it was given.
+      runnerFile = writeInitFile(initDir, { v: RUNNER_FILE_VERSION, port, key, dir: tramaDir() }, "runner.json");
 
       const program = spawn(process.execPath, ["--import", TSX_LOADER, guardPath(projectDir, options.entry ?? "program.ts")], {
         cwd: projectDir,

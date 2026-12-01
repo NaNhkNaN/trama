@@ -5,6 +5,7 @@
 
 import { readFileSync } from "fs";
 import { Agent, request } from "http";
+import { isAbsolute } from "path";
 import { fileURLToPath } from "url";
 import type { Workspace } from "./types.js";
 import { onAbort } from "./abort.js";
@@ -193,6 +194,38 @@ function ofTheRun(file: string): Bridge {
   const bridge: Bridge = { init: {}, call: callsTo(String(port), key, unanswered) };
   byKey = { file, bridge };
   return bridge;
+}
+
+/** What the file of a run's runner said of where the runner's own directory is: read once, by the file. */
+let itsDir: { file: string; dir: string | undefined } | undefined;
+
+/**
+ * Where trama's own directory is — its user's configuration, their
+ * projects — for a process that a run started: the runner's, as the file
+ * TRAMA_RUNNER names says (`dir`). A name said in a run is a name among the
+ * projects of the runner that is asked for it, and what is read there
+ * without asking is read where that runner would read it — whatever home
+ * the process was given: a run's program, and a command in its shell, may be
+ * started with another.
+ *
+ * None, where this process is told of no run — or of one whose file is not
+ * there, is of another version, or does not say (a runner before this was
+ * written): the directory is then the one in the process's own home, as it
+ * was. It does not throw: that such a file is no runner's to ask is said
+ * where something is asked by it (see `ofTheRun`).
+ */
+export function dirOfTheRunner(): string | undefined {
+  const file = process.env.TRAMA_RUNNER;
+  if (!file) return undefined;
+  if (itsDir?.file === file) return itsDir.dir;
+  let dir: string | undefined;
+  try {
+    const said: unknown = JSON.parse(readFileSync(file, "utf-8"));
+    const { v, dir: named } = (said !== null && typeof said === "object" ? said : {}) as Record<string, unknown>;
+    if (v === RUNNER_FILE_VERSION && typeof named === "string" && isAbsolute(named)) dir = named;
+  } catch { /* (No such file, or none that can be read: see above.) */ }
+  itsDir = { file, dir };
+  return dir;
 }
 
 /**
