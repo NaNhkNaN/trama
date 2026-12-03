@@ -546,7 +546,7 @@ test("createAgent hands the backend what a call asks for and nothing it did not,
 // pi is real, its catalog is a models.json of the test's, and nothing leaves
 // the machine.
 import { createServer as createModelServer } from "node:http";
-import { writeFileSync as writeModelFile } from "node:fs";
+import { mkdirSync as makeDir, writeFileSync as writeModelFile } from "node:fs";
 import { join as joinPath } from "node:path";
 
 /**
@@ -583,12 +583,18 @@ async function fakeProvider(t, reply, config = "plain") {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const at = `http://127.0.0.1:${server.address().port}`;
   const agentDir = makeTempDir("trama-pi-agent-");
-  const cwd = makeTempDir("trama-pi-cwd-");
+  // (pi looks for a project's skills in every directory above the one it works in, as far as the root of its
+  // repository. The one it works in here is in a repository of its own: what is above the temp directory — the home
+  // of whoever runs the tests, where TMPDIR is under it, with the skills they keep there — is none of the call's.)
+  const above = makeTempDir("trama-pi-above-");
+  makeDir(joinPath(above, ".git"));
+  const cwd = joinPath(above, "cwd");
+  makeDir(cwd);
   t.after(() => {
     server.closeAllConnections();
     server.close();
     cleanupTempDir(agentDir);
-    cleanupTempDir(cwd);
+    cleanupTempDir(above);
   });
   writeModelFile(joinPath(agentDir, "models.json"), JSON.stringify({
     providers: {

@@ -409,7 +409,7 @@ test("the loop stops without deciding where there is nothing to decide by — no
   // What it is to be told: which project, which judge — by what it says it takes (its meta.json), a round without them
   // is not begun: no program is started for it, and nothing is on record.
   for (const [args, why] of [
-    [{ project: undefined }, /The arguments do not fit what .*improve takes — project: expected string, got undefined\. It takes: project, check, inputs\?, heldBack\?, runs\?, ask\?, from\?, by\?, margin\?, confirm\?, tell\?, write\?\./],
+    [{ project: undefined }, /The arguments do not fit what .*improve takes — project: expected string, got undefined\. It takes: project, check, inputs\?, heldBack\?, runs\?, ask\?, from\?, by\?, margin\?, confirm\?, atMost\?, atMostOf\?, tell\?, write\?\./],
     [{ check: undefined }, /improve takes — check: expected string, got undefined\./],
     [{ project: undefined, projct: "words" }, /improve takes — project: expected string, got undefined\. Not taken, and left out: "projct"\./],
   ]) {
@@ -710,6 +710,165 @@ test("by=score: a version is kept where its mean score is higher by more than th
   const tied = loopOver(t, SPENDS({ "*": 10 }), [SPENDS({ "*": 9.5 })], WEIGHS);
   assert.equal((await tied.round({ inputs: [A, B], ask: "Use less.", margin: 0.1 })).result.result.why,
     "Version 1 stays: 2 of 2 runs of version 2 were found good as 2 of 2 were, at a mean score of 2.3539 where it was 2.3026 — not better by more than 0.1, and the one before is the one that is known.");
+});
+
+/** A program that asks its model so many times — by its word, where that is said — before it says the word: in capitals where it knows it. */
+const ASKS_THEN_SAYS = (turns, good) => `import { ctx, agent } from "@trama-dev/runtime";
+const TURNS: number | Record<string, number> = ${JSON.stringify(turns)}, GOOD: string[] = ${JSON.stringify(good)};
+const { word } = ctx.input.args as { word: string };
+for (let turn = 0; turn < (typeof TURNS === "number" ? TURNS : TURNS[word] ?? 1); turn++) await agent.complete({ messages: [{ role: "user", content: "turn " + turn }] });
+await ctx.done({ said: GOOD.includes(word) ? word.toUpperCase() : word });
+`;
+
+test("atMost: a version that is the better is kept where a run of it uses no more than so many times what a run of the earliest version on record does — by the runner's own count, input by input; and at any price where no price is said", async (t) => {
+  let priced = true;
+  const original = llm.complete;
+  llm.complete = async (_request, call) => { call.used({ model: "p/m", input: 500, output: 0, cacheRead: 0, cacheWrite: 0, cost: priced ? 0.5 : 0 }); return { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }; };
+  t.after(() => { llm.complete = original; });
+  const first = ASKS_THEN_SAYS(1, ["a"]), before = { ok: 1, of: 2, score: 0.5 }, after = { ok: 2, of: 2, score: 1 };
+  const counts = "2 of 2 runs were found good where 1 of 2 were, at a mean score of 1 where it was 0.5";
+  const stays = (uses, atMost) => ({ kept: false, from: 1, to: 2, before, after, uses,
+    why: `Version 1 stays: 2 of 2 runs of version 2 were found good where 1 of 2 were, at a mean score of 1 where it was 0.5 — the better by that; and a run of it uses ${uses} times what a run of version 1 does, where ${atMost} times is the most it may.` });
+  const isKept = (uses, atMost) => ({ kept: true, from: 1, to: 2, before, after, uses, why: `Version 2 is kept: ${counts}. A run of it uses ${uses} times what a run of version 1 did (${atMost} times at the most).` });
+  for (const [what, program, candidate, args, expected] of [
+    ["twice as much, where three times is allowed", first, ASKS_THEN_SAYS(2, ["a", "b"]), { atMost: 3 }, isKept(2, 3)],
+    ["as much as is allowed, and no more", first, ASKS_THEN_SAYS(3, ["a", "b"]), { atMost: "3" }, isKept(3, 3)],
+    ["five times as much, where three times is allowed", first, ASKS_THEN_SAYS(5, ["a", "b"]), { atMost: 3 }, stays(5, 3)],
+    ["five times as much, and no price said", first, ASKS_THEN_SAYS(5, ["a", "b"]), {}, { kept: true, from: 1, to: 2, before, after, why: `Version 2 is kept: ${counts}.` }],
+    // Each input counts once: three times as much on one and as much on the other is twice as much — whatever the runs of the dearer input come to among them all (by those it would be one and a half times).
+    ["twice as much, input by input, where one and three quarters is allowed", ASKS_THEN_SAYS({ a: 1, b: 3 }, ["a"]), ASKS_THEN_SAYS({ a: 3, b: 3 }, ["a", "b"]), { atMost: 1.75 }, stays(2, 1.75)],
+  ]) {
+    const it = loopOver(t, program, [candidate]);
+    const { result: ran, messages } = await it.round({ inputs: [A, B], ask: "Say every word in capitals.", ...args });
+    assert.deepEqual(ran.result, expected, `${what}\n${messages.join("\n")}`);
+    assert.deepEqual([it.program(), it.versions().length], [expected.kept ? candidate.trim() : program, expected.kept ? 3 : 2], what);
+  }
+
+  // Whoever writes is told the price beforehand — and, of a version that was the better and not kept for it, what it used: or it would be written again.
+  const told = loopOver(t, first, [ASKS_THEN_SAYS(5, ["a", "b"]), ASKS_THEN_SAYS(2, ["a", "b"])]);
+  await told.round({ inputs: [A, B], ask: "Say every word in capitals.", atMost: 3 });
+  const { result: second } = await told.round({ inputs: [A, B], ask: "Say every word in capitals.", atMost: 3 });
+  assert.deepEqual([second.result.kept, second.result.from, second.result.to, second.result.uses, told.versions().length], [true, 1, 3, 2, 4]);
+  const price = "A run of the new version may use 3 times what a run of version 1 uses of its model, at the most: a version that is the better and uses more than that is not kept.";
+  assert.equal(told.prompts[0].split("\n\nOutput the complete updated program.ts.")[0],
+    `Say every word in capitals.\n\n${price}\n\nRuns of the program as it is were checked, and these were found wanting:\n- started with {"word":"b"}: it is to say B, and said b`);
+  assert.ok(told.prompts[1].includes("- version 2: 2 of 2 runs found good, at a mean score of 1, where the program as it is has 1 of 2 at 0.5. A run of it used 5 times what a run of version 1 does, more than it may. What it changed, as a diff from the program as it is:"), told.prompts[1]);
+  // (Without a price nothing of it is said: the tests above hold what a writer is told, whole.)
+
+  // Where a run has no cost — a model without a price — it is by its tokens.
+  priced = false;
+  const unpriced = loopOver(t, first, [ASKS_THEN_SAYS(5, ["a", "b"])]);
+  assert.deepEqual((await unpriced.round({ inputs: [A, B], ask: "Say every word in capitals.", atMost: 3 })).result.result, stays(5, 3));
+  assert.deepEqual(unpriced.lines().map((line) => [line.version, line.used.tokens, line.used.cost]), [[1, 500, 0], [1, 500, 0], [2, 2500, 0], [2, 2500, 0]]);
+  priced = true;
+
+  // What it is held to is what was used by all the runs there are — those made again to confirm with the first.
+  const again = loopOver(t, first, [ASKS_THEN_SAYS(2, ["a", "b"])]);
+  const { result: confirmed } = await again.round({ inputs: [A], heldBack: [B], ask: "Say every word in capitals.", atMost: 2, confirm: 1 });
+  assert.deepEqual([confirmed.result.kept, confirmed.result.uses, confirmed.result.confirmed], [true, 2, 1]);
+
+  // Programs that ask no model use nothing: there is nothing to hold a price to, and the round says so.
+  const free = loopOver(t, SAYS(["a"]), [SAYS(["a", "b"])]);
+  assert.deepEqual((await free.round({ inputs: [A, B], ask: "Say every word in capitals.", atMost: 2 })).result.result,
+    { kept: true, from: 1, to: 2, before, after, why: `Version 2 is kept: ${counts}. (What a run of it uses against a run of the version its price is of is on no record: \`atMost\` held nothing back.)` });
+
+  // And what will not do for a price ends the round in words, with nothing run. (What is no number is refused before that, by what the loop says it takes.)
+  for (const atMost of [0, -1]) {
+    const none = loopOver(t, first, []);
+    const { result: refused } = await none.round({ inputs: [A, B], atMost });
+    assert.deepEqual([refused.status, refused.reason, none.lines().length], ["failed", '"atMost" is how many times what a run of the earliest version uses a run of the new version may use: more than 0.', 0], String(atMost));
+  }
+  for (const atMostOf of [0, 1.5]) {
+    const none = loopOver(t, first, []);
+    const { result: refused } = await none.round({ inputs: [A, B], atMost: 3, atMostOf });
+    assert.deepEqual([refused.status, refused.reason, none.lines().length], ["failed", '"atMostOf" is the version a price is of, by its number: 1 or more.', 0], String(atMostOf));
+  }
+});
+
+test("atMost is of the earliest version on record, round after round — not of the program as it is, which would let every version kept use as much again; and of the version that is named, where one is (atMostOf)", async (t) => {
+  const original = llm.complete;
+  llm.complete = async (_request, call) => { call.used({ model: "p/m", input: 500, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0.5 }); return { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }; };
+  t.after(() => { llm.complete = original; });
+  const [first, second, third] = [ASKS_THEN_SAYS(1, ["a"]), ASKS_THEN_SAYS(2, ["a", "b"]), ASKS_THEN_SAYS(4, ["a", "b", "c"])];
+  const asked = { inputs: [A, B, C], ask: "Say every word in capitals.", atMost: 3 };
+  const it = loopOver(t, first, [second, third, third]);
+  // A round: twice what the first uses, and kept.
+  assert.deepEqual((await it.round(asked)).result.result, { kept: true, from: 1, to: 2, before: { ok: 1, of: 3, score: 0.3333 }, after: { ok: 2, of: 3, score: 0.6667 }, uses: 2,
+    why: "Version 2 is kept: 2 of 3 runs were found good where 1 of 3 were, at a mean score of 0.6667 where it was 0.3333. A run of it uses 2 times what a run of version 1 did (3 times at the most)." });
+  // The next: the better again, at twice what the program as it is uses — within the price, were it of that; four times what the first uses, and not kept.
+  assert.deepEqual((await it.round(asked)).result.result, { kept: false, from: 3, to: 4, before: { ok: 2, of: 3, score: 0.6667 }, after: { ok: 3, of: 3, score: 1 }, uses: 4,
+    why: "Version 3 stays: 3 of 3 runs of version 4 were found good where 2 of 3 were, at a mean score of 1 where it was 0.6667 — the better by that; and a run of it uses 4 times what a run of version 1 does, where 3 times is the most it may." });
+  assert.deepEqual([it.program(), it.versions().length], [second.trim(), 4]);
+  // Whoever wrote it was told which version the price is of, and how far the program as it is had come of it.
+  assert.ok(it.prompts[0].includes("A run of the new version may use 3 times what a run of version 1 uses of its model, at the most: a version that is the better"), it.prompts[0]);
+  assert.ok(it.prompts[1].includes("A run of the new version may use 3 times what a run of version 1 uses of its model, at the most — and a run of the program as it is uses 2 times that: a version that is the better"), it.prompts[1]);
+  // And of the version that is named — the program as it is, here — it is twice, and kept: told as tried before, with what it used of that version.
+  const { result: named } = await it.round({ ...asked, atMostOf: 3 });
+  assert.deepEqual([named.result.kept, named.result.from, named.result.to, named.result.uses], [true, 3, 5, 2]);
+  assert.match(named.result.why, /A run of it uses 2 times what a run of version 3 did \(3 times at the most\)\.$/);
+  assert.ok(it.prompts[2].includes("A run of the new version may use 3 times what a run of version 3 uses of its model, at the most: a version that is the better"), it.prompts[2]);
+  assert.ok(it.prompts[2].includes("- version 4: 3 of 3 runs found good, at a mean score of 1, where the program as it is has 2 of 3 at 0.6667. A run of it used 2 times what a run of version 3 does."), it.prompts[2]);
+  assert.deepEqual([it.program(), it.versions().length], [third.trim(), 6]);
+});
+
+/** One that asks its model so many times in its first runs, and so many after: what its first runs use, the next do not. */
+const ASKS_MORE_LATER = (first, then, after, good) => `import { ctx, agent } from "@trama-dev/runtime";
+const state = ctx.state as { ran?: number };
+state.ran = (state.ran ?? 0) + 1;
+const GOOD: string[] = ${JSON.stringify(good)};
+const { word } = ctx.input.args as { word: string };
+for (let turn = 0; turn < (state.ran <= ${after} ? ${first} : ${then}); turn++) await agent.complete({ messages: [{ role: "user", content: "turn " + turn }] });
+await ctx.done({ said: GOOD.includes(word) ? word.toUpperCase() : word });
+`;
+/** One that asks its model and is then failed by what is around it, on one word, so many times: what it had asked by then was asked for nothing. (How many times are left is in a file beside everything.) */
+const ASKS_THEN_FALTERS = (turns, wasted, good, left) => `import { ctx, agent } from "@trama-dev/runtime";
+import { readFileSync, writeFileSync } from "node:fs";
+const GOOD: string[] = ${JSON.stringify(good)};
+const { word } = ctx.input.args as { word: string };
+const failing = word === "b" && Number(readFileSync(${JSON.stringify(left)}, "utf-8")) > 0;
+for (let turn = 0; turn < (failing ? ${wasted} : ${turns}); turn++) await agent.complete({ messages: [{ role: "user", content: "turn " + turn }] });
+if (failing) { writeFileSync(${JSON.stringify(left)}, "0"); throw new Error("the model could not be reached"); }
+await ctx.done({ said: GOOD.includes(word) ? word.toUpperCase() : word });
+`;
+
+test("atMost is held to what the runs that count used, as it stands when it is decided: by cost where every run has one, with the runs made again to confirm, and without a run that failed and was made again", async (t) => {
+  // (A request after a run's first costs four times as much, where `dear`: what is used by cost is then not what is used by tokens.)
+  let dear = false;
+  const original = llm.complete;
+  llm.complete = async (request, call) => {
+    call.used({ model: "p/m", input: 500, output: 0, cacheRead: 0, cacheWrite: 0, cost: dear && /turn [1-9]/.test(JSON.stringify(request)) ? 2 : 0.5 });
+    return { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+  };
+  t.after(() => { llm.complete = original; });
+  const first = ASKS_THEN_SAYS(1, ["a"]), ask = "Say every word in capitals.";
+
+  // By cost, where there is one: twice the tokens, and five times the cost — over a price of three.
+  dear = true;
+  const byCost = loopOver(t, first, [ASKS_THEN_SAYS(2, ["a", "b"])]);
+  const { result: costly } = await byCost.round({ inputs: [A, B], ask, atMost: 3 });
+  assert.deepEqual([costly.result.kept, costly.result.uses], [false, 5], costly.result.why);
+  assert.deepEqual(byCost.lines().map((line) => [line.version, line.used.tokens, line.used.cost]), [[1, 500, 0.5], [1, 500, 0.5], [2, 1000, 2.5], [2, 1000, 2.5]]);
+  dear = false;
+
+  // With the runs made again: a version within the price by its first runs, and over it with those that confirm, is not kept.
+  const slides = loopOver(t, first, [ASKS_MORE_LATER(2, 8, 2, ["a", "b"])]);
+  assert.deepEqual((await slides.round({ inputs: [A], heldBack: [B], ask, atMost: 3, confirm: 1 })).result.result, {
+    kept: false, from: 1, to: 2, before: { ok: 0, of: 1, score: 0 }, after: { ok: 2, of: 2, score: 1 }, uses: 3.5, confirmed: 1,
+    why: "Version 1 stays: 2 of 2 runs of version 2 were found good where 0 of 1 were, at a mean score of 1 where it was 0 — the better by that; and a run of it uses 3.5 times what a run of version 1 does, where 3 times is the most it may. It had passed by its first runs; with the 1 made again, it does not.",
+  });
+  assert.equal(slides.program(), first);
+
+  // A run that failed, and was made again, is no run of the version: what it had used when it failed is not held against it.
+  const aside = makeTempDir("trama-loop-aside-");
+  t.after(() => cleanupTempDir(aside));
+  writeFileSync(join(aside, "left.txt"), "1");
+  const falters = loopOver(t, first, [ASKS_THEN_FALTERS(2, 9, ["a", "b"], join(aside, "left.txt"))]);
+  assert.deepEqual((await falters.round({ inputs: [A, B], ask, atMost: 3 })).result.result, {
+    kept: true, from: 1, to: 2, before: { ok: 1, of: 2, score: 0.5 }, after: { ok: 2, of: 2, score: 1 }, uses: 2, remade: 1,
+    why: "Version 2 is kept: 2 of 2 runs were found good where 1 of 2 were, at a mean score of 1 where it was 0.5. A run of it uses 2 times what a run of version 1 did (3 times at the most). 1 run failed and was made again: what came of it then is what is counted.",
+  });
+  // (The run that failed is on the record, with what it used: nine requests, where the one that counts made two.)
+  assert.deepEqual(falters.lines().filter((line) => line.version === 2).map((line) => [line.status, line.used.calls]), [["done", 2], ["failed", 9], ["done", 2]]);
 });
 
 test("a run that cannot so much as be begun — an input does not fit what the project says it takes — ends the round, in the loop's words: its program has not failed, and is not what is to be fixed", async (t) => {

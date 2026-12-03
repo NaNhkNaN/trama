@@ -11,6 +11,8 @@
     "by?": "string: how a version is found the better — good (how often, then the score) or score (the score, provided it is no less often good)",
     "margin?": "number: by how much a mean score has to be higher (0)",
     "confirm?": "number: how many times the runs that decide are made again where a version passes (0)",
+    "atMost?": "number: how many times what a run of the earliest version uses a run of the new version may use, at the most (no limit without it) — of the earliest version of which runs of these inputs are on record",
+    "atMostOf?": "number: the version that price is of, by its number, where it is to be another than the earliest",
     "tell?": "string: which runs the writer is told of — wanting, or all",
     "write?": "string: the project that writes the update, by its name (see examples/write-by-harness) — else whoever the configuration names, or the writer that comes with trama (program-writer)"
   },
@@ -54,6 +56,7 @@
         "of": "number"
       }
     },
+    "uses?": "number: how many times what a run of the version the price is of uses a run of the new version uses (where atMost is said, and it can be told)",
     "confirmed?": "number: how many runs were made again to be sure of a version that passed",
     "remade?": "number: how many runs failed and were made again",
     "why": "string: what was decided, and by what"

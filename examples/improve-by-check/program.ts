@@ -60,12 +60,19 @@ const betterByScore = (is: Tally, was: Tally, isGood: number, wasGood: number, m
 //   confirm   how many times the runs that decide are made again where a version passes (0), and counted with
 //             the first: it is kept where it passes by all of them. What chose a version is the runs in which it
 //             looked best — it is to be kept for more than those.
+//   atMost    how many times what a run of the earliest version uses a run of the new version may use, at the
+//             most (no limit without it): a version that is oftener right can be right at any price, and this
+//             is where the price is said. Of the earliest version of which runs of these inputs are on record —
+//             not of the program as it is: held to that, round after round, each version kept could use as
+//             much again as the one before it. By the runner's own count, which every run's line in the
+//             project's history has — by cost, or by tokens where a run has no cost. (See `usesOf`.)
+//   atMostOf  the version that price is of, by its number, where it is to be another than the earliest.
 //   tell      which runs the writer is told of: `wanting` (those found not good) or `all` (what the judge said
 //             of the good ones too — where what is wanted is not that they be good, that is all there is to go by).
 //   write     who writes the update: a project, by its name (see examples/write-by-harness) — else whoever the
 //             configuration names, or the writer that comes with trama. (Who writes is told what this loop tells, in the words it tells it:
 //             what more a writer may read — the project's history, the records of its runs — is for it to be told there.)
-const given = ctx.input.args as { project?: unknown; check?: unknown; inputs?: unknown; heldBack?: unknown; runs?: unknown; ask?: unknown; from?: unknown; by?: unknown; margin?: unknown; confirm?: unknown; tell?: unknown; write?: unknown };
+const given = ctx.input.args as { project?: unknown; check?: unknown; inputs?: unknown; heldBack?: unknown; runs?: unknown; ask?: unknown; from?: unknown; by?: unknown; margin?: unknown; confirm?: unknown; atMost?: unknown; atMostOf?: unknown; tell?: unknown; write?: unknown };
 // (What it is told that will not do ends the run as failed, in these words — ctx.fail: nothing is wrong with the
 // loop, and a fix of it is not what is wanted.)
 const listOf = async (what: unknown, name: string): Promise<Input[]> => {
@@ -86,9 +93,13 @@ if (!Number.isInteger(runs) || runs < 1) await ctx.fail('"runs" is how many runs
 const by = given.by ?? "good", tell = given.tell ?? "wanting";
 const write = typeof given.write === "string" && given.write.trim() !== "" ? given.write.trim() : undefined;
 const margin = Number(given.margin ?? 0), confirm = Number(given.confirm ?? 0);
+const atMost = given.atMost === undefined || given.atMost === "" ? undefined : Number(given.atMost);
+const atMostOf = given.atMostOf === undefined || given.atMostOf === "" ? undefined : Number(given.atMostOf);
 if (by !== "good" && by !== "score") await ctx.fail('"by" is how a version is found the better: good, or score.');
 if (!(margin >= 0) || !Number.isFinite(margin)) await ctx.fail('"margin" is by how much a mean score is to be higher: 0 or more.');
 if (!Number.isInteger(confirm) || confirm < 0) await ctx.fail('"confirm" is how many times the runs that decide are made again: 0 or more.');
+if (atMost !== undefined && !(atMost > 0 && Number.isFinite(atMost))) await ctx.fail('"atMost" is how many times what a run of the earliest version uses a run of the new version may use: more than 0.');
+if (atMostOf !== undefined && !(Number.isInteger(atMostOf) && atMostOf >= 1)) await ctx.fail('"atMostOf" is the version a price is of, by its number: 1 or more.');
 if (tell !== "wanting" && tell !== "all") await ctx.fail('"tell" is which runs the writer is told of: wanting, or all.');
 
 /** A project of the user's, by its name — or the round's end, in words: a name that is no project's is no fault of this program, to be fixed. */
@@ -305,7 +316,10 @@ async function writtenBefore(was: Tally): Promise<{ tried: string[]; notJudged: 
       notJudged.push(`- version ${version}: ${said}${await changedBy(from, version)}`);
     } else if (marks.every((mark) => verdictsOf(mark).length >= runs)) {
       const is = tally([[...new Set(marks.filter((_, n) => decides(n)))].flatMap(verdictsOf)]);
-      tried.push(`- version ${version}: ${is.ok} of ${is.of} runs found good, at a mean score of ${is.score}, where the program as it is has ${was.ok} of ${was.of} at ${was.score}.${await changedBy(from, version)}`);
+      // (And where a price is said, what a run of it used: a version that was the better and too dear is told as that, or it would be written again.)
+      const used = atMost !== undefined ? await usesOf(version) : {};
+      const price = used.times === undefined || atMost === undefined ? "" : ` A run of it used ${used.times} times what a run of version ${used.of} does${used.times > atMost ? ", more than it may" : ""}.`;
+      tried.push(`- version ${version}: ${is.ok} of ${is.of} runs found good, at a mean score of ${is.score}, where the program as it is has ${was.ok} of ${was.of} at ${was.score}.${price}${await changedBy(from, version)}`);
     }
   }
   return { tried: tried.slice(-5), notJudged: notJudged.slice(-3) };
@@ -332,6 +346,43 @@ const partGood = (each: Verdict[][]): number => {
   const run = each.filter((of) => of.length > 0);
   return run.reduce((sum, of) => sum + of.filter((verdict) => verdict.ok).length / of.length, 0) / run.length;
 };
+/**
+ * What a run of a version uses, against what a run of the version a price is of does: so many times as much (`atMost`
+ * is held to it) — and which version that is: the one that is named (`atMostOf`), else the earliest of which a run
+ * of these inputs is on record. (Not the program as it is: a version kept within the price of the one before it,
+ * round after round, comes to any price. With real models, held so: 2.1 times, then 2 times that.)
+ *
+ * From the project's history, where every run's line has the runner's own count of what the run used of a model —
+ * its check's with it, where the judge asks one. Input by input, the mean of the runs that ended done; each input
+ * counts once, and what is said is the mean of them. By cost; by tokens where a run of either has no cost. No
+ * `times`, where nothing can be told: no input has runs of both that used anything. (A project's history is read
+ * by its latest runs: where the runs of the earliest version are no longer among them, the earliest is a later one —
+ * name the version, to hold a price to it for longer than that.)
+ */
+async function usesOf(tried: number): Promise<{ times?: number; of?: number }> {
+  const history = await readHistory(dir, { runs: 500 });
+  const marks: string[] = [];
+  for (const input of all) marks.push(await inputMarkOf(dir, input));
+  const counted = history.runs.filter((run) => run.version !== undefined && run.ended === undefined && run.status === "done" && marks.includes(run.input));
+  const of = atMostOf ?? (counted.length > 0 ? Math.min(...counted.map((run) => run.version!)) : undefined);
+  if (of === undefined) return {};
+  const versionsOf = (version: number) => {
+    const text = history.versions.find((one) => one.version === version)?.sha256;
+    return new Set(history.versions.filter((one) => text !== undefined && one.sha256 === text).map((one) => one.version));
+  };
+  const is = versionsOf(tried), was = versionsOf(of);
+  const times: number[] = [];
+  for (const mark of new Set(marks)) {
+    const usedBy = (versions: Set<number>) => counted.filter((run) => versions.has(run.version!) && run.input === mark).map((run) => run.used);
+    const its = usedBy(is), theirs = usedBy(was);
+    if (its.length === 0 || theirs.length === 0) continue;
+    const what = [...its, ...theirs].every((used) => used.cost > 0) ? "cost" : "tokens";
+    const mean = (of: typeof its) => of.reduce((sum, used) => sum + used[what], 0) / of.length;
+    if (mean(theirs) > 0) times.push(mean(its) / mean(theirs));
+  }
+  return { of, ...(times.length > 0 && { times: Number((times.reduce((sum, each) => sum + each, 0) / times.length).toFixed(2)) }) };
+}
+
 /** What decides: the inputs held back, where there are any — else all there are. */
 const deciding = (each: Verdict[][]): Tally => tally(each.filter((_, n) => decides(n)));
 /**
@@ -376,11 +427,14 @@ async function round(): Promise<Record<string, unknown>> {
   }
   const checked = "Runs of the program as it is were checked, and these";
   const { tried, notJudged } = await writtenBefore(was);
+  // (Where a price is said: which version it is of, and how far the program as it is has come of it already.)
+  const stands = atMost !== undefined ? await usesOf(from) : {};
   let to: number;
   try {
     // (Written, and kept beside the program: the program is not replaced by what has not been judged.)
     ({ version: to } = await updateProject(project, [
       ask,
+      atMost !== undefined && `A run of the new version may use ${atMost} times what a run of version ${stands.of ?? from} uses of its model, at the most${stands.times !== undefined && stands.times !== 1 ? ` — and a run of the program as it is uses ${stands.times} times that` : ""}: a version that is the better and uses more than that is not kept.`,
       wanting.length > 0 && `${checked} were found wanting:\n${wanting.join("\n")}`,
       good.length > 0 && `${wanting.length > 0 ? "And these" : checked} were found good — what the judge said of each:\n${good.join("\n")}`,
       heldWanting > 0 && `Runs of the program as it is on inputs that are held back, and not shown here, decide: ${heldWanting} of ${held.length} ${heldWanting === 1 ? "was" : "were"} found wanting.`,
@@ -394,15 +448,19 @@ async function round(): Promise<Record<string, unknown>> {
   // After: how the new one does — run by its number, from beside the program. Decide — and where it passes and is to
   // be confirmed, make the runs that decide again, and decide by all of them. Whatever happens meanwhile, the program
   // is the one it was: there is nothing to put back.
-  let after: Verdict[][], kept: boolean, confirmed = 0;
-  const passes = () => (by === "score" ? betterByScore(deciding(after), was, partGood(after), wasGood, margin) : better(deciding(after), was, margin));
+  let after: Verdict[][], kept: boolean, confirmed = 0, price: { times?: number; of?: number } = {};
+  const isBetter = () => (by === "score" ? betterByScore(deciding(after), was, partGood(after), wasGood, margin) : better(deciding(after), was, margin));
+  // (And at a price that was said, where one was: what cannot be told holds nothing back.)
+  const passes = () => isBetter() && (atMost === undefined || price.times === undefined || price.times <= atMost);
   try {
     after = await verdicts(0, to);
+    if (atMost !== undefined) price = await usesOf(to);
     kept = passes();
     for (let again = 1; kept && again <= confirm; again++) {
       const more = await verdicts(again, to);
       after = after.map((of, n) => [...of, ...more[n]]);
       confirmed += more.flat().length;
+      if (atMost !== undefined) price = await usesOf(to);
       kept = passes();
     }
   } catch (err) {
@@ -420,7 +478,10 @@ async function round(): Promise<Record<string, unknown>> {
   // What it did, and why.
   const is = deciding(after), isAll = tally(after);
   let why: string;
-  if (by === "score") {
+  if (!kept && isBetter()) {
+    // The better, and not kept: for what a run of it uses.
+    why = `Version ${from} stays: ${is.ok} of ${is.of} runs of version ${to} were found good where ${was.ok} of ${was.of} were, at a mean score of ${is.score} where it was ${was.score} — the better by that; and a run of it uses ${price.times} times what a run of version ${price.of} does, where ${atMost} times is the most it may.`;
+  } else if (by === "score") {
     const scores = `a mean score of ${is.score} where it was ${was.score}`, more = margin > 0 ? ` by more than ${margin}` : "";
     why = kept ? `Version ${to} is kept: ${scores}, higher${more}; ${isAll.ok} of ${isAll.of} runs of all inputs found good where ${wasAll.ok} of ${wasAll.of} were.`
       : !(is.score > was.score + margin) ? `Version ${from} stays: ${scores}, not higher${more}.`
@@ -432,11 +493,13 @@ async function round(): Promise<Record<string, unknown>> {
     why = kept ? `Version ${to} is kept: ${counts}${scores}.`
       : `Version ${from} stays: ${counts}${asOften ? `${scores} — ${margin > 0 ? `not better by more than ${margin}` : "no better"}, and the one before is the one that is known` : ""}.`;
   }
+  if (kept && atMost !== undefined) why += price.times === undefined ? " (What a run of it uses against a run of the version its price is of is on no record: `atMost` held nothing back.)" : ` A run of it uses ${price.times} times what a run of version ${price.of} did (${atMost} times at the most).`;
   if (remade > 0) why += ` ${remade} run${remade === 1 ? "" : "s"} failed and ${remade === 1 ? "was" : "were"} made again: what came of ${remade === 1 ? "it" : "them"} then is what is counted.`;
   if (confirmed > 0) why += kept ? ` The runs that decide were made again to be sure of it: ${confirmed} more, counted here.` : ` It had passed by its first runs; with the ${confirmed} made again, it does not.`;
   return {
     kept, from, to, before: was, after: is, each: eachOf(before, after),
     ...(by === "score" && { all: { before: { ok: wasAll.ok, of: wasAll.of }, after: { ok: isAll.ok, of: isAll.of } } }),
+    ...(price.times !== undefined && { uses: price.times }),
     ...(confirmed > 0 && { confirmed }),
     ...(remade > 0 && { remade }),
     why,
