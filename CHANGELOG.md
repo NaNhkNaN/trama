@@ -2,7 +2,7 @@
 
 Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together under one version. (Through 0.8.0 there was a third with them, `@trama-dev/session`: see what 0.9.0 removed.)
 
-## Unreleased
+## 0.12.1 — 2026-12-03
 
 ### Fixed
 
