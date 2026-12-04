@@ -445,20 +445,43 @@ export function makeDirsIn(rootDir: string, dir: string): void {
  * moment, or a new one in its place (which is how the runtime itself writes:
  * see stageFile), and then the looks differ for no fault of the path's. So
  * looks that differ are taken again, and the path is refused for it only
- * where they differ every time. (No count of looks makes that certain. This
- * many makes it as good as: a change has to fall between the two looks of
- * each reading, a few millionths of a second, every time.)
+ * where they differ every time. (No count of looks makes that certain: see
+ * `readAgain` for how many are taken, and how.)
  */
 export function guardPath(rootDir: string, path: string): string {
-  for (let reading = 1; ; reading++) {
-    const read = readingOf(rootDir, path);
-    if (read.destination !== undefined) return read.destination;
-    if (reading === READINGS) throw new Error(`Path cannot be followed: ${path} (the system does not take it where its links say)`);
-  }
+  const destination = readAgain(() => readingOf(rootDir, path).destination);
+  if (destination === undefined) throw new Error(`Path cannot be followed: ${path} (the system does not take it where its links say)`);
+  return destination;
 }
 
-/** How many times a path is read before looks at it that differ are taken for the path's own. */
-const READINGS = 8;
+/**
+ * How many times a path is read before looks at it that differ are taken for the path's own; how many of those are
+ * taken at once, one after another; and the moment (in milliseconds) that is let pass before each of the rest.
+ */
+const READINGS = 32, AT_ONCE = 8, MOMENT_MS = 1;
+const moment = new Int32Array(new SharedArrayBuffer(4));
+/** A moment let pass where this stands: by the whole process, as the guard is — and only where looks have gone on differing. */
+const pause = (ms: number): void => { Atomics.wait(moment, 0, 0, ms); };
+
+/**
+ * A reading taken again while it comes to nothing: at once the first times, then after a moment each time — and
+ * what the last came to, where none came to anything.
+ *
+ * By chance alone, with another process putting file after file at the path as fast as it goes, a reading comes
+ * to nothing about one time in twenty, and the one after it less often still (measured: of 1.8 million paths
+ * guarded so, 96,018 were read twice, 1,066 three times, 13 four times, none five). Eight at once were all there
+ * was until 0.12.0, and once, on another machine, all eight came to nothing: that is no chance, but something
+ * that lasts longer than eight looks do — and what lasts is waited out, where another look at once would be at
+ * the same thing. (A path whose looks differ for good is refused some 24 ms later than it was. No program is at
+ * one often.)
+ */
+export function readAgain<T>(reading: () => T | undefined, wait: (ms: number) => void = pause): T | undefined {
+  for (let taken = 1; ; taken++) {
+    const read = reading();
+    if (read !== undefined || taken === READINGS) return read;
+    if (taken >= AT_ONCE) wait(MOMENT_MS);
+  }
+}
 
 /**
  * One reading of a path for the guard: where it leads — or that the walk and

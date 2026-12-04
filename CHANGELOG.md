@@ -2,6 +2,16 @@
 
 Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together under one version. (Through 0.8.0 there was a third with them, `@trama-dev/session`: see what 0.9.0 removed.)
 
+## Unreleased
+
+### Fixed
+
+- **A path that another process is putting files at was, once in a great while, refused for it.** The guard of every read and write under a project holds two looks at a path against each other, and takes them again where they differ — another runner may be putting a file there at that moment: eight times, one after another, and then `Path cannot be followed: … (the system does not take it where its links say)`. With a process replacing the file as fast as it goes, all eight differed once (a CI runner: one path of 28,503 guarded; on another machine, none of 2.2 million). Eight looks that all differ are not chance — there a reading differs one time in twenty, and the one after it one in a hundred — but something that lasts longer than they do. So a path is now read up to thirty-two times, the first eight at once and each of the rest after a millisecond. A path whose looks differ for good is refused as before, some 24 ms later.
+
+### Internal
+
+- **A test of a call that is cancelled cancels it as its question reaches the model**, where it cancelled it 60 ms after it began: on a machine with much else to do the call had once asked nothing by then, and the test failed for it (`test/agent.test.mjs`, "a call has the user's extensions…").
+
 ## 0.12.0 — 2026-12-03
 
 ### Added

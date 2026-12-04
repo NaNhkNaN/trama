@@ -1316,13 +1316,18 @@ test("a call has the user's extensions where it asks for them — the user's own
   assert.deepEqual(fake.seen().slice(2), ["the command's question was answered", "the user's told of the end"]);
   assert.deepEqual(heard, [700]);
   // (...also where the command does not wait for the model itself: what it set going is the call's to wait for.)
-  const slow = await furnished(t, (_request, { sse }) => setTimeout(() => {
-    const stream = sse();
-    stream.says({ role: "assistant", content: "an answer that took a while" });
-    stream.says({}, "stop");
-    stream.used({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
-    stream.done();
-  }, 150));
+  // (`reached`: what this test does as a question reaches the model.)
+  let reached = () => {};
+  const slow = await furnished(t, (_request, { sse }) => {
+    reached();
+    setTimeout(() => {
+      const stream = sse();
+      stream.says({ role: "assistant", content: "an answer that took a while" });
+      stream.says({}, "stop");
+      stream.used({ prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 });
+      stream.done();
+    }, 150);
+  });
   assert.equal(await slow.ask("/ask-and-go what is the time", { extensions: true }), "an answer that took a while");
   // (...nor even stay while pi sets the question going — which pi does in its own time, the longer where an
   // extension looks at what is put to it first: what was put is waited for, not whether the session looks busy.)
@@ -1338,14 +1343,16 @@ test("a call has the user's extensions where it asks for them — the user's own
   // A call that is cancelled asks no more, though a command of it would: the first question is cut off, the second never put.
   const asked = slow.requests.length;
   const stop = new AbortController();
-  setTimeout(() => stop.abort(), 60);
+  // (Cancelled as its first question reaches the model, and not after so many milliseconds: a call cancelled before
+  // it has asked anything asks nothing at all — and on a machine with much else to do, 60 ms was once before that.)
+  reached = () => { reached = () => {}; stop.abort(); };
   await assert.rejects(() => slow.ask("/ask-twice now", { extensions: true, signal: stop.signal }), /Aborted/);
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(slow.requests.length, asked + 1, "the model was not asked the second question");
   // ...nor does a command that asks until it is satisfied go round for ever once its call is cancelled: the
   // runner comes to other things — this test among them — and the command is not let wait again.
   const round = new AbortController();
-  setTimeout(() => round.abort(), 60);
+  reached = () => { reached = () => {}; round.abort(); };
   const warned = await captureConsole("warn", () => assert.rejects(() => slow.ask("/ask-until-told now", { extensions: true, signal: round.signal }), /Aborted/));
   const sinceCancel = slow.requests.length;
   await new Promise((resolve) => setTimeout(resolve, 300));

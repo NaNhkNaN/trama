@@ -3,7 +3,7 @@ import test from "node:test";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
-import { guardPath } from "../packages/runtime/dist/path-guard.js";
+import { guardPath, readAgain } from "../packages/runtime/dist/path-guard.js";
 import { ensureProjectScaffold } from "../packages/runtime/dist/project.js";
 import { REPO_ROOT, cleanupTempDir, createProjectFixture, makeTempDir, runNodeCommand, waitFor, writeJson } from "./helpers.mjs";
 
@@ -63,6 +63,30 @@ for (let n = 1; ; n++) { writeFileSync(beside, String(n)); if (n % 4 === 0) rmSy
   const ended = read();
   assert.ok(ended - began > 1000 && guarded > 1000, `${began} to ${ended}, guarded ${guarded} times`);
   assert.deepEqual(refused, {}, `of ${guarded} times`);
+});
+
+test("looks at a path that go on differing are taken again — eight at once, then each after a moment, thirty-two in all — and only then are they the path's own", () => {
+  // A reading that comes to nothing so many times, and then to something: what it came to, how many were taken, how many moments were let pass, and of how long.
+  const went = (nothing) => {
+    let taken = 0;
+    const waits = [];
+    const read = readAgain(() => (++taken > nothing ? "there" : undefined), (ms) => waits.push(ms));
+    return [read, taken, waits.length, [...new Set(waits)]];
+  };
+  assert.deepEqual(went(0), ["there", 1, 0, []]);
+  // Eight at once: no moment is let pass until the eighth has come to nothing too.
+  assert.deepEqual(went(7), ["there", 8, 0, []]);
+  assert.deepEqual(went(8), ["there", 9, 1, [1]]);
+  // Thirty-two in all: the last of them is taken for what the path is.
+  assert.deepEqual(went(31), ["there", 32, 24, [1]]);
+  assert.deepEqual(went(32), [undefined, 32, 24, [1]]);
+  assert.deepEqual(went(1000), [undefined, 32, 24, [1]]);
+  // And a moment is one that passes: twenty of them, by the clock.
+  let taken = 0;
+  const began = performance.now();
+  assert.equal(readAgain(() => (++taken > 27 ? "there" : undefined)), "there");
+  const took = performance.now() - began;
+  assert.ok(took >= 15, `twenty moments took ${took} ms`);
 });
 
 test("a project is made ready by several runners at the same moment: each finds all of it there, and what its owner had in it is all there after", async (t) => {
