@@ -51,6 +51,7 @@ In trama, every policy is a program you can copy, inspect, customize, and replac
 - **`validate-by-replay`** — Decides whether a new version of a project will do by replaying the project's recorded runs against it (no model calls); name it as a project's `validateWith` in place of the runtime's run-once rule. `check-by-cases` can be named the same way, with cases among its own arguments.
 - **`improve-by-check`** — Runs evolutionary improvement rounds with held-back test inputs.
 - **`write-by-harness`** / **`repair-harness`** — Harness-driven alternatives to the bundled `program-writer` and `program-fixer`.
+- **`write-by-trial`** — A writer around a writer: has the update that was written run on inputs you name (through its own runner, on the update's record and budget), tells the writer what the runs came to, and hands over a version that has been run — or none, where the writer finds none better.
 
 ```bash
 trama examples                                  # list included programs

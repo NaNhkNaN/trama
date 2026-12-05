@@ -1,0 +1,30 @@
+{
+  "description": "A writer that has what is written run: it has another writer write a project's next program, has that version run on inputs that are said — by its own runner, on its record — and has the writer write again, told what the runs came to. Named as an update's updateWith, or a loop's write.",
+  "parameters": {
+    "prompt?": "string: what is asked of the program — handed by the runner to whoever writes one, as the four that follow are",
+    "program?": "string: the program it is written from, whole",
+    "kept?": "boolean: whether what is made beside the program, in the copy, is kept with it",
+    "types?": "string: the API a program has, as its author is shown it — its own to have, where it is not handed it",
+    "copy?": "string: where the copy of the project is — the writer's workspace, which is asked where it is where this is not handed",
+    "writer?": "string: the project that writes, by its name among the user's (write-by-harness) — this project's own, said in its meta.json, as the five that follow are",
+    "inputs?": "json: what a version is run on — a list of arguments, [{…}, {…}], or that list as JSON text",
+    "from?": "string: what a run works on, where that is not the project itself — a directory, copied afresh for every run and handed to it as its workspace; {name} in it stands for the input's argument of that name",
+    "check?": "string: the project that judges a run, by its name",
+    "runs?": "number: how many runs of each input (1)",
+    "tries?": "number: how many versions are run, the writer asked again after each — after the last, to choose among them (1)"
+  },
+  "returns": {
+    "program?": "string: the whole of the program — a version that was run, as it was run",
+    "said?": "string: what the writer said it did",
+    "tried?": "number: how many versions were run",
+    "chose?": "number: which of them is handed over, by its number from 1 — the writer's choice, or the last where it made none",
+    "stopped?": "string: why what is handed over is not its writer's choice, where it is not — the writer failed when it was asked again, or wrote where it was to choose",
+    "unwritable?": "string: why there is no program, where the writer chose none of the versions that were run: it put back the program it was written from",
+    "nothing?": "string: why nothing was written, where it was run with nothing to write"
+  },
+  "input": {
+    "prompt": "A writer that has what is written run: named where a project is updated (updateWith), or by a loop (write).",
+    "args": {}
+  },
+  "createdAt": "2026-12-04T00:00:00.000Z"
+}

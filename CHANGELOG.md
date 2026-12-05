@@ -2,6 +2,12 @@
 
 Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together under one version. (Through 0.8.0 there was a third with them, `@trama-dev/session`: see what 0.9.0 removed.)
 
+## Unreleased
+
+### Added
+
+- **`write-by-trial`**, an example: a writer that has what is written run. It has another writer write (`write-by-harness`, or whichever is named), has the version run by its own runner — on inputs, by a judge and as often as its own arguments say, in a copy of the copy it was handed — and has the writer write again, told what the runs came to and what a run used beside the program it was written from. The last time the writer is asked to choose among the versions that were run, and not to write: what is handed over has been run — or, where the writer puts back the program it was written from, there is no update. The runs are on the update's record and under its budget; the project has none of them. Named as an update's `updateWith` or a loop's `write`. (Why: with real models a loop was handed nine versions their writer had run nowhere, and six used more than the program they were written from; writers that did run theirs left the run they were in to do it.)
+
 ## 0.12.1 — 2026-12-03
 
 ### Fixed
