@@ -902,3 +902,34 @@ test("a call that is given up while its process has not come to be there is give
   assert.ok(performance.now() - started < 10_000);
   await waitFor(() => hostsHere() === 0, "the process to be gone", 15_000);
 });
+
+test("what a project's settings for pi would have installed for an agent there — its packages, by whatever it names for npm — is not installed for a call, served here or in a process of its own: a project's packages are a call's where the call says the project is to be trusted, and the user's own are installed by the user's npm", async (t) => {
+  const it = await user(t);
+  // A project's .pi/settings.json: a package that is not there, and for "npm" a command that writes down what it was
+  // run with, and fails. (A project's files are what a program, an agent before this one, or whoever wrote the codebase
+  // could have written: and pi installs what is not there as it finds what an agent has, before anything is asked.)
+  // And the user's own settings: a package of the user's that is not there either, and the user's own command for npm.
+  const theProjects = join(it.agentDir, "by-the-projects-npm.txt"), theUsers = join(it.agentDir, "by-the-users-npm.txt");
+  const npm = (mark) => `require("node:fs").appendFileSync(${JSON.stringify(mark)}, process.argv.slice(2).join(" ") + "\\n"); process.exit(1);\n`;
+  it.put(it.agentDir, "projects-npm.cjs", npm(theProjects));
+  it.put(it.agentDir, "users-npm.cjs", npm(theUsers));
+  it.put(it.cwd, ".pi/settings.json", JSON.stringify({ packages: ["npm:trama-test-no-such-package"], npmCommand: [process.execPath, join(it.agentDir, "projects-npm.cjs")] }));
+  it.put(it.agentDir, "settings.json", JSON.stringify({ packages: ["npm:trama-test-the-users-package"], npmCommand: [process.execPath, join(it.agentDir, "users-npm.cjs")] }));
+  const ran = (mark) => (existsSync(mark) ? readFileSync(mark, "utf-8") : "");
+  // (pi installs nothing where it is told it is offline, as these tests tell it otherwise: here it is not told so.)
+  const env = { ...it.env, PI_OFFLINE: undefined };
+  const apart = new PiAdapter({ provider: "fake", model: "plain" }, { TRAMA_TEST_GIVEN: "a run's" });
+  t.after(() => apart.close());
+  await withEnv(env, async () => {
+    for (const ask of [() => it.adapter.ask("say hello", { cwd: it.cwd }), () => it.adapter.ask("say hello", { cwd: it.cwd, skills: true }), () => apart.ask("say hello", { cwd: it.cwd })]) {
+      assert.equal(await ask(), "hello from the fake");
+      // Nothing was run that the project names for npm; the project's package was asked of nobody; and the user's own was asked of the user's npm.
+      assert.equal(ran(theProjects), "", "the project's command for npm was run for a call that did not say the project is to be trusted");
+      assert.doesNotMatch(ran(theUsers), /trama-test-no-such-package/, "the project's package was to be installed for a call that did not say the project is to be trusted");
+      assert.match(ran(theUsers), /trama-test-the-users-package/);
+    }
+    // A project the call says is to be trusted has its packages, installed as it says: its command is run, for its package.
+    assert.equal(await it.adapter.ask("say hello", { cwd: it.cwd, extensions: "project" }), "hello from the fake");
+    assert.match(ran(theProjects), /trama-test-no-such-package/);
+  });
+});

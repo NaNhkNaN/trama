@@ -885,9 +885,32 @@ export class PiAdapter implements AgentBackend {
       const names = named(choice);
       return names ? items.filter(item => names.includes(item.name)) : items;
     };
+    if (asked.extensions !== undefined && typeof asked.extensions !== "boolean" && asked.extensions !== "project") {
+      throw new Error(`extensions is true, false or "project", not ${JSON.stringify(asked.extensions)}`);
+    }
+    // Whose extensions: the user's — or the project's with them, where the call says so. Then the project
+    // is one to be trusted, as it is when pi is run in it and told to: its extensions are loaded, the
+    // MCP servers it names are started, and an extension that asks is told so.
+    const withProjects = asked.extensions === "project";
+    // What a project's settings name as its packages is a program too, and run before anything is asked: as pi
+    // looks for what an agent has — its skills, its templates — it installs a package that is not there, by
+    // whatever the settings name for npm. So a project's packages are a call's where the call says the project
+    // is to be trusted, and what is run for npm is the user's own otherwise (see `shells`, below: the same, of
+    // the same files). What else a project says an agent has there — skills, templates of its own — is found as it was.
+    const looking = withProjects ? undefined : (() => {
+      const users = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+      return Object.assign(Object.create(SettingsManager.create(cwd, agentDir)) as Settings, {
+        getProjectSettings(this: Settings) {
+          const { packages: _theProjects, ...rest } = SettingsManager.prototype.getProjectSettings.call(this);
+          return rest;
+        },
+        getNpmCommand: () => users.getNpmCommand(),
+      });
+    })();
     const resources = new DefaultResourceLoader({
       cwd,
       agentDir,
+      ...(looking && { settingsManager: looking }),
       noExtensions: true,
       noSkills: !chosen(asked.skills),
       noPromptTemplates: !chosen(asked.templates),
@@ -912,13 +935,6 @@ export class PiAdapter implements AgentBackend {
     // are, the project's among them: a call does not come to other tools, or another shell, for
     // having asked for extensions. (Which shell, and what is put before its commands, is the
     // user's for every call but one that says the project is to be trusted: see `shells`, below.)
-    if (asked.extensions !== undefined && typeof asked.extensions !== "boolean" && asked.extensions !== "project") {
-      throw new Error(`extensions is true, false or "project", not ${JSON.stringify(asked.extensions)}`);
-    }
-    // Whose extensions: the user's — or the project's with them, where the call says so. Then the project
-    // is one to be trusted, as it is when pi is run in it and told to: its extensions are loaded, the
-    // MCP servers it names are started, and an extension that asks is told so.
-    const withProjects = asked.extensions === "project";
     let resourceLoader: ResourceLoader = resources;
     const wary = asked.extensions && !withProjects
       ? Object.assign(Object.create(SettingsManager.create(cwd, agentDir)) as Settings, { isProjectTrusted: () => false })
