@@ -90,7 +90,7 @@ interface Host {
   stopped?: Promise<void>;
 }
 
-export interface AgentHosts {
+interface AgentHosts {
   /** Have a host serve one call, as the adapter would (see AgentBackend.ask). */
   ask(config: ModelConfig, prompt: string, call: AgentCall): Promise<string>;
   /**

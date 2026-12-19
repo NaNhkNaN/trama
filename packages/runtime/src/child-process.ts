@@ -32,7 +32,7 @@ export function cappedBuffer() {
  * so that every moment is charged to exactly one of them and a program is
  * never killed for the time something else was entitled to take.
  */
-export interface Allowance {
+interface Allowance {
   /** Start the clock. `onSpent` is called once, if the allowance runs out. */
   start(onSpent: () => void): void;
   /** Stop the clock until the returned function is called. Holds add up: the clock runs only when all are released. */
@@ -86,7 +86,7 @@ export function createAllowance(ms: number): Allowance {
   };
 }
 
-export interface SuperviseOptions {
+interface SuperviseOptions {
   /**
    * Time limit: a number of ms of wall-clock time, or an allowance that its
    * owner may put on hold. On expiry the child's process group is terminated.

@@ -1,5 +1,5 @@
 // Runner-side types: what callers of "@trama-dev/runtime/runner" and the runtime's
-// own modules use. Nothing here is visible to a program.ts.
+// own modules use. Programs can also import the public types through the runner entry point.
 
 import type { Budget } from "./budget.js";
 import type { OutsideAgent } from "./types.js";

@@ -27,7 +27,7 @@ import { groupsUnder, stopGroups } from "./stopping.js";
 export type SentCall = Omit<AgentCall, "signal" | "used" | "sofar" | "had" | "relay" | "ownTools"> & { ownTools?: Array<Omit<OwnTool, "run">> };
 
 /** A use of a tool of the caller's own, as a host asks its runner for it: `key` is how the two speak of it. */
-export interface ToolAsked { key: string; name: string; id: string; args: unknown }
+interface ToolAsked { key: string; name: string; id: string; args: unknown }
 
 /**
  * What a runner says to a host: a call to serve; that the call it is serving
@@ -72,7 +72,7 @@ export type FromHost =
   | RelayAnswered;
 
 /** What a host says of the call it is serving. */
-export type OfCall = { of: number } & (
+type OfCall = { of: number } & (
   | { sofar: AgentUsage; answered?: true }
   | { had: AgentUsage }
   | { used: AgentUsage }

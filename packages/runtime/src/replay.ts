@@ -24,7 +24,8 @@
 import { dirname } from "path";
 import { journalDirOf, journalIn, readJournalRecords, runsIn, stillBeingWritten } from "./journal.js";
 import { projectAt } from "./path-guard.js";
-import { requestsNotWhole, requestsWhole } from "./journal-view.js";
+import { isLasting } from "./ipc-protocol.js";
+import { decodeRequests } from "./journal-requests.js";
 import { canonicalJson, isJsonObject } from "./serializable.js";
 import type { ProgramResult } from "./runner-types.js";
 import type { OwnTool } from "./agent-backend.js";
@@ -144,7 +145,7 @@ export function readRecording(projectDir: string, run?: string): Recording {
   if (!isJsonObject(state)) throw new Error(`The record of run ${run} has no state a run can begin from.`);
 
   const mine = records.slice(from);
-  const whole = requestsWhole(records), notWhole = requestsNotWhole(records);
+  const { whole, notWhole } = decodeRequests(records);
   // An attempt that ran in a copy of the project — a fix that was tried — asked from there: read as asked from the project's place.
   const was = typeof attempt.dir === "string" && attempt.dir !== head.project ? dirname(attempt.dir) : undefined;
   const home = dirname(projectAt(projectDir));
@@ -232,14 +233,11 @@ function firstDifference(asked: unknown, recorded: unknown, path = ""): string |
   return `${where}: asked ${shown(asked)} | recorded ${shown(recorded)}`;
 }
 
-/** The calls that last as long as what they ask for, and are named by the client so that they can be stopped: by an id made for the call. */
-const NAMED = ["/run/program", "/project/create", "/project/update", "/project/version", "/project/rollback", "/project/copy", "/project/set", "/project/replay"];
-
 /** A request as it is matched: without what is the client's own way of carrying a call, and no part of what the program asked. */
 function matched(endpoint: string, request: unknown): unknown {
   if (!isJsonObject(request)) return request;
   if ("toolsId" in request) return { ...request, toolsId: undefined };
-  if ("id" in request && NAMED.includes(endpoint)) return { ...request, id: undefined };
+  if ("id" in request && isLasting(endpoint)) return { ...request, id: undefined };
   return request;
 }
 

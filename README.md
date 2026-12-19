@@ -27,8 +27,8 @@ The ecosystem has largely converged on **code** as the right medium for agents. 
 
 Self-improving harnesses are now an active research and industry direction (from papers like Meta-Harness and VERSE to Thoughtworks' Technology Radar), though most implementations still live as custom research loops rather than an everyday runtime feature — and recent benchmarks show that automated harness edits can be unstable, model-dependent, or even regress below the baseline. That is precisely why self-modification needs runtime discipline: version lineage, held-back checks, and instant rollback. **trama aims to turn programmable, versioned harnesses into a general-purpose local primitive by separating mechanism from policy:**
 
-- **The runtime owns mechanism, never policy.** Every call a program makes — to a model, a tool, a shell, a workspace, an external agent, or another trama program — crosses one local IPC bridge. That single boundary gives every program call-by-call journaling, bridge-level dry-run replay, shared budgets, input/output contracts, version history, copy-on-trial repair, and runner-enforced reach guards during evaluation.
-- **Programs own all policy.** Everything that involves judgment, prompting, looping, or strategy is just a `program.ts` inside `~/.trama/projects/<name>/`. Because a harness is an ordinary versioned program — and because a running harness can invoke the runtime itself — an agent can read its own history, stage candidate versions beside the live program behind held-out checks, and roll back when a change doesn't hold up.
+- **The runtime manages execution.** Model, tool, workspace and nested run requests made through trama go through a local IPC bridge. Programs can also use Node directly, outside that bridge. That single boundary gives every program call-by-call journaling, bridge-level dry-run replay, shared budgets, input/output contracts, version history, copy-on-trial repair, and runner-enforced reach guards during evaluation.
+- **Programs define strategy.** A harness, writer, fixer or judge is a `program.ts` inside `~/.trama/projects/<name>/`. Because a harness is an ordinary versioned program — and because a running harness can invoke the runtime itself — an agent can read its own history, stage candidate versions beside the live program behind held-out checks, and roll back when a change doesn't hold up.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -42,7 +42,7 @@ Self-improving harnesses are now an active research and industry direction (from
            Single Local IPC Bridge   │   ctx · agent · tools · workspace
                                      │   + @trama-dev/runtime/runner
 ┌────────────────────────────────────▼────────────────────────────────────┐
-│  Runtime Layer — Mechanisms only, zero hardcoded policy                 │
+│  Runtime Layer — Execution, recording and lifecycle defaults            │
 │                                                                         │
 │  • Call-by-call journal & bridge replay    • Versioned program history  │
 │  • Shared budgets (cost / tokens / calls)  • Copy-on-trial repair       │
@@ -134,9 +134,9 @@ trama run improve \
 ```
 
 Each run executes one disciplined round:
-1. Evaluates the current version on `inputs` and `heldBack` (reusing cached verdicts from history so you never pay for the same run twice).
+1. Evaluates the current version on `inputs` and `heldBack` (reusing verdicts by program text, input and judge identity. Changes to contracts or workspace contents alone do not invalidate the cache).
 2. Tells the writer **only** the failures/notes from `inputs` plus diffs of previously failed attempts — nothing from `heldBack` goes into its prompt. (This is a rule about the prompt, not a wall: a writer with a shell, such as `write-by-harness`, works in a copy of the project that includes its `history/`, and can read the run records, where the judge's notes on held-back runs are. In two of our trials every `claude-opus-5-5` writer did. For a claim that has to survive that, measure on inputs the loop was never run on.)
-3. Writes a candidate version **beside** the live program (`install: false` / `--beside`), leaving production untouched.
+3. Writes a candidate version **beside** the live program (`install: false` / `--beside`), leaving the live entry point unchanged. Runs of that version share the project's files and state.
 4. Evaluates the candidate with `--no-making` and a judge the candidate cannot modify through the runner. For stateful codebases or harnesses, `--arg from=/tasks/{task}` gives every run a fresh workspace copy of each benchmark task.
 5. Promotes the candidate via `rollbackProject` only if it beats the baseline on `heldBack` (with optional `--arg confirm=N`, `--arg margin=X`, `--arg by=score` to optimize cost or speed without regressing pass rate, and `--arg atMost=N` to refuse a better version whose runs use more than N times what the earliest version on record uses).
 
@@ -173,9 +173,9 @@ trama run by-claude --workspace ./code --arg task="Make the failing tests pass."
 
 ---
 
-## Every Policy Is a Replaceable Program
+## Replaceable Programs
 
-Nothing strategic is hardcoded in the runtime. Every role defaults to a real project or an included example you can inspect, copy, version, and swap:
+The runtime provides lifecycle defaults, including when to try a repair and how to validate a new version. You can inspect, copy, version and swap the programs that implement these roles:
 
 | Role | Default (bundled) | Included Example (`trama examples`) | How to Configure |
 |---|---|---|---|
@@ -272,7 +272,7 @@ Long-running services (e.g. HTTP servers) call `ctx.ready()` once initialized so
 
 ### Programs that orchestrate programs (`@trama-dev/runtime/runner`)
 
-The runner itself is importable from inside a program. When a program imports `@trama-dev/runtime/runner`, its calls automatically route over the parent runner's IPC bridge — inheriting budgets, cancellation, journal lineage, and reach protections:
+The runner itself is importable from inside a program. When a program imports `@trama-dev/runtime/runner`, nested runs and project mutations route over the parent runner's IPC bridge — inheriting budgets, cancellation, journal lineage, and reach protections:
 
 ```typescript
 import { ctx } from "@trama-dev/runtime";
@@ -291,7 +291,7 @@ await ctx.done({ status: ran.status, passed: ran.check?.ok ?? false });
 
 Also exported on `@trama-dev/runtime/runner`: `createProject`, `updateProject`, `addVersion`, `copyProject`, `rollbackProject`, `readHistory`, `describeProject`, `describeProjects`, `replayProgram`, `replayAll`, `createWorkspace`, and `programGuide`.
 
-Run `trama api` anytime to print the complete API reference, schema syntax, and example programs.
+Run `trama api` anytime to print the program-facing API reference, schema syntax, and example programs.
 
 ---
 
@@ -299,7 +299,7 @@ Run `trama api` anytime to print the complete API reference, schema syntax, and 
 
 - **Call-by-call journal & bridge-level replay:** Every bridge call (arguments, response, usage, timing) is recorded in `logs/journal/` (`trama journal <name>`). `trama replay <name>` (or `--all` / `--loose`) re-executes `program.ts` answering runtime calls from the recording — no model spend, and bridge-mediated actions (`agent`, `tools`, `workspace`, runner) are not carried out again. *(Direct file/network calls made by `program.ts` outside the bridge still execute, and clocks/randomness are not frozen.)*
 - **Hierarchical budgets:** `--budget cost=2` (or `tokens=`, `calls=`) caps the run, its repairs, its checker, and every sub-run it spawns.
-- **Versioned contracts:** `description`, `parameters`, and `returns` use a compact schema notation (`string`, `number`, `boolean`, `object`, `json`, nested objects, `[item]`, optional `field?`). Inputs are validated before startup, outputs at `ctx.done()`, and contracts are snapshotted per version so `trama rollback` restores code and contract together.
+- **Versioned contracts:** `parameters` and `returns` use a compact schema notation (`string`, `number`, `boolean`, `object`, `json`, nested objects, `[item]`, optional `field?`). Inputs are validated before startup, outputs at `ctx.done()`, and contracts are snapshotted per version so `trama rollback` restores the program and its recorded input/output contract together. The description, state and other project files stay as they are.
 - **Version history & candidate trials:** Every creation, update, repair, `add-version`, and rollback is kept on record in `history/` with parent lineage and run verdicts (`trama history <name> --runs`). Stage candidates beside the active program with `update --beside` and test them with `run --at-version <n>`.
 - **Copy-on-trial repair:** Crashes are repaired in a temporary copy of the project; a candidate fix is installed (with any auxiliary files if `agentChanges=keep`) only after passing validation.
 - **Independent checks & runner reach guards:** `--check <project>` runs in a throwaway copy of the project after `ctx.done()`. The runner blocks a running program and its children from modifying their own checker, fixer, or validator through the runner API — and from renaming who checks or validates their own project — and `--no-making` disables all project creation/mutation through the runner.
@@ -354,7 +354,7 @@ Per-project defaults are managed with `trama config --project <name>`: `checkWit
 **What trama deliberately does not do:**
 
 - **No sandboxing.** Programs, shell commands, and external agents run with the runner's OS permissions and environment variables (including API keys). `history/` and other project files are ordinary files on disk that a program with filesystem access can modify directly. If you need isolation, place it below trama — a container, VM, or dedicated OS user.
-- **Bridge-only replay.** `trama replay` intercepts calls that cross the runtime IPC bridge (`agent`, `tools`, `workspace`, runner). It does not intercept direct Node `fs`/network calls made outside the bridge, nor does it freeze system clocks or randomness.
+- **Bridge-only replay.** `trama replay` intercepts calls that cross the runtime IPC bridge (`agent`, `tools`, `workspace`, runner). Local helpers such as `createWorkspace(dir)` can still create directories. Replay does not intercept direct Node `fs`/network calls made outside the bridge, nor does it freeze system clocks or randomness.
 - **Validation executes the program — unless the project names its validator.** By default `create`, `update`, and `add-version` run the program with the project's default arguments to verify it. A project whose `meta.json` names a `validateWith` project has its new versions (`update`, `add-version`) judged by that project instead: the runtime does not run the candidate itself, a version found wanting is refused with the validator's notes, and it is not sent to the fixer. Under the default rule: Long-running servers pass 2 seconds after `ctx.ready()`; programs that invoke runner APIs (`runProgram`, `createProject`, etc.) pass when they make that call without executing the nested side effect.
 - **Temporary copies protect project files only.** Repair trials, validations, and checks work in copies of the project directory, but absolute paths, `--workspace` directories, and network requests hit the real system.
 - **Runner-API reach guard only.** The runner blocks a run (and its sub-runs) from modifying its own checker, fixer, or validator via runner APIs — their programs and their settings — and from setting `checkWith` / `validateWith` on its own project or on a project of a run above it; `--no-making` blocks all project mutations through the runner. OS-level filesystem protection remains your environment's responsibility.
@@ -365,7 +365,7 @@ Per-project defaults are managed with `trama config --project <name>`: `checkWit
 
 trama ships as two packages — [`@trama-dev/runtime`](packages/runtime/README.md) and [`@trama-dev/cli`](packages/cli/README.md) — and is under active development (minor versions may change APIs; see [CHANGELOG.md](CHANGELOG.md)).
 
-- **Policy-as-programs is live:** `program-writer`, `program-fixer`, and all eight example harnesses/judges/validators/loops are standalone TypeScript projects. Only `agent.generate` still formats schema instructions inside the runtime.
+- **Policy-as-programs is live:** `program-writer`, `program-fixer`, and the nine examples are standalone TypeScript projects. Only `agent.generate` still formats schema instructions inside the runtime.
 - **Experimental evidence so far** (one harness, small tasks, two model families — enough to say what happened, not what will): `coding-harness --arg programs=true` has been run modifying itself and creating tools, and `improve-by-check` has run improvement loops on task programs, on the writer and fixer, and on `coding-harness` itself. On the harness, each trial ran three independent lineages of the loop from the same starting program (three rounds each; `claude-opus-5-5` writing versions through `write-by-harness`, except where another writer is named) and then counted the first and last versions on tasks the loop was never run on, 10–30 runs per task per side:
   - **Cheaper at the same quality, on unseen tasks.** Judged on cost with correctness as a condition (`by=score`), `gpt-6.1-terra` doing the work: in the 4 lineages whose writer had no access to the test tasks, the kept harness did them at ×0.54–×0.82 of the original's cost per run with no loss in pass rate — in 3 of the 4 also on task kinds the loop had never seen. With `claude-haiku-5-5` writing instead, 0 of 9 candidate versions were kept: what the loop finds depends on who writes.
   - **A second writer, and whether it runs what it writes.** The same trial with `gpt-6.2-sol` writing, three times over. Through `write-by-harness`: 1 of 3 lineages ended with a cheaper harness (×0.65), and of the 9 versions handed to the loop 6 cost more than the program they were written from — the writer had run none of them against a model. Through `write-by-trial`, which has each version run on the shown tasks (twice each here) and tells the writer what the runs came to: 2 of 3 lineages (×0.83, ×0.54) while the writer was still free to rewrite after the last run — which it did 8 times in 9, so what reached the loop had mostly never been run — and 1 of 3 (×0.72) once that last step was made a choice among the versions that had been run. Given the choice, the writer took a version it had seen run 5 times in 9 and put the original back the other 4, ending those rounds with no update and no further runs; the loop kept the 2 versions the trial runs had put at ×0.86 or under and none of the 3 they had put at ×0.92–×0.99. All 4 cheaper harnesses were also cheaper on task kinds the loop had never seen. One lineage more or less is within chance at this size (the criterion set beforehand asked for 2 of 3 each time): these trials do not show that trying versions makes the loop find more. What they show is narrower — with `write-by-trial` what reaches the loop has been run, a round whose writer measured nothing cheaper ends early, and four runs tell a version at ×0.85 from the original but not one at ×0.95.

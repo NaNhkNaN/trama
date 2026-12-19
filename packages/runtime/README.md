@@ -2,7 +2,7 @@
 
 > Agents don't need frameworks. They need a runtime.
 
-The TypeScript runtime for [trama](https://github.com/NaNhkNaN/trama) — a policy-free execution engine where every piece of agent behavior (harnesses, writers, crash fixers, judges, evolution loops, and task programs) lives as a plain, versioned TypeScript program (`program.ts`).
+The TypeScript runtime for [trama](https://github.com/NaNhkNaN/trama) — an execution engine where agent behavior (harnesses, writers, crash fixers, judges, evolution loops, and task programs) lives as a plain, versioned TypeScript program (`program.ts`).
 
 For the command-line interface and bundled harness/evolution examples, see [`@trama-dev/cli`](https://www.npmjs.com/package/@trama-dev/cli).
 
@@ -42,11 +42,11 @@ await ctx.done({ words: report.split(/\s+/).length });
   - `workspace.read`, `workspace.write`, `workspace.list`, `workspace.observe`, `workspace.shell`, `workspace.agent`
 - **Helpers** — `heldTo(schema, value)` (validate arguments against trama schema notation) and `stripCodeFences(text)`.
 
-Run `trama api` (via `@trama-dev/cli`) or call `programGuide()` to inspect the full TypeScript definitions and schema notation.
+Run `trama api` (via `@trama-dev/cli`) or call `programGuide()` to inspect the program-facing TypeScript definitions and schema notation.
 
 ### 2. Runner API — `@trama-dev/runtime/runner`
 
-Programmatic control over projects, runs, versions, checks, and replays. Programs can import this surface too — inside a running program, every call automatically routes through the parent runner's IPC bridge, inheriting budgets, cancellation, journal lineage, and reach protections.
+Programmatic control over projects, runs, versions, checks, and replays. Programs can import this surface too — inside a running program, nested runs and project mutations route through the parent runner's IPC bridge, inheriting budgets, cancellation, journal lineage, and reach protections.
 
 ```typescript
 import { runProgram, resolveProject } from "@trama-dev/runtime/runner";
@@ -69,11 +69,11 @@ Key exports:
 
 ## Runtime Mechanisms
 
-The runtime enforces mechanisms and hardcodes no policy:
+The runtime manages the run lifecycle and supplies defaults for validation and repair:
 
-- **Call-by-call journal & bridge-level replay:** Every IPC call is recorded in `logs/journal/`. `replayProgram` / `replayAll` re-execute `program.ts` answering bridge calls from the journal without API spend or re-executing bridge-mediated actions. *(Direct Node file/network calls outside the bridge still run, and clocks/randomness are not frozen.)*
+- **Call-by-call journal & bridge-level replay:** Every IPC call is recorded in `logs/journal/`. `replayProgram` / `replayAll` re-execute `program.ts` answering bridge calls from the journal without API spend or re-executing bridge-mediated actions. *(Local setup such as `createWorkspace(dir)` and direct Node file/network calls can still have effects, and clocks/randomness are not frozen.)*
 - **Hierarchical budgets:** Cap `cost`, `tokens`, or `calls` across a run, its repairs, its checks, and all nested sub-runs.
-- **Versioned contracts:** `description`, `parameters`, and `returns` in `meta.json` validate inputs/outputs and snapshot with every version so rollbacks restore code and contract together.
+- **Versioned contracts:** Each version records `parameters` and `returns` from `meta.json`. Rollback restores the program and its recorded input/output contract. The description, state and other files stay as they are.
 - **Version history:** Every `create`, `update`, `addVersion`, `repair`, and `rollback` is kept on record in `history/` with lineage and run verdicts. Run any past or candidate version without touching the live program (`version` option).
 - **Copy-on-trial repair:** Crashes are repaired in a temporary copy of the project's files and installed only if validation succeeds.
 - **Validation is the project's to define:** by default a new version (`createProject`, `updateProject`, `addVersion`) is validated by one run in a copy that does not fail. A project that names `validateWith` in its `meta.json` has its versions judged by that project instead — handed `{ program, workspace, project, reason }`, answering `{ ok, notes? }`.
@@ -81,7 +81,7 @@ The runtime enforces mechanisms and hardcodes no policy:
 
 ### Bundled self-hosted policy programs
 
-`@trama-dev/runtime` ships two default policy projects — `program-writer` (for `create` / `update`) and `program-fixer` (for crash repair). They are copied into `~/.trama/projects/` on first use and become ordinary user-owned projects you can edit, version, roll back, or replace via config (`createWith`, `updateWith`, `repairWith`). Future upgrades never overwrite your copies.
+`@trama-dev/runtime` ships two default policy projects — `program-writer` (for `create` / `update`) and `program-fixer` (for crash repair). They are copied into `~/.trama/projects/` on first use and become ordinary user-owned projects you can edit, version, roll back, or replace via config (`createWith`, `updateWith`, `repairWith`). A runtime upgrade can update an unchanged bundled copy as a new version. Copies you have customized stay yours.
 
 ## License
 

@@ -42,7 +42,7 @@ trama create summarise "Summarise text and list risks" \
 
 ## Programmable Harnesses & Evolution
 
-In trama, every policy is a program you can copy, inspect, customize, and replace. Eight ready-to-use projects ship with the CLI:
+The CLI ships nine projects you can copy, inspect, customize and replace:
 
 - **`coding-harness`** — A ~500-line programmable coding agent built on `agent.complete()`.
 - **`harness-by-agent`** — Wraps an external ACP coding agent (e.g. Claude Code) in the same harness slot.

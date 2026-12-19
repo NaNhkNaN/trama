@@ -5,6 +5,7 @@
 import { randomUUID } from "crypto";
 import type { Ctx, Agent, AgentOptions, AgentTool, Thinking, Schema, SchemaField, ShellResult, Tools, OutsideAgent, AgentResult, ObserveResult, Workspace, ModelRequest, ModelReply, ModelMessage, TextPart, ImagePart, ThinkingPart, ToolCallPart } from "./types.js";
 import type { ImageKind, ToolImage } from "./agent-backend.js";
+import type { RequestBody } from "./ipc-protocol.js";
 import type { ToolEvent } from "./own-tools.js";
 import { openBridge, remoteWorkspace, withOptions } from "./bridge-client.js";
 import { messageOf } from "./errors.js";
@@ -43,7 +44,7 @@ export const ctx: Ctx = {
     await call("/ctx/log", { message: msg, data: toLogData(data) });
   },
   async ready(data) {
-    await call("/ctx/ready", { data: toLogData(data) });
+    await call("/ctx/ready", { data: toLogData(data) as Record<string, unknown> | undefined });
   },
   async checkpoint() {
     assertSerializable(ctx.state, "ctx.state");
@@ -115,7 +116,9 @@ const isOwn = (tool: unknown): tool is object => typeof tool === "object" && too
  * agent call, held by the runner until a tool is called, or one that is
  * running is to stop, and made again for as long as the agent call lasts.
  */
-async function agentCall(endpoint: string, body: unknown): Promise<any> {
+function agentCall(endpoint: "/agent/instruct", body: RequestBody<"/agent/instruct">): Promise<string>;
+function agentCall<T>(endpoint: "/agent/generate", body: RequestBody<"/agent/generate">): Promise<T>;
+async function agentCall(endpoint: "/agent/instruct" | "/agent/generate", body: RequestBody<typeof endpoint>): Promise<unknown> {
   // (What is no call at all is the runner's to refuse, or the bridge's, as it is made.)
   const tools = isOwn(body) ? (body as { tools?: unknown }).tools : undefined;
   if (!Array.isArray(tools) || !tools.some(isOwn)) return call(endpoint, body);
@@ -173,7 +176,7 @@ async function agentCall(endpoint: string, body: unknown): Promise<any> {
   })();
 
   try {
-    return await call(endpoint, { ...(body as object), tools: declared, toolsId });
+    return await call(endpoint, { ...body, tools: declared, toolsId });
   } finally {
     over.abort();
     for (const stop of running.values()) stop.abort();
@@ -187,7 +190,7 @@ async function agentCall(endpoint: string, body: unknown): Promise<any> {
  * call it — the program reads the model's calls in the reply, and runs what
  * it will.
  */
-function asSent(request: unknown): unknown {
+function asSent(request: ModelRequest): RequestBody<"/agent/complete"> {
   const tools = isOwn(request) ? (request as { tools?: unknown }).tools : undefined;
   if (!Array.isArray(tools)) return request;
   const declared = tools.map((tool: unknown) => {
@@ -195,7 +198,7 @@ function asSent(request: unknown): unknown {
     const { run: _run, ...rest } = tool as Partial<AgentTool>;
     return rest;
   });
-  return { ...(request as object), tools: declared };
+  return { ...request, tools: declared };
 }
 
 export const agent: Agent = {

@@ -1,3 +1,4 @@
+import { settingsForCall } from "./pi-settings.js";
 import type { AgentSession, ExtensionFactory, InlineExtension, ModelRuntime as Models, ResourceLoader, SettingsManager as Settings, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { MAX_TIMER_MS, onAbort, rejectOnAbort, throwIfAborted, within } from "./abort.js";
 import { messageOf } from "./errors.js";
@@ -119,19 +120,6 @@ const warnedUnknownModels = new Set<string>();
 type Asked = Pick<AgentCall, "model" | "thinking" | "tools" | "ownTools" | "skills" | "templates" | "extensions" | "asText" | "sofar" | "had" | "used" | "relay" | "runner">;
 
 const nameOf = (model: { provider: string; id: string }): string => `${model.provider}/${model.id}`;
-
-/**
- * Settings as they are, but for what pi puts before every command of its
- * shell: there, first, that the command is told where a run's runner is
- * (see `AgentCall.runner`) — and then what the user has there.
- */
-function toldOfTheRunner(settings: Settings, file: string): Settings {
-  // (And nothing of a program's own bridge, should the process that serves the call have been started with any.)
-  const said = `unset TRAMA_PORT TRAMA_INIT; export TRAMA_RUNNER='${file.replace(/'/g, `'\\''`)}'`;
-  return Object.assign(Object.create(settings) as Settings, {
-    getShellCommandPrefix: () => { const users = settings.getShellCommandPrefix(); return users ? `${said}\n${users}` : said; },
-  });
-}
 
 /**
  * Of what a call may have all of, some by name, or none: whether it chose
@@ -885,28 +873,8 @@ export class PiAdapter implements AgentBackend {
       const names = named(choice);
       return names ? items.filter(item => names.includes(item.name)) : items;
     };
-    if (asked.extensions !== undefined && typeof asked.extensions !== "boolean" && asked.extensions !== "project") {
-      throw new Error(`extensions is true, false or "project", not ${JSON.stringify(asked.extensions)}`);
-    }
-    // Whose extensions: the user's — or the project's with them, where the call says so. Then the project
-    // is one to be trusted, as it is when pi is run in it and told to: its extensions are loaded, the
-    // MCP servers it names are started, and an extension that asks is told so.
-    const withProjects = asked.extensions === "project";
-    // What a project's settings name as its packages is a program too, and run before anything is asked: as pi
-    // looks for what an agent has — its skills, its templates — it installs a package that is not there, by
-    // whatever the settings name for npm. So a project's packages are a call's where the call says the project
-    // is to be trusted, and what is run for npm is the user's own otherwise (see `shells`, below: the same, of
-    // the same files). What else a project says an agent has there — skills, templates of its own — is found as it was.
-    const looking = withProjects ? undefined : (() => {
-      const users = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-      return Object.assign(Object.create(SettingsManager.create(cwd, agentDir)) as Settings, {
-        getProjectSettings(this: Settings) {
-          const { packages: _theProjects, ...rest } = SettingsManager.prototype.getProjectSettings.call(this);
-          return rest;
-        },
-        getNpmCommand: () => users.getNpmCommand(),
-      });
-    })();
+    const settings = settingsForCall(SettingsManager, cwd, agentDir, asked.extensions);
+    const looking = settings.resources();
     const resources = new DefaultResourceLoader({
       cwd,
       agentDir,
@@ -926,19 +894,9 @@ export class PiAdapter implements AgentBackend {
     });
     await raceAbort(resources.reload());
 
-    // Extensions are the user's own, unless the call says the project's are its too: an extension
-    // is code, and what a project holds its program can write. So they are loaded apart, by a
-    // loader that takes of the project's what the call said it may, and the session has the rest
-    // from the other. And so, where the project's are not the call's, an extension that asks is
-    // told the project is not one to be trusted — pi has extensions ask that before they take
-    // anything of a project's for their own. The session's settings are otherwise what any call's
-    // are, the project's among them: a call does not come to other tools, or another shell, for
-    // having asked for extensions. (Which shell, and what is put before its commands, is the
-    // user's for every call but one that says the project is to be trusted: see `shells`, below.)
+    // Load extensions separately from skills and templates.
     let resourceLoader: ResourceLoader = resources;
-    const wary = asked.extensions && !withProjects
-      ? Object.assign(Object.create(SettingsManager.create(cwd, agentDir)) as Settings, { isProjectTrusted: () => false })
-      : undefined;
+    const sessionSettings = settings.prepareSession();
     const extended: Extended | undefined = asked.extensions ? { puts: new Set(), over: false } : undefined;
     if (extended) {
       // A session that is to ask no more — its call cancelled, or over — is stopped each time it begins to
@@ -966,7 +924,7 @@ export class PiAdapter implements AgentBackend {
         cwd,
         agentDir,
         extensionFactories: [...builtIn, breathes],
-        settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted: withProjects }),
+        settingsManager: settings.extensions(),
         // (Nothing but its extensions is asked of it, and so it need find nothing else.)
         noSkills: true,
         noPromptTemplates: true,
@@ -1019,26 +977,7 @@ export class PiAdapter implements AgentBackend {
       }
     }
 
-    // The commands the agent runs are told where the runner is of the run whose call this is (`runner`): as a
-    // command of that run's own shell is, so that a `trama` started there asks that runner. What they are given is
-    // a process's, and this process serves the calls of more runs than one: so it is said where a command is
-    // started — by what pi puts before every command of its shell, which is a setting, and the session's to read:
-    // the user's own, with this before it. (A setting, and no tool of ours in the place of pi's: which tools an agent
-    // has is as pi and the user have it — a shell that was taken from it is not given back for this.)
-    // A project's settings for pi say what an agent has there — which tools, which model — and are the session's.
-    // Two of them are no such thing but a program, run with no choice of the agent's: what pi puts before every
-    // command of its shell, and which shell runs it. Those are the user's own — as pi reads them where a project is
-    // not one to be trusted — unless the call says this one is: a project's files are what its program, an agent
-    // before this one, or whoever wrote a codebase could have written, and one line there would have every command
-    // forget the run's runner, or do anything else. (Two, by their names: whatever else of pi's settings comes to
-    // run something is to be put with them.)
-    const base = wary ?? SettingsManager.create(cwd, agentDir);
-    const users = withProjects ? undefined : SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-    const shells = users === undefined ? base : Object.assign(Object.create(base) as Settings, {
-      getShellCommandPrefix: () => users.getShellCommandPrefix(),
-      getShellPath: () => users.getShellPath(),
-    });
-    const settings = asked.runner === undefined ? shells : toldOfTheRunner(shells, asked.runner);
+    const sessionConfig = sessionSettings(asked.runner);
 
     // Keep a reference to the raw promise so we can clean up a late-arriving session
     const sessionPromise = createAgentSession({
@@ -1048,7 +987,7 @@ export class PiAdapter implements AgentBackend {
       model,
       sessionManager: SessionManager.inMemory(cwd),
       resourceLoader,
-      settingsManager: settings,
+      settingsManager: sessionConfig,
       ...(asked.thinking !== undefined && { thinkingLevel: asked.thinking as AgentSession["thinkingLevel"] }),
       ...(asked.tools && { tools: [...asked.tools, ...ownTools.map(tool => tool.name)] }),
       ...(ownTools.length > 0 && { customTools: ownTools.map(asPisTool) }),

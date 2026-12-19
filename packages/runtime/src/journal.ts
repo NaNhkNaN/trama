@@ -359,7 +359,7 @@ function besideTheLast(request: unknown, last: Asked | undefined): { recorded: u
   return { recorded: { ...(same > 0 && { messagesBefore: same }), ...(unchanged.length > 0 && { unchanged }), ...others, messages: messages.slice(same) }, asked };
 }
 
-export type CallOutcome = { ok: true; result: unknown } | { ok: false; error: string };
+type CallOutcome = { ok: true; result: unknown } | { ok: false; error: string };
 
 /** A bridge call on record: its position among the run's calls, and what is written down of it later. */
 export interface RecordedCall {

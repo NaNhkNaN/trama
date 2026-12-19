@@ -345,8 +345,9 @@ export function readHistory(projectDir: string, options: { runs?: number } = {})
   const latest = versions.filter((version) => !version.aside).at(-1);
   // (And made under what the project takes and gives now: one changed by hand since is a version when it is next run.)
   const current = latest !== undefined && latest.sha256 !== undefined && latest.sha256 === programHashOf(projectDir) && heldAs(projectDir, latest.contract) ? latest.version : undefined;
-  const all = runsOf(projectDir);
-  const runs = options.runs === undefined ? all : options.runs >= 1 ? all.slice(-Math.floor(options.runs)) : [];
+  // Metadata-only queries are common in the improvement loop. Avoid reading both run logs.
+  const runs = options.runs === undefined ? runsOf(projectDir)
+    : options.runs >= 1 ? runsOf(projectDir).slice(-Math.floor(options.runs)) : [];
   return { versions, runs, ...(current !== undefined && { current }) };
 }
 

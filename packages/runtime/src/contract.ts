@@ -22,7 +22,7 @@ import { hasProjectMeta, isDirectory, projectNamed, projectsDir } from "./projec
 import { conform, jsonSchemaOf, schemaErrorReason, shapeOf, type Shape } from "./schema.js";
 import { isJsonObject } from "./serializable.js";
 
-export interface Contract {
+interface Contract {
   /** What the project is for, in words: for whoever chooses among projects. */
   description?: string;
   /** What a run of it is given: as it is written, and read. */
@@ -72,6 +72,9 @@ export function contractOf(projectDir: string, meta: ProjectMeta = readProjectMe
   if (said.returns !== undefined) contract.returns = { declared: said.returns, shape: read("returns") };
   return contract;
 }
+
+/** Distinguish argument mismatches from unreadable project metadata. */
+export class ArgumentMismatch extends Error {}
 
 /**
  * What a run of a project is started with: the arguments it was asked with,
@@ -124,7 +127,7 @@ export function fitted(projectDir: string, args?: Record<string, unknown>, meta:
     return { args: held, leftOut, asked: { ...given, ...held }, takes };
   } catch (err) {
     const left = leftOut.length > 0 ? ` Not taken, and left out: ${leftOut.map((name) => JSON.stringify(name)).join(", ")}.` : "";
-    throw new Error(`The arguments do not fit what ${projectDir} takes — ${schemaErrorReason(err)}.${left} It takes: ${takes}.`);
+    throw new ArgumentMismatch(`The arguments do not fit what ${projectDir} takes — ${schemaErrorReason(err)}.${left} It takes: ${takes}.`);
   }
 }
 

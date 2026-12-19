@@ -107,7 +107,7 @@ export interface Said {
 }
 
 /** What a call is carried out with, that is the run's and not the call's. */
-export interface AskedWith {
+interface AskedWith {
   /** The variables a shell command of the run's has: the agent's own go over them. */
   env: Record<string, string | undefined>;
   /** The run's end: the agent is stopped with it, and the call throws. */

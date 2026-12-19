@@ -93,7 +93,7 @@ jobs:
           name: tarballs
           path: tarballs
 
-      # Runtime first: the other two depend on it, and the CLI on both.
+      # Publish the runtime before the CLI that depends on it.
       # Provenance is attached automatically.
       #
       # A package whose version is already on the registry is skipped, so a run

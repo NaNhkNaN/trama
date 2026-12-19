@@ -8,7 +8,7 @@ import { closeSync, lstatSync, openSync, readFileSync, rmSync, writeSync } from 
 import { randomBytes } from "crypto";
 
 /** How long a claim is taken for somebody's who is still at it. One older is its maker's no more: a runner that died left it. */
-export const STALE_CLAIM_MS = 60_000;
+const STALE_CLAIM_MS = 60_000;
 
 /**
  * Claim what `path` stands for. Returns what lets go of it — to be called

@@ -219,7 +219,7 @@ function underRoot(destination: string, realRoot: string): string | undefined {
 }
 
 /** What the words of a link come to, read by one who means to keep a copy of the root they are in. */
-export interface Lead {
+interface Lead {
   /** The place they name. A link of the root that they end at is the place: what it names in turn is its own affair. */
   to: string;
   /**

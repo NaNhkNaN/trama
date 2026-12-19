@@ -51,7 +51,7 @@ const WAYS = new Map<unknown, { of: "chat" | "image" | "classifier"; events: boo
 ]);
 
 /** A request of a model: plain data, all of it. */
-export interface RelayRequest {
+interface RelayRequest {
   /** The way the model is asked: as pi's agent asks, where it is not said. */
   by?: RelayWay;
   /** The model, as the session that asks has it. */
@@ -197,7 +197,7 @@ export async function wholeOf(reply: AsyncIterable<RelayEvent>): Promise<unknown
 }
 
 /** What a reply used, as pi has it on the reply. */
-export interface ReplyUsage {
+interface ReplyUsage {
   input: number;
   output: number;
   cacheRead: number;
@@ -311,7 +311,7 @@ export function leaner(): (event: RelayEvent) => RelayEvent {
 }
 
 /** The reply so far, kept where events that were sent without it are given it again. */
-export interface SoFar {
+interface SoFar {
   partial?: { content: Record<string, unknown>[] } & Record<string, unknown>;
 }
 

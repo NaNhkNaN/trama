@@ -21,7 +21,7 @@ import { describeJson, isJsonObject } from "./serializable.js";
  * function — and what holds a use of it to the parameters it declared
  * (returning the declared fields, or throwing what is wrong: see argumentsOf).
  */
-export type DeclaredTool = Omit<OwnTool, "run"> & { held(args: unknown): unknown };
+type DeclaredTool = Omit<OwnTool, "run"> & { held(args: unknown): unknown };
 
 /** What a tool's name may be: what every provider takes for one. */
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -101,7 +101,7 @@ export type ToolEvent = { key: string; name: string; args: unknown } | { stop: s
 /** Writes down that a tool was asked, and returns what writes down its answer. */
 type Recorder = (id: string, name: string, args: unknown) => (answer: ToolAnswer) => void;
 
-export interface ToolAsks {
+interface ToolAsks {
   /**
    * Open the way for the tools of one agent call, under the id its program
    * gave it: the tools as the call's backend is to have them, each asking

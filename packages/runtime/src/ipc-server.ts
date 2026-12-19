@@ -5,6 +5,7 @@
 import { createServer, type Server } from "http";
 import type { AddressInfo } from "net";
 import { timingSafeEqual } from "crypto";
+import { isRunnerCall } from "./ipc-protocol.js";
 import type { Tools } from "./types.js";
 import type { WorkspaceWithAgents } from "./workspace.js";
 import type { ToolsWithCleanup } from "./tools.js";
@@ -26,18 +27,6 @@ import { messageOf } from "./errors.js";
 
 const MAX_IPC_BODY = 50 * 1024 * 1024; // 50 MB
 const MAX_STOPPED_AHEAD = 1024;
-
-/**
- * What the run's key opens (see `IpcBackends.key`): what a runner does — a
- * run, a project made, changed, gone back in, read, described, replayed —
- * and nothing a program says of its own run, or has done by its agent, with
- * its files or in a workspace.
- */
-const OF_THE_RUNNER = new Set([
-  "/run/program", "/run/stop",
-  "/project/create", "/project/update", "/project/version", "/project/rollback", "/project/copy", "/project/set",
-  "/project/history", "/project/mark", "/project/describe", "/project/replay",
-]);
 
 /** A request the program got wrong — answered with 400 rather than 500. */
 class BadRequest extends Error {}
@@ -69,7 +58,8 @@ type Args<F extends Fields> = {
 /** Fields that are the client's own way of carrying a call, and nothing a program says: not among what a call is said to take. */
 const CARRIES = new Set(["toolsId"]);
 
-interface Route {
+interface Route<F extends Fields = Fields, R = unknown> {
+  readonly fields: F;
   /**
    * It is no call of the program's, but part of how one is carried — the
    * program's client waiting to be asked for a tool, or saying what one
@@ -82,7 +72,7 @@ interface Route {
    * the call as it is on record: its position among the run's calls, and
    * where what it used is written down.
    */
-  handle(body: unknown, connectionClosed: Promise<void>, call: RecordedCall): unknown;
+  handle(body: unknown, connectionClosed: Promise<void>, call: RecordedCall): R;
   /**
    * What is done again of a call that is answered from a record, in a
    * replay: nothing, for most — the answer is all a program had of them.
@@ -131,14 +121,14 @@ function read<F extends Fields>(body: unknown, fields: F): Args<F> {
  * is refused, and one that is arrives as the kind it says.
  * (What is inside an object is the business of whoever it is handed to.)
  */
-function route<F extends Fields>(
+function route<F extends Fields, R>(
   fields: F,
-  handle: (args: Args<F>, connectionClosed: Promise<void>, call: RecordedCall) => unknown,
+  handle: (args: Args<F>, connectionClosed: Promise<void>, call: RecordedCall) => R,
   how: Pick<Route, "offTheRecord"> & { again?: (args: Args<F>, connectionClosed: Promise<void>, call: RecordedCall, recorded: Replayed, replay: Replay) => Promise<unknown> } = {},
-): Route {
+): Route<F, R> {
   const { again, ...rest } = how;
   return {
-    ...rest,
+    fields, ...rest,
     handle: (body, connectionClosed, call) => handle(read(body, fields), connectionClosed, call),
     ...(again && { again: (body, connectionClosed, call, recorded, replay) => again(read(body, fields), connectionClosed, call, recorded, replay) }),
   };
@@ -231,7 +221,7 @@ export interface IpcBackends {
   /**
    * The run's other key: for what the run starts — a command in its shell,
    * `trama` itself most of all — and not for its program. It opens the
-   * runner's moves alone (`OF_THE_RUNNER`): whoever has it can have a
+   * runner's moves alone (`isRunnerCall`): whoever has it can have a
    * program run or a project made as the run can, and cannot say the run is
    * done, ask its agent, or touch its files — which is all the program's
    * own key would be to a shell. What is asked by it is the run's as what
@@ -284,7 +274,7 @@ function isAuthorized(header: string | undefined, token: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, replay, history, mark, describe }: IpcBackends): Record<string, Route> {
+function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, replay, history, mark, describe }: IpcBackends) {
   /** What the program has asked for that lasts — a run, a project made — and has not ended, by the id it gave each. */
   const runsAskedFor = new Map<string, AbortController>();
   /** Ids the program asked to stop before what bears them was seen here: such a thing starts stopped. */
@@ -524,6 +514,15 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
   };
 }
 
+// Client types are derived from these declarations. No server code is loaded by the client.
+export type Routes = ReturnType<typeof buildRoutes>;
+type Input<F extends Fields> = {
+  [P in keyof F as F[P] extends Kind ? P : never]: Args<F>[P]
+} & {
+  [P in keyof F as F[P] extends Kind ? never : P]?: P extends "budget" ? Budget : Args<F>[P]
+};
+export type RequestBody<K extends keyof Routes> = Input<Routes[K]["fields"]>;
+
 export function createIPCServer(backends: IpcBackends): Server {
   const routes = buildRoutes(backends);
   // What is asked by the run's key is carried out as what the program asks is — and named apart: the names a caller
@@ -583,10 +582,10 @@ export function createIPCServer(backends: IpcBackends): Server {
         } catch {
           return reply(400, "The request body is not valid JSON");
         }
-        const asked = byKey ? byTheKey : routes;
+        const asked: Record<string, Route> = byKey ? byTheKey : routes;
         const route = req.url && Object.hasOwn(asked, req.url) ? asked[req.url] : undefined;
         if (!route) return reply(404, "Not found");
-        if (byKey && !OF_THE_RUNNER.has(req.url!)) {
+        if (byKey && !isRunnerCall(req.url!)) {
           return reply(403, `This was asked by the run's key, which opens what a runner does — a run, a project made, changed, gone back in, read, described or replayed — and nothing else: ${req.url} is the program's own.`);
         }
         call = route.offTheRecord ? OFF_THE_RECORD : byKey ? backends.journal.asked(req.url!, asRecorded(body)) : backends.journal.call(req.url!, asRecorded(body));

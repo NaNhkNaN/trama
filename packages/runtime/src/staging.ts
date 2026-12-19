@@ -312,7 +312,7 @@ export interface Staged {
  * name its directory lists for program.ts, what the file allows, and all
  * that makes program.ts lead to it (see programParts).
  */
-export interface FixInPlace { root: string; name: string; allowed: number; parts: Thing[] }
+interface FixInPlace { root: string; name: string; allowed: number; parts: Thing[] }
 export function fixIn(copy: string): FixInPlace {
   const root = realRootOf(copy);
   return {

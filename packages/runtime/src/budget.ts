@@ -83,7 +83,7 @@ const tokensOf = (usage: AgentUsage | undefined): number =>
 const NEAR = 1e-9;
 
 /** What is counted of one call to a backend, while it lasts. */
-export interface Account {
+interface Account {
   /**
    * What the call has used by now, in all. Returns why the call is to go no
    * further — a budget it counts in has been reached — or nothing.

@@ -7,22 +7,26 @@ import { readFileSync } from "fs";
 import { Agent, request } from "http";
 import { isAbsolute } from "path";
 import { fileURLToPath } from "url";
-import type { Workspace } from "./types.js";
+import type { Endpoint, RequestBody, Reply } from "./ipc-protocol.js";
+import type { Ctx, Workspace } from "./types.js";
 import { onAbort } from "./abort.js";
 import { messageOf } from "./errors.js";
 
 export interface Bridge {
-  /** What the runner handed the program when it started it — the bridge secret among it. */
-  init: Record<string, any>;
   /**
    * POST one call to the runner and return its result. With `signal`, the
    * call can be given up: its connection is closed — which is how the runner
    * hears of it — and it rejects.
    */
-  call(endpoint: string, body: unknown, signal?: AbortSignal): Promise<any>;
+  call<K extends Endpoint, const B extends RequestBody<K>>(endpoint: K, body: B, signal?: AbortSignal): Promise<Reply<K, B>>;
 }
 
-let cached: { port: string; initPath: string; bridge: Bridge | null } | undefined;
+/** Only the program receives the initial context. The runner-key bridge has no program state. */
+interface ProgramBridge extends Bridge {
+  init: Pick<Ctx, "input" | "state" | "resumed" | "yieldReason"> & { token: string; hasWorkspace: boolean };
+}
+
+let cached: { port: string; initPath: string; bridge: ProgramBridge | null } | undefined;
 /** The bridge by the run's key, where this process was started in a run and is not its program (see `ofTheRun`). */
 let byKey: { file: string; bridge: Bridge } | undefined;
 
@@ -82,10 +86,10 @@ function encode(endpoint: string, body: unknown): string {
  * options beside it. An option that bears the name of one of those is not an
  * option — and would otherwise take its place.
  */
-export function withOptions(madeWith: Record<string, unknown>, options?: object | null): Record<string, unknown> {
+export function withOptions<M extends object, O extends object = {}>(madeWith: M, options?: O | null): M & O {
   const taken = Object.keys(options ?? {}).find(name => Object.hasOwn(madeWith, name));
   if (taken !== undefined) throw new TypeError(`${taken} is what the call is made with, and cannot be given as an option`);
-  return { ...madeWith, ...options };
+  return { ...madeWith, ...options } as M & O;
 }
 
 /**
@@ -100,12 +104,12 @@ export const RUNNER_FILE_VERSION = 1;
  * @param port - the runner's loopback port (TRAMA_PORT)
  * @param initPath - the file the runner wrote for this program (TRAMA_INIT)
  */
-export function openBridge(port: string, initPath: string): Bridge {
+export function openBridge(port: string, initPath: string): ProgramBridge {
   if (cached?.bridge && cached.port === port && cached.initPath === initPath) {
     return cached.bridge;
   }
   const init = JSON.parse(readFileSync(initPath, "utf-8"));
-  const bridge: Bridge = { init, call: callsTo(port, init.token) };
+  const bridge: ProgramBridge = { init, call: callsTo(port, init.token) };
   cached = { port, initPath, bridge };
   return bridge;
 }
@@ -119,7 +123,7 @@ function callsTo(port: string, key: string, unanswered?: (err: Error) => Error):
   // A call lasts as long as the work behind it — an agent run, or the whole
   // run of another program — so this uses node:http, which sets no deadline
   // for the response. (fetch gives up after five minutes without response headers.)
-  return (endpoint: string, body: unknown, signal?: AbortSignal): Promise<any> => {
+  return <K extends Endpoint, const B extends RequestBody<K>>(endpoint: K, body: B, signal?: AbortSignal): Promise<Reply<K, B>> => {
     // (However the call fails, its error says where the program made it.)
     const failed = madeHere();
     return new Promise((resolve, fail) => {
@@ -191,7 +195,7 @@ function ofTheRun(file: string): Bridge {
   }
   if (typeof port !== "number" || typeof key !== "string") throw new Error(`TRAMA_RUNNER names the file of a run's runner (${file}), which does not say where the runner is. ${OF_ITS_OWN}`);
   const unanswered = (err: Error) => new Error(`The run's runner does not answer (${err.message}): the run this was started in is over. ${OF_ITS_OWN}`);
-  const bridge: Bridge = { init: {}, call: callsTo(String(port), key, unanswered) };
+  const bridge = { init: {}, call: callsTo(String(port), key, unanswered) };
   byKey = { file, bridge };
   return bridge;
 }

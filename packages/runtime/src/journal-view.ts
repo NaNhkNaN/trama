@@ -4,6 +4,7 @@
 // as far as it goes — a run may still be writing it, or have died doing so.
 
 import { JOURNAL_VERSION, journalDirOf, journalIn, readJournalRecords, runsIn, stillBeingWritten, type JournalRecord } from "./journal.js";
+export { requestsWhole, requestsNotWhole } from "./journal-requests.js";
 
 /**
  * The records of a journal file. A file that cannot be read is shown as a run
@@ -17,56 +18,6 @@ const oneLine = (value: unknown, max: number): string => {
   const text = (typeof value === "string" ? value : JSON.stringify(value) ?? "").replace(/\s+/g, " ").trim();
   return text.length > max ? text.slice(0, max - 1) + "…" : text;
 };
-
-/**
- * The requests to a model on a record, each whole, by the position of its
- * call: a journal has of each what it adds to the one before (see
- * `besideTheLast` in journal.ts), and this puts them together again. (As far
- * as the record has them: what was cut from a record for its size is cut.)
- */
-export function requestsWhole(records: Array<Record<string, any>>): Map<number, Record<string, unknown>> {
-  const whole = new Map<number, Record<string, unknown>>();
-  let last: Record<string, any> | undefined;
-  for (const record of records) {
-    if (record.kind !== "call" || record.endpoint !== "/agent/complete") continue;
-    if (!Array.isArray(record.request?.messages)) {
-      // (One the record has not even the messages of — it was cut before it came to them — is none that the next can be put together from. One that had none is as it was: nothing was written beside it.)
-      if (record.cuts) last = undefined;
-      continue;
-    }
-    const { messagesBefore = 0, unchanged = [], messages, ...others } = record.request;
-    const request: Record<string, any> = { ...others };
-    for (const name of unchanged) if (last?.[name] !== undefined) request[name] = last[name];
-    request.messages = [...(last?.messages ?? []).slice(0, messagesBefore), ...messages];
-    whole.set(record.seq, request);
-    last = request;
-  }
-  return whole;
-}
-
-/**
- * Which of those requests the record does not have whole, by the position
- * of their calls: one that was cut for its size — and one written beside
- * such a one (as what it adds to it, or shares with it): it is put together
- * from what was cut, though nothing of its own record was.
- */
-export function requestsNotWhole(records: Array<Record<string, any>>): Set<number> {
-  const cut = new Set<number>();
-  let last: number | undefined;
-  for (const record of records) {
-    if (record.kind !== "call" || record.endpoint !== "/agent/complete") continue;
-    if (!Array.isArray(record.request?.messages)) {
-      // (Cut before its messages were come to: not whole, and what follows may be written beside it.)
-      if (record.cuts) { cut.add(record.seq); last = record.seq; }
-      continue;
-    }
-    const { messagesBefore = 0, unchanged = [] } = record.request;
-    const leans = messagesBefore > 0 || unchanged.length > 0;
-    if (record.cuts || (leans && last !== undefined && cut.has(last))) cut.add(record.seq);
-    last = record.seq;
-  }
-  return cut;
-}
 
 /** The words of a conversation's last message — or, where it has none, what it has instead. */
 function lastSaid(messages: unknown[]): string {
