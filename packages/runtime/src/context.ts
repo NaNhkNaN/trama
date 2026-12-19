@@ -4,7 +4,7 @@ import type { Ctx } from "./types.js";
 import type { ProgramResult } from "./runner-types.js";
 import { assertSerializable, isJsonObject } from "./serializable.js";
 import { guardPath } from "./path-guard.js";
-import { readProjectMeta } from "./meta.js";
+import { readProjectMeta, type ProjectMeta } from "./meta.js";
 import { contractOf, heldResult, startedWith, withHeld, type Held } from "./contract.js";
 import { saveState } from "./project.js";
 
@@ -34,6 +34,8 @@ export interface RunContext {
   readonly yieldReason: string | null;
   /** How the program ended the run: null until it has called done(), yield() or fail(). */
   readonly ended: ProgramResult | null;
+  /** Validate a natural exit without persisting state or synthesizing a done call. */
+  checkImplicitResult(): void;
 
   log(message: string, data?: unknown): void;
   /** The first call is logged and passed on to `onReady`; any other does nothing. */
@@ -66,6 +68,7 @@ export function createContext(
   initialState: Record<string, unknown>,
   options?: {
     argsOverride?: Record<string, unknown>;
+    meta?: ProjectMeta;
     onReady?: (data?: Record<string, unknown>) => void;
     /** Where the run's log lines are shown as they are written. Defaults to the console. */
     print?: (line: string) => void;
@@ -90,7 +93,8 @@ export function createContext(
   const logsPath = () => guardPath(projectDir, LATEST_LOG_PATH);
   logsPath();
   guardPath(projectDir, "state.json");
-  const meta = options?.says ? withHeld(readProjectMeta(projectDir), options.says) : readProjectMeta(projectDir);
+  const original = options?.meta ?? readProjectMeta(projectDir);
+  const meta = options?.says ? withHeld(original, options.says) : original;
   // What the project takes and gives, as it says it when the run begins: the run is held to that.
   const contract = contractOf(projectDir, meta);
 
@@ -151,6 +155,7 @@ export function createContext(
     resumed: yieldMarker != null,
     yieldReason: yieldMarker?.reason ?? null,
     get ended() { return ended; },
+    checkImplicitResult() { heldResult(projectDir, contract, undefined); },
 
     log: writeLog,
 

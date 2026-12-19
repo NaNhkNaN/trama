@@ -107,7 +107,8 @@ export function fitted(projectDir: string, args?: Record<string, unknown>, meta:
   const { parameters } = contractOf(projectDir, meta);
   if (!parameters) return { args: given, leftOut: [], asked: { ...given } };
   const takes = parameters.shape.fields.map(([name]) => (parameters.shape.mayBeAbsent.includes(name) ? `${name}?` : name)).join(", ") || "nothing";
-  const read: Record<string, unknown> = {}, leftOut: string[] = [];
+  // Project arguments are JSON keys, including the literal name "__proto__".
+  const read: Record<string, unknown> = Object.create(null), leftOut: string[] = [];
   for (const [name, value] of Object.entries(given ?? {})) {
     const field = parameters.shape.fields.find(([has]) => has === name);
     if (!field) { leftOut.push(name); continue; }

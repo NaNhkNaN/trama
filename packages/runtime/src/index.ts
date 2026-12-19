@@ -308,7 +308,8 @@ export function createWorkspace(dir: string): Workspace {
     const { agentAsked: _asked, askAgent: _ask, ...workspace } = workspaceHere(dir, undefined, undefined, () => loadConfig().agents);
     return workspace;
   }
-  const absolute = ensureWorkspaceDir(dir); // it exists from here on, as it does outside a program
+  // Replay still needs the original path to match calls, but must not create it.
+  const absolute = bridge.replaying ? resolve(dir) : ensureWorkspaceDir(dir);
   return remoteWorkspace(bridge.call, absolute);
 }
 

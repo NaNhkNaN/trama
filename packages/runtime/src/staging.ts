@@ -26,6 +26,7 @@ import { removeTempDir, removeWithThisProcess } from "./stopping.js";
 import { journalEntriesOf } from "./journal.js";
 import { messageOf } from "./errors.js";
 import { requireProject } from "./project.js";
+import { claimWaitedFor } from "./claim.js";
 import { heldNow, heldOfVersion, readHistory, recordAsFound, recordVersion, textIsOf, textOfVersion, versionWith, versionsOf } from "./history.js";
 
 /** Run fn in a temp directory, clean up afterwards regardless of outcome — including this process being stopped. */
@@ -737,17 +738,25 @@ export function writtenFrom(projectDir: string, named?: number): number | null {
  * program is could not be run.) The project's program is not touched, and
  * the file is taken away when the run is over: `remove`.
  */
-export function besideTheProgram(projectDir: string, version: number): { entry: string; remove(): void } {
+export function besideTheProgram(projectDir: string, version: number, source: string): { entry: string; remove(): void } {
   const entry = `.trama-run-${randomBytes(6).toString("hex")}.ts`;
   const place = guardPath(projectDir, entry);
   try {
-    writeFileSync(place, textOfVersion(projectDir, version), { flag: "wx" });
+    writeFileSync(place, source, { flag: "wx" });
   } catch (err) {
     throw new Error(`Version ${version} could not be put beside the program of ${projectDir} to be run: ${messageOf(err)}`);
   }
   // (Taken away with this process too, should it end before the run does: it is the run's, and no file of the project's.)
   const settled = removeWithThisProcess(place);
   return { entry, remove: () => { rmSync(place, { force: true }); settled(); } };
+}
+
+/** Serialize only the synchronous check-and-commit step. A writer or
+ * validator may itself run other projects, so never hold this across an await. */
+export function withProjectChange<T>(projectDir: string, commit: () => T): T {
+  const release = claimWaitedFor(guardPath(projectDir, join("history", ".set")), 2_000);
+  if (!release) throw new Error(`Something of ${basename(projectDir)} is being set by another trama: nothing was set.`);
+  try { return commit(); } finally { release(); }
 }
 
 /**
@@ -772,6 +781,10 @@ export function besideTheProgram(projectDir: string, version: number): { entry: 
 export function rollbackTo(projectDir: string, version: number): RolledBack {
   requireProject(projectDir);
   requireVersion(projectDir, version);
+  return withProjectChange(projectDir, () => restoreVersion(projectDir, version));
+}
+
+function restoreVersion(projectDir: string, version: number): RolledBack {
   const text = textOfVersion(projectDir, version);
   // What it was made under: put back with it, where that is not what the project says now and is on record.
   const now = heldNow(projectDir), then = heldOfVersion(projectDir, version);

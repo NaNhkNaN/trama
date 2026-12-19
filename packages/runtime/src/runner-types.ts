@@ -80,6 +80,8 @@ export interface RunOptions {
   args?: Record<string, unknown>;
   /** Shared workspace directory. When set, workspace.* API is enabled for the program. */
   workspaceDir?: string;
+  /** A caller's fingerprint of the task copied into this workspace, for comparing checked runs. Never given to the program. */
+  workspaceMark?: string;
   /** A name for this run — one among several that work together, say. Its output is shown under it. */
   label?: string;
   /**
@@ -286,6 +288,8 @@ export interface HistoryRun {
   ms: number;
   /** A mark of what it was started with (a hash of its arguments): runs with the same mark had the same. */
   input: string;
+  /** The supplied task fingerprint, or null for a checked workspace with no known fingerprint. */
+  workspaceMark?: string | null;
   /** What the runner made the run for, where it made it itself: a fix asked of this project, a check asked of it, a project's first program or an update it was asked to write. */
   for?: "fix" | "check" | "create" | "update" | "validate";
 }

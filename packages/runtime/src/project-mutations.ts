@@ -9,16 +9,15 @@ import { ensureProjectScaffold, hasProjectMeta, loadConfig, loadProjectConfig, l
 import { OWN_FIXER, OWN_WRITER, resolveRoleProject } from "./own-programs.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import { validateProgram, writtenBy, shownPaths, standingChecker, validatorOf, tagged, type AskedToMake, type Making } from "./runner.js";
-import { installValidatedProgram, keepBeside, META_PUT_BACK, prepareProject, rollbackTo, whyNotReplaceable, withTempDir, writtenFrom, type Prepared } from "./staging.js";
+import { installValidatedProgram, keepBeside, META_PUT_BACK, prepareProject, rollbackTo, whyNotReplaceable, withProjectChange, withTempDir, writtenFrom, type Prepared } from "./staging.js";
 import { guardPath, identityOf, realRootOf, sameProjectAs } from "./path-guard.js";
 import { openJournal } from "./journal.js";
 import { messageOf } from "./errors.js";
 import type { TramaConfig, MakeRequest, ProjectCopied, RolledBack, VersionMade } from "./runner-types.js";
-import { heldNow, textOfVersion } from "./history.js";
+import { heldNow, textIsOf, textOfVersion } from "./history.js";
 import { isDeepStrictEqual } from "util";
 import { ArgumentMismatch, contractOf, fitted, heldIn, markOfHeld, type Held } from "./contract.js";
 import { describeJson, isJsonObject } from "./serializable.js";
-import { claimWaitedFor } from "./claim.js";
 
 /**
  * Refuse a making that names what is out of the asking run's reach (see
@@ -86,13 +85,9 @@ export function setHere(name: string, key: string, text?: string, asked?: Pick<A
   // (Held first, with nothing made: what is refused leaves nothing in the project — not the place its claims are in.)
   saidWith(projectDir, name, key, text);
   mkdirSync(guardPath(projectDir, "history"), { recursive: true });
-  const done = claimWaitedFor(guardPath(projectDir, join("history", ".set")), 2_000);
-  if (!done) throw new Error(`Something of ${name} is being set by another trama: nothing was set.`);
-  try {
+  withProjectChange(projectDir, () => {
     putInProject(projectDir, "meta.json", saidWith(projectDir, name, key, text));
-  } finally {
-    done();
-  }
+  });
 }
 
 /** A project's meta.json as it is to be with one thing of it set, or taken out: held to what such a thing is, and written by whoever asks. */
@@ -284,7 +279,25 @@ function keepPrepared(prepared: Prepared, label?: string): void {
   }
 }
 
+/** A project can keep its directory identity through a rollback or a settings change. */
+function updateBase(projectDir: string) {
+  const source = readFileSync(guardPath(projectDir, "program.ts"), "utf-8");
+  const meta = readProjectMeta(projectDir);
+  const version = textIsOf(projectDir);
+  return {
+    source, meta,
+    check() {
+      if (source !== readFileSync(guardPath(projectDir, "program.ts"), "utf-8")
+          || !isDeepStrictEqual(meta, readProjectMeta(projectDir))
+          || (version !== undefined && textIsOf(projectDir) !== version)) {
+        throw new Error("The program or its settings changed while preparing this version. Retry from the current project.");
+      }
+    },
+  };
+}
+
 interface Generation {
+  base?: ReturnType<typeof updateBase>;
   reason: "create" | "update";
   /** What was asked for, as it is kept on record with the version. */
   prompt: string;
@@ -446,10 +459,14 @@ async function writeValidateInstall(projectDir: string, how: Generation): Promis
     // project as it is, where it will be run — not with what its writer made beside it, which is not kept.)
     const { validated, kept } = await validateCandidate(projectDir, candidate, prepared, how, by);
     stillTheProject();
-    if (how.beside) return keepBeside(projectDir, validated, how.prompt, how.beside.parent, how.says?.held);
-    const version = installValidatedProgram(projectDir, validated, how.reason, how.prompt, how.from?.version, how.says);
-    if (kept) keepPrepared(prepared, asked.label);
-    return version;
+    return withProjectChange(projectDir, () => {
+      stillTheProject();
+      how.base?.check();
+      if (how.beside) return keepBeside(projectDir, validated, how.prompt, how.beside.parent, how.says?.held);
+      const version = installValidatedProgram(projectDir, validated, how.reason, how.prompt, how.from?.version, how.says);
+      if (kept) keepPrepared(prepared, asked.label);
+      return version;
+    });
   }).catch((err) => {
     // (Of a project that is being made there is no record to leave it on: where the making fails, the project is not.)
     if (!onRecord && how.reason !== "create") writtenForNothing(projectDir, config, by, messageOf(err), asked);
@@ -470,10 +487,13 @@ export async function addVersionHere(
     if (typeof source !== "string" || source.trim() === "") throw new Error("A version is a program's text, and this is none.");
     throwIfAborted(options?.signal);
     ensureProjectScaffold(projectDir);
-    const parent = writtenFrom(projectDir, options?.parent);
-    const config = loadProjectConfig(projectDir);
+    const { parent, base } = withProjectChange(projectDir, () => ({
+      parent: writtenFrom(projectDir, options?.parent),
+      base: updateBase(projectDir),
+    }));
+    const config = loadProjectConfig(projectDir, base.meta);
     // What it is made to take and give, where whoever hands it over says: it is validated under that, and kept under it.
-    const { says } = saidFor(projectDir, name, readProjectMeta(projectDir), options);
+    const { says } = saidFor(projectDir, name, base.meta, options);
     shownUnder(asked.label).log(`Validating a version of "${name}"...`);
     // (The count it is made under: what a project that validates it uses of a model is counted there.)
     const meter = meterFor(config, asked);
@@ -486,7 +506,11 @@ export async function addVersionHere(
       ...(says && { says: says.text }),
     });
     stillTheProject();
-    return { version: keepBeside(projectDir, validated, options?.detail, parent, says?.held) };
+    return withProjectChange(projectDir, () => {
+      stillTheProject();
+      base.check();
+      return { version: keepBeside(projectDir, validated, options?.detail, parent, says?.held) };
+    });
   } catch (err) {
     throw refused(err);
   }
@@ -630,12 +654,15 @@ export async function updateHere(
 
     // What it is written from: the program as it is — or a version of it that is named, which is to be there.
     // (And where it is to be kept beside the program, what it is written from is on record: put there, where it is not.)
-    const from = options?.from === undefined ? undefined : { version: writtenFrom(projectDir, options.from)!, text: textOfVersion(projectDir, options.from) };
-    const parent = beside ? from?.version ?? writtenFrom(projectDir) : undefined;
-    const originalSource = from?.text ?? readFileSync(guardPath(projectDir, "program.ts"), "utf-8");
+    const { from, parent, base } = withProjectChange(projectDir, () => {
+      const from = options?.from === undefined ? undefined : { version: writtenFrom(projectDir, options.from)!, text: textOfVersion(projectDir, options.from) };
+      const parent = beside ? from?.version ?? writtenFrom(projectDir) : undefined;
+      return { from, parent, base: updateBase(projectDir) };
+    });
+    const originalSource = from?.text ?? base.source;
     // (A state that cannot be read is said now, and nothing is asked for: whoever writes is shown what the program has kept.)
     loadState(projectDir);
-    const meta = readProjectMeta(projectDir);
+    const { meta } = base;
     // (Who validates it, where the project names somebody: found now — before anybody is asked to write, and paid.)
     validatorOf(projectDir, meta);
     // What the project is to take and give from this version on, where whoever asks says.
@@ -654,6 +681,7 @@ export async function updateHere(
       ...(from && { from }),
       ...(parent !== undefined && { beside: { parent } }),
       reason: "update",
+      base,
       prompt,
       validating: "Validating updated program...",
       config, backend, stillTheProject, signal: options?.signal, asked, meter,

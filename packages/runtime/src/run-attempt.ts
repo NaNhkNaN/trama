@@ -25,6 +25,7 @@ import type { Backend } from "./runner-backend.js";
 import { readHistory } from "./history.js";
 import { withTempDir } from "./staging.js";
 import type { Making } from "./runner.js";
+import type { ProjectMeta } from "./meta.js";
 
 /**
  * tsx lets node run program.ts. Resolved through the module system, so any
@@ -47,6 +48,8 @@ export interface RunOnceOptions {
   backend: Backend;
   timeout: number;
   argsOverride?: Record<string, unknown>;
+  /** Frozen at admission for the original attempt and any repair attempts. */
+  meta?: ProjectMeta;
   /**
    * The run is a validation: it only has to show that the program works, and
    * goes no further than the program's own work. The program is stopped
@@ -234,6 +237,7 @@ export async function runAttempt(
   const state = loadState(projectDir);
   const ctx = createContext(projectDir, state, {
     argsOverride,
+    meta: options.meta,
     onReady: validating && (() => {
       readyTimer ??= setTimeout(() => validated.abort(), validating.readyGraceMs).unref();
     }),
@@ -400,6 +404,7 @@ export async function runAttempt(
       const port = await listen(server);
       const initFile = writeInitFile(initDir, {
         token,
+        ...(options.replaying && { replaying: true }),
         input: ctx.input,
         state,
         hasWorkspace: Boolean(workspaceDir),
@@ -408,7 +413,7 @@ export async function runAttempt(
       });
       // Beside it, and as private: where the runner is and the run's other key, for what the run starts — and where
       // this runner's own directory is: what the run starts looks there, and not in whatever home it was given.
-      runnerFile = writeInitFile(initDir, { v: RUNNER_FILE_VERSION, port, key, dir: tramaDir() }, "runner.json");
+      runnerFile = writeInitFile(initDir, { v: RUNNER_FILE_VERSION, port, key, dir: tramaDir(), ...(options.replaying && { replaying: true }) }, "runner.json");
 
       const program = spawn(process.execPath, ["--import", TSX_LOADER, guardPath(projectDir, options.entry ?? "program.ts")], {
         cwd: projectDir,
@@ -463,6 +468,17 @@ export async function runAttempt(
       return { outcome: null, failure: `The program left the record at its call ${left.call} (${left.endpoint}): ${left.why}` };
     }
     let outcome: ProgramResult | null;
+    // A smoke check stopped at ready or hand-off has no final output yet.
+    // An ordinary clean exit must meet the same contract as ctx.done().
+    if (!stopped && !ctx.ended && child.exitCode === 0 && !exited.validated && !handedOff) {
+      try {
+        ctx.checkImplicitResult();
+      } catch (err) {
+        const failure = messageOf(err);
+        noteExit({ outcome: null, failure });
+        return { outcome: null, failure };
+      }
+    }
     try {
       // A program that was stopped did not finish, whatever its exit code
       // says — unless it had already said it was done.

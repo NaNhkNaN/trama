@@ -593,10 +593,10 @@ export async function validateProgram(
  * one its project names — or none. Throws where what is named is no
  * project, or is the project that is run.
  */
-function checkerOf(options: RunOptions): string | undefined {
+function checkerOf(options: RunOptions, meta: ProjectMeta): string | undefined {
   const { projectDir } = options;
   if (options.checkWith != null) return checkerAt(projectDir, options.checkWith);
-  const named: unknown = readProjectMeta(projectDir).checkWith;
+  const named: unknown = meta.checkWith;
   return named == null ? undefined : standingChecker(projectDir, named);
 }
 
@@ -672,8 +672,8 @@ async function checkedBy(
   run: {
     projectDir: string; args?: Record<string, unknown>; timeout: number; depth: number; label?: string;
     env?: Record<string, string>; signal?: AbortSignal; meter: Meter; journal: Journal;
-    /** What the run was held to, where that was not what the project says (see RunOnceOptions). */
-    says?: Held;
+    /** A numbered run uses a temporary entry. Present it at program.ts in the checker's copy. */
+    candidate?: { source: string; meta: ProjectMeta };
     /** The workspace the run worked in, where it had one. */
     workspaceDir?: string;
   },
@@ -686,7 +686,11 @@ async function checkedBy(
     if (signal?.aborted) throw new Error(STOPPED_CHECK);
     found = await withTempDir("trama-check-", async (privateDir) => {
       // (A copy, and its own: what the checker does there — tests put in, a build — is thrown away with it.)
-      const { copy } = copyProjectWith(projectDir, privateDir);
+      const { copy } = copyProjectWith(projectDir, privateDir, run.candidate?.source);
+      if (run.candidate) {
+        const text = JSON.stringify(run.candidate.meta, null, 2);
+        inDirOfCopy(realRootOf(copy), () => stageFile(copy, "meta.json", text).commit());
+      }
       // What the run was started with, as its program had it: the project's own arguments under the run's.
       // And where it worked, where that was not its project: a run that had a workspace left its work there, and the
       // copy the checker has is of the project. (The place itself, as the run's record is: a checker that would change
@@ -702,7 +706,7 @@ async function checkedBy(
         env: run.env,
         signal,
         args: {
-          result: result.result, args: argumentsOf(projectDir, run.args, run.says), journal: journal.path, run: journal.run,
+          result: result.result, args: run.args, journal: journal.path, run: journal.run,
           used: { calls: before.calls, tokens: before.tokens, cost: before.cost },
           ...(run.workspaceDir !== undefined && { workspace: resolve(run.workspaceDir) }),
         },
@@ -1166,12 +1170,13 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     ? `it validates the project of the run that asked for this one, or of a run that one is part of — and what checks a run, fixes it, or validates its project, is not that run's to change`
     : `it ${itDoes} the run that asked for this one, or a run that one is part of — and what checks a run, or fixes it, is not that run's to change`));
 
-  const config = loadProjectConfig(projectDir);
+  const meta = readProjectMeta(projectDir);
+  const config = loadProjectConfig(projectDir, meta);
   const timeout = checkedTimeout(options.timeout ?? config.defaultTimeout);
   // Of which version the run is, where it is not of the program as it is: one that is there. (Its text is found now —
   // a run that could not be of the version it names is not begun.)
   const ofVersion = options.version === undefined ? undefined : writtenFrom(projectDir, options.version)!;
-  if (ofVersion !== undefined) textOfVersion(projectDir, ofVersion);
+  const source = ofVersion === undefined ? undefined : textOfVersion(projectDir, ofVersion);
   // (Such a run is not fixed where it fails, whatever the run is allowed: a fix would be a version nobody asked for.)
   // (Nor one that is not this run's asker's to have fixed: see `notFixed`. What it is allowed is held to what a count of attempts is all the same.)
   const allowed = ofVersion !== undefined ? 0 : checkedRepairAttempts(options.maxRepairAttempts ?? config.maxRepairAttempts);
@@ -1188,7 +1193,11 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       });
   // Who checks the run, where it is checked: found now as well — a run that could not be checked as it was to be is not begun.
   // (A check is not checked in its turn, nor is a validation.)
-  const checkWith = askedFor?.purpose === "check" || askedFor?.purpose === "validate" ? undefined : checkerOf(options);
+  const checkWith = askedFor?.purpose === "check" || askedFor?.purpose === "validate" ? undefined : checkerOf(options, meta);
+  const workspaceMark = options.workspaceDir && checkWith ? options.workspaceMark ?? null : undefined;
+  if (workspaceMark != null && (typeof workspaceMark !== "string" || !/^[a-f0-9]{64}$/.test(workspaceMark))) {
+    throw new Error("workspaceMark must be a lowercase SHA-256 fingerprint.");
+  }
   // What is out of the run's reach, by its runner: who checks it and who fixes it — and whatever was out of the
   // reach of the run that asked for it. What judges a run is not that run's to change.
   const beyond = new Map(askedFor?.beyond);
@@ -1196,7 +1205,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   // what it then passes. One that is named and cannot be found is nothing a run is kept from: it is said where a
   // version is asked for.)
   let validator: string | undefined;
-  try { validator = validatorOf(projectDir); } catch { /* (Said where it is needed.) */ }
+  try { validator = validatorOf(projectDir, meta); } catch { /* (Said where it is needed.) */ }
   for (const [dir, does] of [[checkWith, "checks"], [repairWith, "fixes"], [validator, "validates"]] as const) {
     const id = dir === undefined ? undefined : identityOf(realRootOf(dir));
     if (id !== undefined && !beyond.has(id)) beyond.set(id, does);
@@ -1211,7 +1220,12 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   // (A run of a version is held to what that version was made under, where that is on record and is not what the
   // project says now: a version is a program and what it was written to.)
   const says = ofVersion === undefined ? undefined : contractForVersion(projectDir, ofVersion);
-  const { leftOut, takes } = fitted(projectDir, options.args, says && withHeld(readProjectMeta(projectDir), says));
+  const runMeta = says ? withHeld(meta, says) : meta;
+  // Freeze both views before handing control to the program. History identifies
+  // raw requests, while the judge sees coercions and also undeclared arguments.
+  const args = options.args === undefined ? undefined : structuredClone(options.args);
+  const { leftOut, takes, asked } = fitted(projectDir, args, runMeta);
+  const input = inputMark({ ...meta.input.args, ...args });
   // Its own budget — the config's, for a run nobody's program asked for and that was given none — under the budgets above it.
   const budget = options.budget != null ? checkedBudget(options.budget) : askedFor ? undefined : config.budget;
   const meter = createMeter(budget, askedFor?.above);
@@ -1245,6 +1259,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     depth,
     parent: askedFor?.parent,
     workspace: options.workspaceDir,
+    workspaceMark,
     ...(ofVersion !== undefined && { version: ofVersion }),
     timeout,
     maxRepairAttempts,
@@ -1253,7 +1268,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     budget,
     // (The names: what the variables hold is not for a journal.)
     env: env && Object.keys(env),
-    args: options.args, // last: it is the one field of unknown size
+    args, // last: it is the one field of unknown size
   });
   askedFor?.started(journal.run, journal.path);
   if (leftOut.length > 0) {
@@ -1265,7 +1280,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
 
   const execution = await journalled(journal, backend, async (backend) => {
     // A run of a version has that version's text for its program, where the program is (see `besideTheProgram`).
-    const beside = ofVersion === undefined ? undefined : besideTheProgram(projectDir, ofVersion);
+    const beside = ofVersion === undefined ? undefined : besideTheProgram(projectDir, ofVersion, source!);
     const execution = await executeProgram({
       projectDir,
       backend,
@@ -1277,9 +1292,9 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       // (Said where it is why: a run that was to have no fix anyway is one whose fixes were turned off.)
       ...(withheld !== undefined && allowed > 0 && { notFixed: withheld }),
       timeout,
-      argsOverride: options.args,
+      argsOverride: args,
+      meta: runMeta,
       ...(beside && { entry: beside.entry }),
-      ...(says && { says }),
       workspaceDir: options.workspaceDir,
       depth,
       label: options.label,
@@ -1309,7 +1324,10 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       }
     }
     if (checkWith === undefined || execution.result.status !== "done") return execution;
-    const check = await checkedBy(checkWith, execution.result, { projectDir, args: options.args, timeout, depth, label: options.label, env, signal: options.signal, meter, journal, workspaceDir: options.workspaceDir, says });
+    const check = await checkedBy(checkWith, execution.result, {
+      projectDir, args: asked, timeout, depth, label: options.label, env, signal: options.signal, meter, journal,
+      workspaceDir: options.workspaceDir, candidate: source === undefined ? undefined : { source, meta: runMeta },
+    });
     return { ...execution, result: { ...execution.result, check } };
   });
 
@@ -1336,22 +1354,14 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       used: { calls, tokens, cost },
       ...(Object.keys(models).length > 0 && { models }),
       ms: Math.round(performance.now() - clock),
-      input: inputMarkOf(projectDir, options.args),
+      input,
+      ...(workspaceMark !== undefined && { workspaceMark }),
       ...(askedFor?.purpose && { for: askedFor.purpose }),
     });
   } catch (err) {
     console.warn(tagged(options.label, `[trama] the run is not in the project's history: ${messageOf(err)}`));
   }
   return execution;
-}
-
-/** What a run was asked with, for whoever checks it: what its program was given, held as the program had it, and what was left out of that beside it. */
-function argumentsOf(projectDir: string, args?: Record<string, unknown>, says?: Held): Record<string, unknown> {
-  try {
-    return fitted(projectDir, args, says && withHeld(readProjectMeta(projectDir), says)).asked;
-  } catch {
-    return { ...(readProjectMeta(projectDir).input.args ?? {}), ...args };
-  }
 }
 
 /**

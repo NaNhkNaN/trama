@@ -26,7 +26,7 @@ import { programApi, readHistory, resolveProject, runProgram } from "@trama-dev/
 
 type Input = Record<string, unknown>;
 /** What the runs of a version came to, on one input. */
-interface Came { input: Input; of: number; good: number; notDone: string[]; cost: number; tokens: number; calls: number; scores: number[]; notes?: string }
+interface Came { input: Input; of: number; good: number; notDone: string[]; cost: number; tokens: number; calls: number; scores: number[]; notes: string[] }
 
 // What it is handed by the runner, as any writer is (see examples/write-by-harness): `prompt`, `program`, `kept`,
 // `types`, `copy`. And what is its own, said in its meta.json ({ "input": { "args": { … } } }):
@@ -86,46 +86,61 @@ if (prompt === undefined) {
   const startedWith = (input: Input): string =>
     JSON.stringify(input, (_, value) => (typeof value === "string" && value.length > MOST_OF_A_TEXT ? `${value.slice(0, MOST_OF_A_TEXT)}… (${value.length} characters)` : value));
 
-  /**
-   * A version, run: `runs` times on each input, in a copy of the copy with the version for its program — made in
-   * this project under `name`, and removed when the runs have been read. Each run by this run's runner: with no way
-   * to make projects or change them, not fixed where it fails, judged where a judge is named — and in a fresh copy
-   * of what `from` names, where that is said. (Named by what it is, and not by chance: a replay asks the same.)
-   */
+  // Keep the usual work/ paths for inspection. A concurrent writer uses a
+  // private directory. Only remove scratch space claimed by this invocation.
+  const reserve = async () => {
+    const made = await tools.shell(`test ! -L work && mkdir -p work || exit 1
+if mkdir work/.trama-busy 2>/dev/null; then
+  printf work
+else
+  mktemp -d .trama-trial-XXXXXX
+fi`);
+    const root = made.stdout.trim();
+    if (made.exitCode !== 0 || !/^(work|\.trama-trial-[A-Za-z0-9]+)$/.test(root)) {
+      return ctx.fail(`Could not reserve a directory for the trials: ${made.stderr.trim()}`);
+    }
+    const scratch = root === "work" ? "work/.trama-busy" : root;
+    return { root, scratch };
+  };
+
+  class TrialError extends Error {}
+
+  // Each repetition starts from the same project snapshot, including its
+  // original state. A rejected start provides no evidence about the version.
   async function ran(text: string, name: string): Promise<Came[]> {
-    const made = await tools.shell(`rm -rf ${quoted(name)} && mkdir -p ${quoted(`${name}/project`)} && cp -R ${quoted(where)}/. ${quoted(`${name}/project`)}`, { timeout: 600_000 });
-    if (made.exitCode !== 0) await ctx.fail(`A copy to run a version in could not be made: ${made.stderr.trim()}`);
-    await tools.write(`${name}/project/program.ts`, text);
-    const dir = join(process.cwd(), name, "project");
     const came: Came[] = [];
     for (const [n, input] of inputs.entries()) {
-      const one: Came = { input, of: runs, good: 0, notDone: [], cost: 0, tokens: 0, calls: 0, scores: [] };
+      const one: Came = { input, of: runs, good: 0, notDone: [], cost: 0, tokens: 0, calls: 0, scores: [], notes: [] };
       for (let run = 0; run < runs; run++) {
+        const project = `${name}/project-${n}-${run}`;
+        const made = await tools.shell(`mkdir -p ${quoted(project)} && cp -R ${quoted(where)}/. ${quoted(project)}`, { timeout: 600_000 });
+        if (made.exitCode !== 0) throw new TrialError(`A copy to run a version in could not be made: ${made.stderr.trim()}`);
+        await tools.write(`${project}/program.ts`, text);
+        const dir = join(process.cwd(), project);
         let workspaceDir: string | undefined;
         if (from !== undefined) {
           const lacks = [...from.matchAll(/\{(\w+)\}/g)].map(([, key]) => key).find((key) => (typeof input[key] !== "string" || input[key] === "") && typeof input[key] !== "number");
-          if (lacks !== undefined) await ctx.fail(`"from" has {${lacks}}, and an input has no such argument to put there.`);
+          if (lacks !== undefined) throw new TrialError(`"from" has {${lacks}}, and an input has no such argument to put there.`);
           const work = `${name}/work-${n}-${run}`;
           const copied = await tools.shell(`mkdir -p ${quoted(work)} && cp -R ${quoted(from.replace(/\{(\w+)\}/g, (_, key: string) => String(input[key])))}/. ${quoted(work)}`, { timeout: 600_000 });
-          if (copied.exitCode !== 0) await ctx.fail(`A fresh copy of what a run works on could not be made: ${copied.stderr.trim()}`);
+          if (copied.exitCode !== 0) throw new TrialError(`A fresh copy of what a run works on could not be made: ${copied.stderr.trim()}`);
           workspaceDir = join(process.cwd(), work);
         }
         const went = await runProgram({ projectDir: dir, args: input, maxRepairAttempts: 0, making: false, ...(judge !== undefined && { checkWith: judge }), ...(workspaceDir !== undefined && { workspaceDir }) })
-          .then((run) => ({ run }), (err: unknown) => ({ not: (err as Error).message }));
-        if ("not" in went) { one.notDone.push(`it could not be begun — ${went.not}`); continue; }
-        // What the run used: the runner's own count, on the line the run left in the history of the project it was of.
+          .catch((err: unknown) => { throw new TrialError(`A trial run could not be begun: ${(err as Error).message}`); });
         const used = (await readHistory(dir, { runs: 1 })).runs.at(-1)?.used;
         one.cost += used?.cost ?? 0; one.tokens += used?.tokens ?? 0; one.calls += used?.calls ?? 0;
-        // (With more than the first line of why: of a program that died, the first line says that it did, and what it died of comes after.)
-        if (went.run.status !== "done") one.notDone.push(`the run ${went.run.status}: ${(went.run.reason ?? "").trim().replace(/\s+/g, " ").slice(0, 600)}`);
-        const said = went.run.check;
+        if (went.status !== "done") one.notDone.push(`the run ${went.status}: ${(went.reason ?? "").trim().replace(/\s+/g, " ").slice(0, 600)}`);
+        const said = went.check;
         if (said?.ok) one.good++;
         if (said?.score !== undefined) one.scores.push(said.score);
-        if (said?.notes !== undefined) one.notes = said.notes;
+        if (said?.notes !== undefined && !one.notes.includes(said.notes)) one.notes.push(said.notes);
+        // Bound disk use across repeated runs. The outer finally also covers failures.
+        const cleanup = await tools.shell(`rm -rf ${quoted(project)}${workspaceDir ? " " + quoted(workspaceDir) : ""}`, { timeout: 600_000 });
+        if (cleanup.exitCode !== 0) throw new TrialError(`Trial cleanup failed: ${cleanup.stderr.trim()}`);
       }
       came.push(one);
     }
-    await tools.shell(`rm -rf ${quoted(name)}`, { timeout: 600_000 }).catch(() => {});
     return came;
   }
 
@@ -156,63 +171,79 @@ if (prompt === undefined) {
   // Then, so many times: what was written is run, and the writer asked again — told what every version that was run
   // came to, and the program it was written from. (That one is run once, the first time: it is the same program.)
   // The last time it is asked to choose, and not to write: what is handed over is a version that was run.
-  await tools.shell("rm -rf work && mkdir -p work", { timeout: 600_000 });
-  let before: Came[] | undefined, stopped: string | undefined, none: string | undefined, chose: number | undefined;
-  const told: string[] = [], versions: string[] = [];
-  /** Whether two texts are one program: to the letter, but for how the file ends. */
-  const same = (one: string, other: string): boolean => one.trimEnd() === other.trimEnd();
-  /** Where the program it was written from is kept, beside the versions that are run. */
-  const FROM = "work/before.ts";
-  let tried = 0;
-  while (tried < tries) {
-    if (program !== undefined && before === undefined) {
-      before = await ran(program, "work/before");
-      // (Kept, for the writer to put back where nothing it wrote is the better: it is told where.)
-      await tools.write(FROM, program);
+  const { root, scratch } = await reserve();
+  const choose = async () => {
+    if (root === "work") {
+      const cleared = await tools.shell(`rm -f work/before.ts || exit 1
+for file in work/version-*.ts; do
+  number=\${file#work/version-}
+  case \${number%.ts} in ""|*[!0-9]*) continue;; esac
+  rm -f "$file" || exit 1
+done`);
+      if (cleared.exitCode !== 0) throw new TrialError(cleared.stderr);
     }
-    const came = await ran(written, `work/tried-${++tried}`);
-    versions.push(written);
-    // (Each version that was run is kept, in this project, for the writer to go back to: it is told where.)
-    const at = `work/version-${tried}.ts`;
-    await tools.write(at, written);
-    const more = before === undefined ? undefined : times(came, before);
-    told.push([
-      `${tried === 1 ? "What you wrote" : `What you wrote then (the ${tried === 2 ? "second" : tried === 3 ? "third" : `${tried}th`})`} — kept at ${join(process.cwd(), at)}:`,
-      ...came.map((one) => `- started with ${startedWith(one.input)}: ${saidOf(one)}.${one.notes !== undefined ? ` What was said of a run of it: ${one.notes}` : ""}`),
-      ...(more === undefined ? [] : [`A run of it used ${more} times what a run of the program it was written from did.`]),
-    ].join("\n"));
-    const last = tried === tries;
-    // (Where the writer does not leave its program where it works — it answers with a text — the copy has it all the same.)
-    if (await workspace.read("program.ts").catch(() => undefined) !== written) await workspace.write("program.ts", written);
-    const next = await ask([
-      prompt,
-      `What you wrote for this was run, to see what comes of it: ${runs} run${runs === 1 ? "" : "s"} of each of ${inputs.length === 1 ? "this" : "these"}${before === undefined ? "" : " — and as many of the program it was written from"}.`,
-      ...(before === undefined ? [] : [["The program it was written from:", ...before.map((one) => `- started with ${startedWith(one.input)}: ${saidOf(one)}.`)].join("\n")]),
-      ...told,
-      last
-        ? `Now choose: nothing more is written, and nothing is run again. What is handed over is one of the versions that were run, each kept where it is said above` +
-          (before === undefined ? "" : ` — or none of them, where none is better than the program it was written from, which then stays the program: it is kept at ${join(process.cwd(), FROM)}`) +
-          `. Leave in program.ts the one you choose, to the letter as it is kept: program.ts, where you work, is what you wrote last. Anything else you leave there has not been run, and is not handed over: the version that was run last is.`
-        : `program.ts, where you work, is what you wrote last. Leave it where it is as good as it can be; or write it again, by what the runs say — it is run again when you are done.`,
-    ].join("\n\n"), written);
-    if ("why" in next) { stopped = `Asked again, the writer wrote no program (${next.why}): what is handed over is the version that was run last.`; break; }
-    said = next.said ?? said;
-    // A version that was run — left as it is, or put back: it is the writer's choice, and nothing more is run.
-    const back = versions.map((one) => same(one, next.program)).lastIndexOf(true);
-    if (back !== -1) { chose = back + 1; break; }
-    // The program it was written from, put back: nothing that was written is the better, by its writer — and there is no update.
-    if (program !== undefined && same(program, next.program)) {
-      none = `Of what was written for this, and run — ${tried} version${tried === 1 ? "" : "s"} — none is the better, by its writer, who put back the program it was written from.${next.said !== undefined ? ` What the writer said: ${next.said}` : ""}`;
-      break;
+    let before: Came[] | undefined, stopped: string | undefined, none: string | undefined, chose: number | undefined;
+    const told: string[] = [], versions: string[] = [];
+    /** Whether two texts are one program: to the letter, but for how the file ends. */
+    const same = (one: string, other: string): boolean => one.trimEnd() === other.trimEnd();
+    /** Where the program it was written from is kept, beside the versions that are run. */
+    const FROM = `${root}/before.ts`;
+    let tried = 0;
+    while (tried < tries) {
+      if (program !== undefined && before === undefined) {
+        before = await ran(program, `${scratch}/before`);
+        // (Kept, for the writer to put back where nothing it wrote is the better: it is told where.)
+        await tools.write(FROM, program);
+      }
+      const came = await ran(written, `${scratch}/tried-${++tried}`);
+      versions.push(written);
+      // (Each version that was run is kept, in this project, for the writer to go back to: it is told where.)
+      const at = `${root}/version-${tried}.ts`;
+      await tools.write(at, written);
+      const more = before === undefined ? undefined : times(came, before);
+      told.push([
+        `${tried === 1 ? "What you wrote" : `What you wrote then (the ${tried === 2 ? "second" : tried === 3 ? "third" : `${tried}th`})`} — kept at ${join(process.cwd(), at)}:`,
+        ...came.map((one) => `- started with ${startedWith(one.input)}: ${saidOf(one)}.${one.notes.length ? ` What was said of a run of it: ${one.notes.join(" | ")}` : ""}`),
+        ...(more === undefined ? [] : [`A run of it used ${more} times what a run of the program it was written from did.`]),
+      ].join("\n"));
+      const last = tried === tries;
+      // (Where the writer does not leave its program where it works — it answers with a text — the copy has it all the same.)
+      if (await workspace.read("program.ts").catch(() => undefined) !== written) await workspace.write("program.ts", written);
+      const next = await ask([
+        prompt,
+        `What you wrote for this was run, to see what comes of it: ${runs} run${runs === 1 ? "" : "s"} of each of ${inputs.length === 1 ? "this" : "these"}${before === undefined ? "" : " — and as many of the program it was written from"}.`,
+        ...(before === undefined ? [] : [["The program it was written from:", ...before.map((one) => `- started with ${startedWith(one.input)}: ${saidOf(one)}.`)].join("\n")]),
+        ...told,
+        last
+          ? `Now choose: nothing more is written, and nothing is run again. What is handed over is one of the versions that were run, each kept where it is said above` +
+            (before === undefined ? "" : ` — or none of them, where none is better than the program it was written from, which then stays the program: it is kept at ${join(process.cwd(), FROM)}`) +
+            `. Leave in program.ts the one you choose, to the letter as it is kept: program.ts, where you work, is what you wrote last. Anything else you leave there has not been run, and is not handed over: the version that was run last is.`
+          : `program.ts, where you work, is what you wrote last. Leave it where it is as good as it can be; or write it again, by what the runs say — it is run again when you are done.`,
+      ].join("\n\n"), written);
+      if ("why" in next) { stopped = `Asked again, the writer wrote no program (${next.why}): what is handed over is the version that was run last.`; break; }
+      said = next.said ?? said;
+      // A version that was run — left as it is, or put back: it is the writer's choice, and nothing more is run.
+      const back = versions.map((one) => same(one, next.program)).lastIndexOf(true);
+      if (back !== -1) { chose = back + 1; break; }
+      // The program it was written from, put back: nothing that was written is the better, by its writer — and there is no update.
+      if (program !== undefined && same(program, next.program)) {
+        none = `Of what was written for this, and run — ${tried} version${tried === 1 ? "" : "s"} — none is the better, by its writer, who put back the program it was written from.${next.said !== undefined ? ` What the writer said: ${next.said}` : ""}`;
+        break;
+      }
+      // (Asked to choose, it wrote: what no run has shown is not handed over.)
+      if (last) { stopped = "Asked to choose among what was run, the writer wrote another program, which was never run: what is handed over is the version that was run last."; break; }
+      written = next.program;
     }
-    // (Asked to choose, it wrote: what no run has shown is not handed over.)
-    if (last) { stopped = "Asked to choose among what was run, the writer wrote another program, which was never run: what is handed over is the version that was run last."; break; }
-    written = next.program;
-  }
-  // What is handed over is a version as it was run and kept — or, where its writer chose none, no program: why (see `writtenBy`, of the runtime).
-  if (none !== undefined) await ctx.done({ unwritable: none, tried });
-  else {
+    // What is handed over is a version as it was run and kept — or, where its writer chose none, no program: why (see `writtenBy`, of the runtime).
+    if (none !== undefined) return { unwritable: none, tried };
     chose ??= tried;
-    await ctx.done({ program: versions[chose - 1], ...(said !== undefined && { said }), tried, chose, ...(stopped !== undefined && { stopped }) });
-  }
+    return { program: versions[chose - 1], ...(said !== undefined && { said }), tried, chose, ...(stopped !== undefined && { stopped }) };
+  };
+  const chosen = await choose().finally(async () => {
+    await tools.shell(`rm -rf ${quoted(scratch)}`, { timeout: 600_000 }).catch(() => {});
+  }).catch((err: unknown) => {
+    if (err instanceof TrialError) return ctx.fail(err.message);
+    throw err;
+  });
+  await ctx.done(chosen);
 }

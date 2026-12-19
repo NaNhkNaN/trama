@@ -409,7 +409,7 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
       {
         projectDir: "string", args: "optional object", version: "optional number",
         timeout: "optional number", maxRepairAttempts: "optional number",
-        id: "optional string", label: "optional string", workspaceDir: "optional string", env: "optional object",
+        id: "optional string", label: "optional string", workspaceDir: "optional string", workspaceMark: "optional string", env: "optional object",
         budget: "optional object", repairWith: "optional string", checkWith: "optional string", making: "optional boolean",
       },
       async ({ id, env, budget, timeout, maxRepairAttempts, ...asked }, connectionClosed, { seq }) => {

@@ -16,6 +16,7 @@
 import { join } from "node:path";
 import { ctx, tools } from "@trama-dev/runtime";
 import { inputMarkOf, readHistory, resolveProject, rollbackProject, runProgram, updateProject } from "@trama-dev/runtime/runner";
+import type { HistoryRun, HistoryVersion } from "@trama-dev/runtime/runner";
 
 type Input = Record<string, unknown>;
 /** What a judge said of one run. (A score that was not given is none: 0.) */
@@ -108,6 +109,11 @@ const named = async (what: string, name: string): Promise<string> => {
 };
 const dir = await named("project", project), judge = await named("check", check);
 const all = [...inputs, ...heldBack];
+// Rollbacks may reuse a verdict only under the same input/output contract.
+function identity(version?: HistoryVersion): string | undefined {
+  if (!version?.sha256) return undefined;
+  return version.contract ? `${version.sha256}:${version.contract}` : version.sha256;
+}
 /** Whether an input, by its place among them all, is one that decides: those held back, where there are any — else every one. */
 const decides = (n: number): boolean => heldBack.length === 0 || n >= inputs.length;
 
@@ -159,23 +165,72 @@ const startedWith = (input: Input | undefined): string =>
   JSON.stringify(input, (_, value) => (typeof value === "string" && value.length > MOST_OF_A_TEXT ? `${value.slice(0, MOST_OF_A_TEXT)}… (${value.length} characters)` : value));
 
 const quoted = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
-/**
- * A place for one run to work in: a fresh copy of what `from` names for this input, made in this project under
- * `name` — or none, where runs are of the project in place. (Made by a command, which is on this run's record: a
- * replay of the round makes no copy. And named by what the run is — not by chance — so that a replay asks the same.)
- */
-async function fresh(input: Input, name: string): Promise<string | undefined> {
+/** Resolve the task directory for one input before looking for a cached verdict. */
+async function sourceOf(input: Input): Promise<string | undefined> {
   if (from === undefined) return undefined;
   const lacks = [...from.matchAll(/\{(\w+)\}/g)].map(([, key]) => key).find((key) => (typeof input[key] !== "string" || input[key] === "") && typeof input[key] !== "number");
   if (lacks !== undefined) await ctx.fail(`"from" has {${lacks}}, and an input has no such argument to put there.`);
-  const source = from.replace(/\{(\w+)\}/g, (_, key: string) => String(input[key]));
+  return from.replace(/\{(\w+)\}/g, (_, key: string) => String(input[key]));
+}
+
+// Read task contents through the bridge so replay uses the original fingerprint.
+// Resolve the source directory itself, but never follow links within a task.
+// When a link or special file makes the comparison ambiguous, skip reuse.
+const fingerprint = `
+  const fs = require("node:fs"), path = require("node:path");
+  const hash = require("node:crypto").createHash("sha256");
+  const root = fs.realpathSync(process.argv[2] ?? process.argv[1]);
+  const chunk = Buffer.alloc(65536);
+  function visit(name) {
+    const file = path.join(root, name), stat = fs.lstatSync(file);
+    if (!stat.isFile() && !stat.isDirectory()) process.exit(0);
+    hash.update(JSON.stringify([name, name ? stat.mode : null, stat.isFile() ? stat.size : null]));
+    if (stat.isDirectory()) {
+      for (const child of fs.readdirSync(file).sort()) visit(path.join(name, child));
+    } else {
+      const fd = fs.openSync(file, "r");
+      try {
+        let n;
+        while ((n = fs.readSync(fd, chunk)) > 0) hash.update(chunk.subarray(0, n));
+      } finally { fs.closeSync(fd); }
+    }
+  }
+  hash.update(JSON.stringify(fs.realpathSync(process.argv[1])));
+  visit("");
+  console.log(hash.digest("hex"));
+`;
+const fingerprintCommand = (source: string, copy?: string) =>
+  `${quoted(process.execPath)} --input-type=commonjs -e ${quoted(fingerprint)} -- ${quoted(source)}${copy ? " " + quoted(copy) : ""}`;
+const tasks = new Map<Input, { source: string; mark?: string }>();
+for (const input of all) {
+  const source = await sourceOf(input);
+  if (source === undefined) continue;
+  const result = await tools.shell(fingerprintCommand(source), { timeout: 600_000 });
+  if (result.exitCode !== 0) await ctx.fail(`A fresh copy of ${source} could not be made: ${result.stderr.trim()}`);
+  tasks.set(input, { source, mark: result.stdout.trim() || undefined });
+}
+
+const keyOf = (input: string, workspace?: string) => workspace ? `${input}:${workspace}` : input;
+const runKey = (run: HistoryRun) => run.workspaceMark === null ? undefined : keyOf(run.input, run.workspaceMark);
+async function inputKey(input: Input) {
+  const task = tasks.get(input);
+  return keyOf(await inputMarkOf(dir, input), task && (task.mark ?? "uncomparable"));
+}
+
+async function fresh(input: Input, name: string): Promise<string | undefined> {
+  const task = tasks.get(input);
+  if (!task) return undefined;
+  const { source } = task;
   // (What is in it, into a directory made for it: named so, a link to a directory is copied as what it leads to — and
   // not as a link, which would have the run at work on the thing itself.)
-  const made = await tools.shell(`rm -rf ${quoted(name)} && mkdir -p ${quoted(name)} && cp -R ${quoted(source)}/. ${quoted(name)}`, { timeout: 600_000 });
-  if (made.exitCode !== 0) {
+  // A writer may spend minutes between the two evaluations. Never label a
+  // newer task copy with the baseline fingerprint.
+  const verify = task.mark ? ` && ${fingerprintCommand(source, name)}` : "";
+  const made = await tools.shell(`rm -rf ${quoted(name)} && mkdir -p ${quoted(name)} && cp -R ${quoted(source)}/. ${quoted(name)}${verify}`, { timeout: 600_000 });
+  if (made.exitCode !== 0 || (task.mark && made.stdout.trim() !== task.mark)) {
     // (What there is of it is not left there: to say so is this program's end.)
     await tools.shell(`rm -rf ${quoted(name)}`, { timeout: 600_000 }).catch(() => {});
-    await ctx.fail(`A fresh copy of ${source} could not be made: ${made.stderr.trim()}`);
+    await ctx.fail(`A fresh copy of ${source} could not be made: ${made.stderr.trim() || "the task changed during this round"}`);
   }
   return join(process.cwd(), name);
 }
@@ -202,7 +257,7 @@ async function theJudgeNow(): Promise<(said: { by: string; program?: string; wit
  * history where they are there — runs of this program, started with this input, checked by this judge as it is
  * now — and by a run where they are not. So a round after another pays for no run that was made.
  *
- * "This program" is told by its text, not by its version's number: a version gone back to is the program it was
+ * "This program" is told by text and contract: a version gone back to is the program it was
  * under a new number, and the verdicts on it are its verdicts still.
  *
  * `tried`: of that version — one kept beside the program, by its number — and not of the program.
@@ -219,14 +274,14 @@ async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
   const thisJudges = await theJudgeNow();
   // The versions that are the program as it is now — or the version that is tried: the one it is, and any before it with the same text.
   const of = tried ?? history.current;
-  const text = history.versions.find((version) => version.version === of)?.sha256;
-  const same = new Set(history.versions.filter((version) => text !== undefined && version.sha256 === text).map((version) => version.version));
+  const text = identity(history.versions.find((version) => version.version === of));
+  const same = new Set(history.versions.filter((version) => text !== undefined && identity(version) === text).map((version) => version.version));
   const each: Verdict[][] = [], heard: Array<[string, string]> = [];
   for (const [n, input] of all.entries()) {
     if (again > 0 && !decides(n)) { each.push([]); continue; }
-    const mark = await inputMarkOf(dir, input);
+    const mark = await inputKey(input);
     const found: Verdict[] = again > 0 || of === undefined ? [] : history.runs
-      .filter((run) => run.version !== undefined && same.has(run.version) && run.ended === undefined && run.input === mark)
+      .filter((run) => run.version !== undefined && same.has(run.version) && run.ended === undefined && runKey(run) === mark)
       .flatMap(({ check: said }) => (said && thisJudges(said) && said.ok !== undefined ? [{ ok: said.ok, score: said.score ?? 0, notes: whole(said.notes, text, mark) }] : []))
       .slice(-runs);
     while (found.length < runs) {
@@ -235,7 +290,7 @@ async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
       const make = async (work: string) => {
         const workspaceDir = await fresh(input, work);
         // (A run that is judged is given no way to make projects, or change them: a version under judgment is not to go to itself, whatever is said of it.)
-        const went = await runProgram({ projectDir: dir, args: input, checkWith: judge, maxRepairAttempts: 0, making: false, ...(tried !== undefined && { version: tried }), ...(workspaceDir !== undefined && { workspaceDir }) })
+        const went = await runProgram({ projectDir: dir, args: input, checkWith: judge, maxRepairAttempts: 0, making: false, ...(tried !== undefined && { version: tried }), ...(workspaceDir !== undefined && { workspaceDir, workspaceMark: tasks.get(input)?.mark }) })
           .then((ran) => ({ ran }), (err: unknown) => ({ err }));
         // (The judge has seen it by now: a check is part of the run. The copy has done what it was for — also where the
         // run could not be had at all: it is put away before that is said, for to say it is this program's end.)
@@ -264,7 +319,7 @@ async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
   // it. (By the program's text — which, of a program that had never been run, is on record only now that it has been.)
   if (heard.length > 0) {
     const ran = text !== undefined ? undefined : await readHistory(dir, { runs: 0 });
-    const under = text ?? ran?.versions.find((version) => version.version === ran.current)?.sha256;
+    const under = text ?? identity(ran?.versions.find((version) => version.version === ran.current));
     if (under !== undefined) for (const [mark, notes] of heard) ((kept.notes![under] ??= {})[mark] = [...(kept.notes![under][mark] ?? []), notes].slice(-(runs * (1 + confirm))));
   }
   return each;
@@ -289,21 +344,22 @@ async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
 async function writtenBefore(was: Tally): Promise<{ tried: string[]; notJudged: string[] }> {
   const history = await readHistory(dir, { runs: 500 });
   const thisJudges = await theJudgeNow();
-  const text = history.versions.find((version) => version.version === history.current)?.sha256;
+  const text = identity(history.versions.find((version) => version.version === history.current));
   const tried: string[] = [], notJudged: string[] = [];
   if (text === undefined) return { tried, notJudged };
   // The latest version of each text that an update wrote from this very text: its line says which version it was written from.
   const written = new Map<string, { version: number; from: number }>();
   for (const version of history.versions) {
     const from = history.versions.find((one) => one.version === version.parent);
-    if (version.reason === "update" && version.sha256 !== undefined && version.sha256 !== text && from?.sha256 === text) written.set(version.sha256, { version: version.version, from: from.version });
+    const key = identity(version);
+    if (version.reason === "update" && key && key !== text && from && identity(from) === text) written.set(key, { version: version.version, from: from.version });
   }
   if (written.size === 0) return { tried, notJudged };
   const marks: string[] = [];
-  for (const input of all) marks.push(await inputMarkOf(dir, input));
-  for (const [sha256, { version, from }] of written) {
-    const its = new Set(history.versions.filter((one) => one.sha256 === sha256).map((one) => one.version));
-    const runsOf = (mark: string) => history.runs.filter((run) => run.version !== undefined && its.has(run.version) && run.ended === undefined && run.input === mark);
+  for (const input of all) marks.push(await inputKey(input));
+  for (const [key, { version, from }] of written) {
+    const its = new Set(history.versions.filter((one) => identity(one) === key).map((one) => one.version));
+    const runsOf = (mark: string) => history.runs.filter((run) => run.version !== undefined && its.has(run.version) && run.ended === undefined && runKey(run) === mark);
     // (The runs it was judged by: one that failed was made again, and is none of them.)
     const verdictsOf = (mark: string): Verdict[] => runsOf(mark)
       .flatMap((run) => (run.status === "done" && run.check && thisJudges(run.check) && run.check.ok !== undefined ? [{ ok: run.check.ok, score: run.check.score ?? 0 }] : []));
@@ -362,18 +418,18 @@ const partGood = (each: Verdict[][]): number => {
 async function usesOf(tried: number): Promise<{ times?: number; of?: number }> {
   const history = await readHistory(dir, { runs: 500 });
   const marks: string[] = [];
-  for (const input of all) marks.push(await inputMarkOf(dir, input));
-  const counted = history.runs.filter((run) => run.version !== undefined && run.ended === undefined && run.status === "done" && marks.includes(run.input));
+  for (const input of all) marks.push(await inputKey(input));
+  const counted = history.runs.filter((run) => run.version !== undefined && run.ended === undefined && run.status === "done" && marks.includes(runKey(run) ?? ""));
   const of = atMostOf ?? (counted.length > 0 ? Math.min(...counted.map((run) => run.version!)) : undefined);
   if (of === undefined) return {};
   const versionsOf = (version: number) => {
-    const text = history.versions.find((one) => one.version === version)?.sha256;
-    return new Set(history.versions.filter((one) => text !== undefined && one.sha256 === text).map((one) => one.version));
+    const text = identity(history.versions.find((one) => one.version === version));
+    return new Set(history.versions.filter((one) => text !== undefined && identity(one) === text).map((one) => one.version));
   };
   const is = versionsOf(tried), was = versionsOf(of);
   const times: number[] = [];
   for (const mark of new Set(marks)) {
-    const usedBy = (versions: Set<number>) => counted.filter((run) => versions.has(run.version!) && run.input === mark).map((run) => run.used);
+    const usedBy = (versions: Set<number>) => counted.filter((run) => versions.has(run.version!) && runKey(run) === mark).map((run) => run.used);
     const its = usedBy(is), theirs = usedBy(was);
     if (its.length === 0 || theirs.length === 0) continue;
     const what = [...its, ...theirs].every((used) => used.cost > 0) ? "cost" : "tokens";
@@ -509,7 +565,7 @@ async function round(): Promise<Record<string, unknown>> {
 const came = await round();
 // What is kept for the rounds to come is of the program as it is now: of one that another took the place of, nothing is.
 const now = await readHistory(dir, { runs: 0 });
-const standing = now.versions.find((version) => version.version === now.current)?.sha256;
+const standing = identity(now.versions.find((version) => version.version === now.current));
 kept.notes = standing !== undefined && kept.notes[standing] ? { [standing]: kept.notes[standing] } : {};
 const said = { ...(standing !== undefined ? kept.said[standing] : undefined), ...(saidAsItFailed !== undefined && { [saidAsItFailed.version]: saidAsItFailed.said }) };
 kept.said = standing !== undefined && Object.keys(said).length > 0 ? { [standing]: said } : {};

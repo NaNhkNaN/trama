@@ -13,6 +13,7 @@ import { onAbort } from "./abort.js";
 import { messageOf } from "./errors.js";
 
 export interface Bridge {
+  readonly replaying?: boolean;
   /**
    * POST one call to the runner and return its result. With `signal`, the
    * call can be given up: its connection is closed — which is how the runner
@@ -109,7 +110,7 @@ export function openBridge(port: string, initPath: string): ProgramBridge {
     return cached.bridge;
   }
   const init = JSON.parse(readFileSync(initPath, "utf-8"));
-  const bridge: ProgramBridge = { init, call: callsTo(port, init.token) };
+  const bridge: ProgramBridge = { init, replaying: init.replaying === true, call: callsTo(port, init.token) };
   cached = { port, initPath, bridge };
   return bridge;
 }
@@ -189,13 +190,13 @@ function ofTheRun(file: string): Bridge {
     if (code === "ENOENT" || code === "ENOTDIR") throw new Error(`TRAMA_RUNNER names the file of a run's runner, and there is none at ${file}: the run this was started in is over. ${OF_ITS_OWN}`);
     throw new Error(`TRAMA_RUNNER names the file of a run's runner (${file}), which cannot be read: ${messageOf(err)}. ${OF_ITS_OWN}`);
   }
-  const { v, port, key } = (said !== null && typeof said === "object" ? said : {}) as Record<string, unknown>;
+  const { v, port, key, replaying } = (said !== null && typeof said === "object" ? said : {}) as Record<string, unknown>;
   if (v !== RUNNER_FILE_VERSION) {
     throw new Error(`TRAMA_RUNNER names the file of a run's runner (${file}), which is written as version ${JSON.stringify(v) ?? "none"} of such a file: this trama reads version ${RUNNER_FILE_VERSION}, and is another than the runner's. ${OF_ITS_OWN}`);
   }
   if (typeof port !== "number" || typeof key !== "string") throw new Error(`TRAMA_RUNNER names the file of a run's runner (${file}), which does not say where the runner is. ${OF_ITS_OWN}`);
   const unanswered = (err: Error) => new Error(`The run's runner does not answer (${err.message}): the run this was started in is over. ${OF_ITS_OWN}`);
-  const bridge = { init: {}, call: callsTo(String(port), key, unanswered) };
+  const bridge: Bridge = { replaying: replaying === true, call: callsTo(String(port), key, unanswered) };
   byKey = { file, bridge };
   return bridge;
 }

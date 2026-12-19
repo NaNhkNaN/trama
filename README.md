@@ -134,7 +134,7 @@ trama run improve \
 ```
 
 Each run executes one disciplined round:
-1. Evaluates the current version on `inputs` and `heldBack` (reusing verdicts by program text, input and judge identity. Changes to contracts or workspace contents alone do not invalidate the cache).
+1. Evaluates the current version on `inputs` and `heldBack`. Reuse requires matching program text, input/output contract, input and judge identity. With `from`, the task directory and its contents must also match.
 2. Tells the writer **only** the failures/notes from `inputs` plus diffs of previously failed attempts — nothing from `heldBack` goes into its prompt. (This is a rule about the prompt, not a wall: a writer with a shell, such as `write-by-harness`, works in a copy of the project that includes its `history/`, and can read the run records, where the judge's notes on held-back runs are. In two of our trials every `claude-opus-5-5` writer did. For a claim that has to survive that, measure on inputs the loop was never run on.)
 3. Writes a candidate version **beside** the live program (`install: false` / `--beside`), leaving the live entry point unchanged. Runs of that version share the project's files and state.
 4. Evaluates the candidate with `--no-making` and a judge the candidate cannot modify through the runner. For stateful codebases or harnesses, `--arg from=/tasks/{task}` gives every run a fresh workspace copy of each benchmark task.
@@ -268,6 +268,8 @@ Every program ends its run in one of four distinct ways:
 - **`ctx.fail(reason)`** — Expected/foreseen failure (bad input, unreachable provider, max turns reached). Ends the run cleanly with `reason` and **does not trigger auto-repair**.
 - **Uncaught exception / crash** — Program fault. Triggers copy-on-trial repair in a temporary copy of the project (up to `maxRepairAttempts`).
 
+A clean exit without `ctx.done()` supplies no result. It succeeds only if the output contract permits that. Smoke validation at `ready` or a hand-off does not require a final result.
+
 Long-running services (e.g. HTTP servers) call `ctx.ready()` once initialized so validation knows startup succeeded, and handle `SIGTERM`/`SIGINT` for clean shutdown.
 
 ### Programs that orchestrate programs (`@trama-dev/runtime/runner`)
@@ -299,10 +301,11 @@ Run `trama api` anytime to print the program-facing API reference, schema syntax
 
 - **Call-by-call journal & bridge-level replay:** Every bridge call (arguments, response, usage, timing) is recorded in `logs/journal/` (`trama journal <name>`). `trama replay <name>` (or `--all` / `--loose`) re-executes `program.ts` answering runtime calls from the recording — no model spend, and bridge-mediated actions (`agent`, `tools`, `workspace`, runner) are not carried out again. *(Direct file/network calls made by `program.ts` outside the bridge still execute, and clocks/randomness are not frozen.)*
 - **Hierarchical budgets:** `--budget cost=2` (or `tokens=`, `calls=`) caps the run, its repairs, its checker, and every sub-run it spawns.
-- **Versioned contracts:** `parameters` and `returns` use a compact schema notation (`string`, `number`, `boolean`, `object`, `json`, nested objects, `[item]`, optional `field?`). Inputs are validated before startup, outputs at `ctx.done()`, and contracts are snapshotted per version so `trama rollback` restores the program and its recorded input/output contract together. The description, state and other project files stay as they are.
+- **Versioned contracts:** `parameters` and `returns` use a compact schema notation (`string`, `number`, `boolean`, `object`, `json`, nested objects, `[item]`, optional `field?`). Inputs are validated before startup, outputs at `ctx.done()` or natural completion, and contracts are snapshotted per version so `trama rollback` restores the program and its recorded input/output contract together. The description, state and other project files stay as they are.
 - **Version history & candidate trials:** Every creation, update, repair, `add-version`, and rollback is kept on record in `history/` with parent lineage and run verdicts (`trama history <name> --runs`). Stage candidates beside the active program with `update --beside` and test them with `run --at-version <n>`.
+- **Concurrent edits:** `update` and `add-version` check the program and settings again before committing. When either changed during preparation, retry from the current project. The writer and validator run outside the commit lock.
 - **Copy-on-trial repair:** Crashes are repaired in a temporary copy of the project; a candidate fix is installed (with any auxiliary files if `agentChanges=keep`) only after passing validation.
-- **Independent checks & runner reach guards:** `--check <project>` runs in a throwaway copy of the project after `ctx.done()`. The runner blocks a running program and its children from modifying their own checker, fixer, or validator through the runner API — and from renaming who checks or validates their own project — and `--no-making` disables all project creation/mutation through the runner.
+- **Independent checks & runner reach guards:** `--check <project>` receives a throwaway project copy. For a numbered version, the copy contains the candidate as `program.ts` and its effective contract in `meta.json`. The judge receives the arguments captured at startup. The runner blocks a running program and its children from modifying their own checker, fixer, or validator through the runner API — and from renaming who checks or validates their own project — and `--no-making` disables all project creation/mutation through the runner.
 
 ---
 
@@ -354,7 +357,7 @@ Per-project defaults are managed with `trama config --project <name>`: `checkWit
 **What trama deliberately does not do:**
 
 - **No sandboxing.** Programs, shell commands, and external agents run with the runner's OS permissions and environment variables (including API keys). `history/` and other project files are ordinary files on disk that a program with filesystem access can modify directly. If you need isolation, place it below trama — a container, VM, or dedicated OS user.
-- **Bridge-only replay.** `trama replay` intercepts calls that cross the runtime IPC bridge (`agent`, `tools`, `workspace`, runner). Local helpers such as `createWorkspace(dir)` can still create directories. Replay does not intercept direct Node `fs`/network calls made outside the bridge, nor does it freeze system clocks or randomness.
+- **Bridge-only replay.** `trama replay` intercepts calls that cross the runtime IPC bridge (`agent`, `tools`, `workspace`, runner). `createWorkspace(dir)` resolves the path without creating the directory during replay. Replay does not intercept direct Node `fs`/network calls made outside the bridge, nor does it freeze system clocks or randomness.
 - **Validation executes the program — unless the project names its validator.** By default `create`, `update`, and `add-version` run the program with the project's default arguments to verify it. A project whose `meta.json` names a `validateWith` project has its new versions (`update`, `add-version`) judged by that project instead: the runtime does not run the candidate itself, a version found wanting is refused with the validator's notes, and it is not sent to the fixer. Under the default rule: Long-running servers pass 2 seconds after `ctx.ready()`; programs that invoke runner APIs (`runProgram`, `createProject`, etc.) pass when they make that call without executing the nested side effect.
 - **Temporary copies protect project files only.** Repair trials, validations, and checks work in copies of the project directory, but absolute paths, `--workspace` directories, and network requests hit the real system.
 - **Runner-API reach guard only.** The runner blocks a run (and its sub-runs) from modifying its own checker, fixer, or validator via runner APIs — their programs and their settings — and from setting `checkWith` / `validateWith` on its own project or on a project of a run above it; `--no-making` blocks all project mutations through the runner. OS-level filesystem protection remains your environment's responsibility.
