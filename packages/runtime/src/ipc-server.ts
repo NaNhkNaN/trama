@@ -443,7 +443,7 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     ),
     // A version gone back to is a project changed: by the runner, as an update is. (Nothing is run for it.)
     "/project/rollback": route(
-      { name: "string", version: "number", id: "optional string" },
+      { name: "string", version: "number", ifCurrent: "optional number", id: "optional string" },
       ({ id, ...asked }, connectionClosed, { seq }) => lasting(id, connectionClosed, stop => make({ kind: "rollback", ...asked }, stop, seq)),
     ),
     // A project made as a copy of one that is there: a making like any, though nothing is written for it, or run.

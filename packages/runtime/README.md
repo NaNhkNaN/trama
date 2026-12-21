@@ -63,6 +63,7 @@ const result = await runProgram({
 Key exports:
 - **Execution & evaluation:** `runProgram`, `replayProgram`, `replayAll`, `createWorkspace`
 - **Project & version lifecycle:** `createProject`, `updateProject`, `addVersion`, `copyProject`, `rollbackProject`, `readHistory`, `describeProject`, `describeProjects`, `resolveProject`
+  - To promote a candidate evaluated against version `from`, call `rollbackProject(name, candidate, { ifCurrent: from })`. The runner rejects a changed live version or unrecorded program or contract edits under the same lock used to install the candidate. The two-argument form remains unconditional.
 - **Configuration & inspection:** `configuration`, `setConfig`, `projectSettings`, `setForProject`, `programGuide`, `failureOf`
 
 ---

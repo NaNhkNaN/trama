@@ -16,7 +16,7 @@
 import { join } from "node:path";
 import { ctx, tools } from "@trama-dev/runtime";
 import { inputMarkOf, readHistory, resolveProject, rollbackProject, runProgram, updateProject } from "@trama-dev/runtime/runner";
-import type { HistoryRun, HistoryVersion } from "@trama-dev/runtime/runner";
+import type { HistoryRun, HistoryVersion, ProjectHistory } from "@trama-dev/runtime/runner";
 
 type Input = Record<string, unknown>;
 /** What a judge said of one run. (A score that was not given is none: 0.) */
@@ -252,6 +252,17 @@ async function theJudgeNow(): Promise<(said: { by: string; program?: string; wit
   return (said) => program !== undefined && own !== undefined && said.by === judge && said.program === program && said.with === own;
 }
 
+// The runner records an unversioned program as "found" on its first run.
+// Only that first live entry can own the baseline verdicts and their notes.
+function baselineAt(start: ProjectHistory, end: ProjectHistory): HistoryVersion | undefined {
+  if (end.current === undefined) return undefined;
+  if (start.current !== undefined) {
+    return start.current === end.current ? end.versions.find(v => v.version === end.current) : undefined;
+  }
+  const first = end.versions.slice(start.versions.length).find(v => !v.aside);
+  return first?.reason === "found" && first.version === end.current ? first : undefined;
+}
+
 /**
  * The verdicts on the project's program as it is now: `runs` of them for each input. Taken from the project's
  * history where they are there — runs of this program, started with this input, checked by this judge as it is
@@ -268,9 +279,7 @@ async function theJudgeNow(): Promise<(said: { by: string; program?: string; wit
  * program. Where that fails too: of the program as it is, it is a run found wanting, and what it said as it failed
  * is what there is to mend; of a version that is being tried, nothing is decided — RunFailed.
  */
-async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
-  // (The latest runs are enough, and a call's record has room for no more than some.)
-  const history = await readHistory(dir, { runs: 500 });
+async function verdicts(history: ProjectHistory, tried?: number, again = 0): Promise<Verdict[][]> {
   const thisJudges = await theJudgeNow();
   // The versions that are the program as it is now — or the version that is tried: the one it is, and any before it with the same text.
   const of = tried ?? history.current;
@@ -318,8 +327,7 @@ async function verdicts(again = 0, tried?: number): Promise<Verdict[][]> {
   // What was heard is kept, whole, for the rounds to come: of an input that may be shown, as many as a round makes of
   // it. (By the program's text — which, of a program that had never been run, is on record only now that it has been.)
   if (heard.length > 0) {
-    const ran = text !== undefined ? undefined : await readHistory(dir, { runs: 0 });
-    const under = text ?? identity(ran?.versions.find((version) => version.version === ran.current));
+    const under = text ?? (tried === undefined ? identity(baselineAt(history, await readHistory(dir, { runs: 0 }))) : undefined);
     if (under !== undefined) for (const [mark, notes] of heard) ((kept.notes![under] ??= {})[mark] = [...(kept.notes![under][mark] ?? []), notes].slice(-(runs * (1 + confirm))));
   }
   return each;
@@ -459,16 +467,19 @@ const told = (message: string): string =>
 
 async function round(): Promise<Record<string, unknown>> {
   // Before: how the program as it is does.
+  const initial = await readHistory(dir, { runs: 500 });
   let before: Verdict[][];
   try {
-    before = await verdicts();
+    before = await verdicts(initial);
   } catch (err) {
     if (!(err instanceof NoVerdict)) throw err;
     return { kept: false, why: `Nothing was changed: a check could not be made — ${told(err.message)}` };
   }
   const was = deciding(before), wasAll = tally(before), wasGood = partGood(before);
-  const from = (await readHistory(dir, { runs: 0 })).current
-    ?? await ctx.fail(`The program of ${project} is on no record as it is: there would be no version to go back to.`);
+  const from = baselineAt(initial, await readHistory(dir, { runs: 0 }))?.version;
+  if (from === undefined) {
+    return { kept: false, before: was, each: eachOf(before), why: "The project changed or could not be identified while the baseline was being checked. No update was requested." };
+  }
 
   // Ask for an update: with what is wanted, and what was found wanting — of the inputs that may be shown, the latest of
   // each. (And, where it is asked for, what the judge said of the latest that was found good.)
@@ -509,11 +520,20 @@ async function round(): Promise<Record<string, unknown>> {
   // (And at a price that was said, where one was: what cannot be told holds nothing back.)
   const passes = () => isBetter() && (atMost === undefined || price.times === undefined || price.times <= atMost);
   try {
-    after = await verdicts(0, to);
+    const written = await readHistory(dir, { runs: 500 });
+    if (written.current !== from || written.versions.find(v => v.version === to)?.parent !== from) {
+      return { kept: false, from, to, before: was, each: eachOf(before), why: "The project changed before the candidate could be checked. Nothing was promoted." };
+    }
+    after = await verdicts(written, to);
     if (atMost !== undefined) price = await usesOf(to);
     kept = passes();
     for (let again = 1; kept && again <= confirm; again++) {
-      const more = await verdicts(again, to);
+      const live = await readHistory(dir, { runs: 0 });
+      if (live.current !== from) {
+        return { kept: false, from, to, before: was, after: deciding(after), each: eachOf(before, after),
+          why: "The project changed before confirmation. Nothing was promoted." };
+      }
+      const more = await verdicts(live, to, again);
       after = after.map((of, n) => [...of, ...more[n]]);
       confirmed += more.flat().length;
       if (atMost !== undefined) price = await usesOf(to);
@@ -529,12 +549,22 @@ async function round(): Promise<Record<string, unknown>> {
   }
   // It is the better: it is made the program. It is not: it stays where it is, on record with what its runs came to —
   // which is all that the rounds to come need to know that it was tried.
-  if (kept) await rollbackProject(project, to);
+  let promotionError: string | undefined;
+  if (kept) {
+    try {
+      await rollbackProject(project, to, { ifCurrent: from });
+    } catch (err) {
+      kept = false;
+      promotionError = `Version ${to} passed evaluation but could not be promoted: ${told((err as Error).message)}`;
+    }
+  }
 
   // What it did, and why.
   const is = deciding(after), isAll = tally(after);
   let why: string;
-  if (!kept && isBetter()) {
+  if (promotionError !== undefined) {
+    why = promotionError;
+  } else if (!kept && isBetter()) {
     // The better, and not kept: for what a run of it uses.
     why = `Version ${from} stays: ${is.ok} of ${is.of} runs of version ${to} were found good where ${was.ok} of ${was.of} were, at a mean score of ${is.score} where it was ${was.score} — the better by that; and a run of it uses ${price.times} times what a run of version ${price.of} does, where ${atMost} times is the most it may.`;
   } else if (by === "score") {

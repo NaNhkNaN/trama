@@ -331,7 +331,7 @@ export type MakeRequest =
   /** A version handed over as a text, to be kept beside the program (see `addVersion`). */
   | { kind: "version"; name: string; source: string; parent?: number; detail?: string; description?: string; parameters?: Record<string, unknown>; returns?: unknown }
   /** A project changed by going back to a version of its program (see `rollbackProject`). */
-  | { kind: "rollback"; name: string; version: number }
+  | { kind: "rollback"; name: string; version: number; ifCurrent?: number }
   /** A project made as a copy of a directory that is a project (see `copyProject`): nothing is run for it. */
   | { kind: "copy"; name: string; from: string }
   /** One thing that stands for a project set, or taken out where there is no `text` (see `setForProject`): by a key, as a command line says it. */

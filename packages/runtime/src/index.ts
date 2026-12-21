@@ -203,14 +203,23 @@ export async function inputMarkOf(projectDir: string, args?: Record<string, unkn
 /**
  * Go back to a version of a project's program, by the project's name: the
  * version's text becomes the program again, as a new version. Nothing is
- * run or validated, and nothing else of the project is touched (see
- * `trama history <name>` for the versions there are).
+ * run or validated. The recorded contract is restored with the program.
+ * Supply `ifCurrent` when promoting a judged candidate: the comparison
+ * and the installation share the project change lock. Omit it for an
+ * unconditional manual rollback.
  *
  * A program asks its runner for it, as it does for an update: the project
  * is changed there, and that it was is on the run's record.
  */
-export async function rollbackProject(name: string, version: number): Promise<RolledBack> {
-  return dispatch("/project/rollback", () => rollbackHere(name, version), () => ({ body: { name, version } }));
+export async function rollbackProject(name: string, version: number, options?: { ifCurrent: number }): Promise<RolledBack> {
+  const ifCurrent = options?.ifCurrent;
+  // An unrecorded head (history.current === undefined) must never turn
+  // an explicitly guarded promotion into an unconditional rollback.
+  if (options !== undefined && (ifCurrent === undefined || !Number.isSafeInteger(ifCurrent) || ifCurrent < 1)) {
+    throw new Error("ifCurrent must be a positive version number.");
+  }
+  return dispatch("/project/rollback", () => rollbackHere(name, version, ifCurrent),
+    () => ({ body: { name, version, ifCurrent } }));
 }
 
 /** What is said of a going back: what the project is at now, and what of it was put back with the program. */

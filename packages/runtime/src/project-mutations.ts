@@ -39,7 +39,7 @@ export const making: Making = async (request, asked) => {
   withinReach(request, asked);
   const { signal } = asked;
   switch (request.kind) {
-    case "rollback": return rollbackHere(request.name, request.version, asked);
+    case "rollback": return rollbackHere(request.name, request.version, request.ifCurrent, asked);
     case "copy": return copyHere(request.from, request.name, { signal });
     case "set": return setHere(request.name, request.key, request.text, asked);
     case "version": {
@@ -64,8 +64,8 @@ export const saidOfRollback = (name: string, went: RolledBack): string => ("unch
     + (went.contract === "unknown" ? ` What the project took and gave when version ${went.from} was made is on no record: it takes and gives what it did before this.` : "")
     + ` The program was not run, and nothing else of the project was changed.`);
 
-export function rollbackHere(name: string, version: number, asked: Asked = {}): RolledBack {
-  const went = rollbackTo(resolveProject(name), version);
+export function rollbackHere(name: string, version: number, ifCurrent?: number, asked: Asked = {}): RolledBack {
+  const went = rollbackTo(resolveProject(name), version, ifCurrent);
   shownUnder(asked.label).log(saidOfRollback(name, went));
   return went;
 }

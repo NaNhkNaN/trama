@@ -2,6 +2,10 @@
 
 Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together under one version. (Through 0.8.0 there was a third with them, `@trama-dev/session`: see what 0.9.0 removed.)
 
+## Unreleased
+
+- `improve-by-check` now binds evaluation to its starting version. `rollbackProject(name, version, { ifCurrent })` checks the expected live version under the change lock before installing a candidate. A conflicting round reports why it stopped and leaves the candidate in history. Manual rollback still works without a precondition.
+
 ## 0.12.2 — 2026-12-06
 
 ### Added

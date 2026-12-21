@@ -6,6 +6,8 @@ A run of it is one round. It finds out how a project's program does — by a jud
 
 trama has the facts and the moves, and no opinion. Every run of a project leaves a line in its history, with the version it was of and what its check said (`trama history <name>`); a version is written and kept beside the program, run by its number (`trama run <name> --at-version N`), and made the program (`trama rollback <name> <version>`). A program has the same: `readHistory`, `updateProject` with `install: false`, `runProgram` with `version`, `rollbackProject`. **Which version is the better is said in this program** — in `better`, ten lines from its top — and nowhere else.
 
+Promotion is conditional. The runner checks the live version number, source and contract while holding the project change lock. If another update or rollback took effect during evaluation, the round reports `kept: false` with a reason. Even a rollback to identical text counts as a new version. An unrelated candidate written alongside the live program is harmless. Any candidate already recorded remains available for inspection.
+
 To use it, copy it among your projects, with a judge (see `examples/check-by-command`):
 
 ```sh

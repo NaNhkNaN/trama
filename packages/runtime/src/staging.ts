@@ -778,16 +778,28 @@ export function withProjectChange<T>(projectDir: string, commit: () => T): T {
  * else of the project touched — its state, its files. (So the old program
  * meets the project as it is now, which its next run will show.)
  */
-export function rollbackTo(projectDir: string, version: number): RolledBack {
+export function rollbackTo(projectDir: string, version: number, ifCurrent?: number): RolledBack {
   requireProject(projectDir);
   requireVersion(projectDir, version);
-  return withProjectChange(projectDir, () => restoreVersion(projectDir, version));
+  return withProjectChange(projectDir, () => restoreVersion(projectDir, version, ifCurrent));
 }
 
-function restoreVersion(projectDir: string, version: number): RolledBack {
+function restoreVersion(projectDir: string, version: number, ifCurrent?: number): RolledBack {
   const text = textOfVersion(projectDir, version);
   // What it was made under: put back with it, where that is not what the project says now and is on record.
   const now = heldNow(projectDir), then = heldOfVersion(projectDir, version);
+  if (ifCurrent !== undefined) {
+    // Check before even the no-op path. An intervening promotion and rollback
+    // can leave identical text under a different version number.
+    const { current, versions } = readHistory(projectDir, { runs: 0 });
+    if (!now || current !== ifCurrent) {
+      throw new Error(`The project changed during evaluation: expected version ${ifCurrent}, found ${current ?? "unrecorded changes"}. Nothing was promoted.`);
+    }
+    const candidate = versions.find(entry => entry.version === version);
+    if (candidate?.sha256 !== createHash("sha256").update(text).digest("hex") || (now.mark !== then.mark && !then.held)) {
+      throw new Error(`The recorded source or contract for version ${version} changed or is unavailable. Nothing was promoted.`);
+    }
+  }
   const other = now !== undefined && now.mark !== then.mark;
   const back = other ? then.held : undefined;
   // What is the project already is not gone back to.
