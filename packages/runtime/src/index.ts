@@ -22,6 +22,7 @@ import type { Workspace } from "./types.js";
 import { making, saidOfRollback as formatRollback, createHere, updateHere, addVersionHere, setHere, rollbackHere, copyHere } from "./project-mutations.js";
 
 export { projectsDir, resolveProject, setConfig, validateProjectName } from "./project.js";
+export { checkedBudget, tighterBudget } from "./budget.js";
 export { notInARun, withinARun } from "./bridge-client.js";
 export type { HistoryRun, HistoryVersion, ProjectCopied, ProjectHistory, RolledBack, VersionMade } from "./runner-types.js";
 export type { ProjectDescription } from "./contract.js";

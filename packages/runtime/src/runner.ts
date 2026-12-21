@@ -7,7 +7,7 @@ import { readProjectMeta, type ProjectMeta } from "./meta.js";
 import { fitted, withHeld, type Held } from "./contract.js";
 import { createReplay, readRecording, runsToReplay, saysTheSame, type Recording } from "./replay.js";
 import { throwIfAborted } from "./abort.js";
-import { checkedBudget, createMeter, usageSince, type Budget, type Meter, type UsageCount } from "./budget.js";
+import { checkedBudget, createMeter, tighterBudget, usageSince, type Budget, type Meter, type UsageCount } from "./budget.js";
 import { LATEST_LOG_PATH, appendLogEntry } from "./context.js";
 import { guardPath, identityOf, projectAt, realRootOf, sameProjectAs } from "./path-guard.js";
 import { ITSELF, differences, entryAt, readTree, type Thing } from "./tree.js";
@@ -1171,7 +1171,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     : `it ${itDoes} the run that asked for this one, or a run that one is part of — and what checks a run, or fixes it, is not that run's to change`));
 
   const meta = readProjectMeta(projectDir);
-  const config = loadProjectConfig(projectDir, meta);
+  const config = loadProjectConfig(projectDir, meta, options.model);
   const timeout = checkedTimeout(options.timeout ?? config.defaultTimeout);
   // Of which version the run is, where it is not of the program as it is: one that is there. (Its text is found now —
   // a run that could not be of the version it names is not begun.)
@@ -1226,9 +1226,13 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   const args = options.args === undefined ? undefined : structuredClone(options.args);
   const { leftOut, takes, asked } = fitted(projectDir, args, runMeta);
   const input = inputMark({ ...meta.input.args, ...args });
-  // Its own budget — the config's, for a run nobody's program asked for and that was given none — under the budgets above it.
-  const budget = options.budget != null ? checkedBudget(options.budget) : askedFor ? undefined : config.budget;
-  const meter = createMeter(budget, askedFor?.above);
+  // Its own budget — the project's standing cap (if any) combined with what the run was given (or the config's,
+  // for a run nobody's program asked for and that was given none) — under the budgets above it, keeping `reserve` back.
+  const ownBudget = meta.budget == null ? undefined : checkedBudget(meta.budget, `"budget" in meta.json of ${projectDir}`);
+  const askedBudget = options.budget != null ? checkedBudget(options.budget) : askedFor ? undefined : config.budget;
+  const budget = tighterBudget(ownBudget, askedBudget);
+  const reserve = options.reserve != null ? checkedBudget(options.reserve, "reserve") : undefined;
+  const meter = createMeter(budget, askedFor?.above, reserve);
   const outOfBudget = askedFor?.spent ?? ((why: string) => console.warn(tagged(options.label, `[trama] ${why}`)));
   // (Before the journal is opened: once it is, nothing stands between that and the run that ends it — a
   // journal with a beginning and no end is a run that died, and is not to be one that never began.)
@@ -1264,8 +1268,10 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     timeout,
     maxRepairAttempts,
     repairWith,
+    ...(options.model !== undefined && { model: options.model }),
     ...(options.making === false && { making: false }),
     budget,
+    ...(reserve !== undefined && { reserve }),
     // (The names: what the variables hold is not for a journal.)
     env: env && Object.keys(env),
     args, // last: it is the one field of unknown size

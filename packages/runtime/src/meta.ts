@@ -2,6 +2,7 @@
 // by hand, for a hand-written project), and read by every run.
 
 import { readFileSync } from "fs";
+import type { Budget } from "./budget.js";
 import { guardPath } from "./path-guard.js";
 import { describeJson, isJsonObject } from "./serializable.js";
 import { messageOf } from "./errors.js";
@@ -14,6 +15,12 @@ export interface ProjectMeta {
   /** The model and provider the project was created with; they take precedence over the global config. */
   model?: string;
   provider?: string;
+  /**
+   * Standing budget cap for runs of this project (`{ cost?, tokens?, calls? }`):
+   * combined with any budget a caller gives the run by taking the tighter of
+   * each cap, and still counted under the budget of whatever run asked for it.
+   */
+  budget?: Budget;
   /** The project a run of this one is checked by, where the run names none (see RunOptions.checkWith): by a name, or by a path from here. */
   checkWith?: string;
   /**

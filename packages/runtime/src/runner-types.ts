@@ -94,15 +94,31 @@ export interface RunOptions {
    */
   env?: Record<string, string | undefined>;
   /**
+   * The model that serves the run's calls where a call names none of its
+   * own, as "provider/model": in the place of what the project's meta.json
+   * and the configuration say. Without it, a run of a project is served by
+   * the model the project's own meta.json names — and not by the model of
+   * whatever run asked for it.
+   */
+  model?: string;
+  /**
    * What the run may use of a model, in all: its program's agent calls, the
    * requests for a fix, and everything the runs it asks for use. Once it is
    * spent, a call that asks a model is refused, one that is under way is
    * stopped where it would ask its model again, and no repair is tried. A
    * run a program asks for is held to the budget of the run that asked as
-   * well: it can be given less, never more. Without it, a run nobody's
+   * well (and to any standing `budget` in the project's own `meta.json`):
+   * it can be given less, never more. Without it, a run nobody's
    * program asked for has the config's `budget`, if that has one.
    */
   budget?: Budget;
+  /**
+   * Room kept back in the asking run's budget (`{ cost?, tokens?, calls? }`)
+   * that this child run may not dip into: once the asking run has only this
+   * much left, the child run's budget is spent while the asking run retains
+   * its reserved allowance to finish its own work.
+   */
+  reserve?: Budget;
   /**
    * The project that is asked for a fix where the run's program fails: by
    * its name among the user's projects, or by a path. Its program is run with a copy of the failing project as its

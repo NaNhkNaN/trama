@@ -22,7 +22,7 @@ import { REQUEST_FIELDS, requestOf } from "./model-request.js";
 import { describeJson, isJsonObject } from "./serializable.js";
 import { checkedEnv, variableName } from "./child-process.js";
 import { checkedBudget, type Budget } from "./budget.js";
-import { checkedRepairAttempts, checkedTimeout } from "./project.js";
+import { checkedRepairAttempts, checkedRunModel, checkedTimeout } from "./project.js";
 import { messageOf } from "./errors.js";
 
 const MAX_IPC_BODY = 50 * 1024 * 1024; // 50 MB
@@ -155,8 +155,12 @@ const envOf = (env: Record<string, unknown> | undefined): Record<string, string>
   env === undefined ? undefined : asGiven(() => checkedEnv(env), ofAField);
 
 /** The budget a call gives a run, held to what a budget is (see checkedBudget). */
-const budgetOf = (budget: Record<string, unknown> | undefined): Budget | undefined =>
-  budget === undefined ? undefined : asGiven(() => checkedBudget(budget), ofAField);
+const budgetOf = (budget: Record<string, unknown> | undefined, what = "budget"): Budget | undefined =>
+  budget === undefined ? undefined : asGiven(() => checkedBudget(budget, what), ofAField);
+
+/** A run-level model override ("provider/model"), checked before the run is started. */
+const runModelOf = (model: string | undefined): string | undefined =>
+  model === undefined ? undefined : asGiven(() => { checkedRunModel(model); return model.trim(); }, ofAField);
 
 /** A run's time and its count of attempts, where a call gives them: held to what each is before the run is looked for. */
 const timeoutOf = (timeout: number | undefined): number | undefined => (timeout === undefined ? undefined : asGiven(() => checkedTimeout(timeout)));
@@ -408,12 +412,20 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     "/run/program": route(
       {
         projectDir: "string", args: "optional object", version: "optional number",
-        timeout: "optional number", maxRepairAttempts: "optional number",
+        timeout: "optional number", maxRepairAttempts: "optional number", model: "optional string",
         id: "optional string", label: "optional string", workspaceDir: "optional string", workspaceMark: "optional string", env: "optional object",
-        budget: "optional object", repairWith: "optional string", checkWith: "optional string", making: "optional boolean",
+        budget: "optional object", reserve: "optional object", repairWith: "optional string", checkWith: "optional string", making: "optional boolean",
       },
-      async ({ id, env, budget, timeout, maxRepairAttempts, ...asked }, connectionClosed, { seq }) => {
-        const request: RunRequest = { ...asked, timeout: timeoutOf(timeout), maxRepairAttempts: attemptsOf(maxRepairAttempts), env: envOf(env), budget: budgetOf(budget) };
+      async ({ id, env, budget, reserve, model, timeout, maxRepairAttempts, ...asked }, connectionClosed, { seq }) => {
+        const request: RunRequest = {
+          ...asked,
+          ...(model !== undefined && { model: runModelOf(model) }),
+          timeout: timeoutOf(timeout),
+          maxRepairAttempts: attemptsOf(maxRepairAttempts),
+          env: envOf(env),
+          budget: budgetOf(budget),
+          ...(reserve !== undefined && { reserve: budgetOf(reserve, "reserve") }),
+        };
         return lasting(id, connectionClosed, stop => run(request, stop, seq));
       },
     ),
@@ -519,7 +531,7 @@ export type Routes = ReturnType<typeof buildRoutes>;
 type Input<F extends Fields> = {
   [P in keyof F as F[P] extends Kind ? P : never]: Args<F>[P]
 } & {
-  [P in keyof F as F[P] extends Kind ? never : P]?: P extends "budget" ? Budget : Args<F>[P]
+  [P in keyof F as F[P] extends Kind ? never : P]?: P extends "budget" | "reserve" ? Budget : Args<F>[P]
 };
 export type RequestBody<K extends keyof Routes> = Input<Routes[K]["fields"]>;
 

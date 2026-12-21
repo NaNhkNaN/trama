@@ -43,9 +43,39 @@ const codebase: Codebase = await workspace.shell("true").then(() => workspace, (
   throw err;
 });
 
-const given = ctx.input.args as { task?: string; turns?: string | number; forgetAt?: string | number; model?: string; programs?: boolean | string };
-/** Whether the model has the user's programs as tools (see `programsAsTools`). */
-const PROGRAMS = given.programs === true || given.programs === "true";
+const given = ctx.input.args as {
+  task?: string;
+  turns?: string | number;
+  forgetAt?: string | number;
+  model?: string;
+  programs?: boolean | string;
+  auditWith?: string;
+  auditModel?: string;
+  auditBudget?: { calls?: number; cost?: number; tokens?: number };
+};
+/**
+ * Which of the user's program tools the model is given:
+ *  - "off"  (false / omitted): none
+ *  - "use"  ("use"): list, inspect and run existing programs only
+ *  - "make" ("make"): read/run plus creating and versioning projects (requires ctx.making)
+ *  - "all"  (true / "true"): all program tools (backward-compatible)
+ */
+const PROGRAMS_MODE: "off" | "use" | "make" | "all" = await (async () => {
+  const p = given.programs;
+  if (p === undefined || p === false || p === "false" || p === "") return "off";
+  if (p === "use") return "use";
+  if (p === "make") {
+    if (!ctx.making) await ctx.fail(`programs="make" requires a run that can make or change projects (making: true). Use programs="use" to run existing programs when making is false.`);
+    return "make";
+  }
+  if (p === true || p === "true") return "all";
+  return ctx.fail(`Invalid "programs" argument ${JSON.stringify(p)}: expected boolean, "use", or "make".`);
+})();
+const PROGRAMS = PROGRAMS_MODE !== "off";
+const CAN_MAKE_TOOLS = PROGRAMS_MODE === "make" || PROGRAMS_MODE === "all";
+const AUDIT_WITH = typeof given.auditWith === "string" && given.auditWith.trim() !== "" ? given.auditWith.trim() : undefined;
+const AUDIT_MODEL = typeof given.auditModel === "string" && given.auditModel.trim() !== "" ? given.auditModel.trim() : undefined;
+const CHILD_RESERVE = { calls: 3 };
 /** The model that does the work, where the run names one ("provider/model"): else the project's own. */
 const MODEL = typeof given.model === "string" && given.model !== "" ? { model: given.model } : {};
 const task = given.task ?? ctx.input.prompt;
@@ -62,15 +92,20 @@ const system = `You work on the codebase in the current directory, with the tool
 
 Look before you change anything: read what matters, run what tells you something. Make changes with edit where a file is long — it replaces one passage and leaves the rest — and with write where a file is new or short. Check your work by running it. When the task is done, call finish and say in a few words what you did. That ends your work.
 
-What tools said long ago is cut short as the conversation grows, and marked so; and where it outgrows that too, what came before its latest steps is summed up. Either way you are told which of the codebase's files are by then not as they were when you began: go by that, and not by memory, for what you have changed.${PROGRAMS ? `
+What tools said long ago is cut short as the conversation grows, and marked so; and where it outgrows that too, what came before its latest steps is summed up. Either way you are told which of the codebase's files are by then not as they were when you began: go by that, and not by memory, for what you have changed.${PROGRAMS_MODE === "use" ? `
 
-You also have programs: trama projects — each a program that is kept, with a name, what it is for, and what a run of it takes and gives. programs lists them, program shows one, run_program runs one, where you work. Use one where it does what you need. And make one: where you work out something that will be wanted again, write it as a program (program_guide says how), try it, and make it a project with make_program — it is there from then on, for the next piece of work, yours or anybody's. A program that is there is changed by a version more: add_version puts one on record beside the program, validated; it is run by its number; and use_version makes it the program — as it makes any earlier version the program again. One of them is the harness you are at work in: it is changed in the same way, and a change of it is in force from the next run.` : ""}`;
+You also have existing programs: trama projects — each a program that is kept, with a name, what it is for, and what a run of it takes and gives. programs lists them, program shows one, and run_program runs one where you work. Use one only when it directly helps your task; this run cannot create or modify projects.` : CAN_MAKE_TOOLS ? `
+
+You also have programs: trama projects — each a program that is kept, with a name, what it is for, and what a run of it takes and gives. programs lists them, program shows one, run_program runs one, where you work. Use one where it does what you need. And make one: where you work out something that will be wanted again, write it as a program (program_guide says how), try it, and make it a project with make_program — it is there from then on, for the next piece of work, yours or anybody's. A program that is there is changed by a version more: add_version puts one on record beside the program, validated; it is run by its number; and use_version makes it the program — as it makes any earlier version the program again. One of them is the harness you are at work in: it is changed in the same way, and a change of it is in force from the next run.` : ""}${AUDIT_WITH ? `
+
+When you call finish with codebase changes, an independent clean-context reviewer (${AUDIT_WITH}) audits your changes automatically. If it reports defects, finish returns them so you can verify, fix the root cause, re-run tests, and call finish again.` : ""}`;
 
 type Tool = Pick<AgentTool, "name" | "description" | "parameters"> & { run(given: any): unknown };
 /** The tools whose answer is handed over whole, however long. (By name: a tool has no field for it that a model's request takes.) */
 const WHOLE = new Set<string>();
 
 let finished: string | undefined;
+let beforeFinish: ((summary: string) => Promise<string | undefined>) | undefined;
 /** The longest a command may be given, in seconds; and how the runtime ends the stderr of one it stopped at its time. */
 const LONGEST = 1800, TIMED_OUT = "\ntimeout";
 const shown = (ran: { exitCode: number; stdout: string; stderr: string }) =>
@@ -173,7 +208,12 @@ const mine: Tool[] = [
   {
     name: "finish", description: "Say that the task is done, and in a few words what was done. This ends your work.",
     parameters: { summary: "string" },
-    run: ({ summary }) => { finished = summary; return "noted"; },
+    run: async ({ summary }) => {
+      const objection = beforeFinish === undefined ? undefined : await beforeFinish(summary);
+      if (objection !== undefined) throw new Error(objection);
+      finished = summary;
+      return "noted";
+    },
   },
 ];
 
@@ -214,12 +254,12 @@ async function programsAsTools(): Promise<Tool[]> {
   const shape = (said: unknown) => (said === undefined ? "(it does not say)" : JSON.stringify(said));
   /** What was said, of some things that may not have been. */
   const said = (given: Record<string, unknown>) => Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined));
-  return [
+  const useTools: Tool[] = [
     {
       name: "programs", description: "List the programs there are: the name of each, and what it is for.",
       run: async () => {
         const all = (await runner.describeProjects()).sort((a, b) => (a.name < b.name ? -1 : 1));
-        return all.map((one) => `${one.name}${itself(one.name) ? " (the harness you are at work in)" : ""} — ${one.description ?? "(it does not say what it is for)"}`).join("\n") || "(none yet)";
+        return all.map((one) => `${one.name}${itself(one.name) ? " (the harness you are at work in)" : AUDIT_WITH === one.name ? " (runs automatically when you call finish)" : ""} — ${one.description ?? "(it does not say what it is for)"}`).join("\n") || "(none yet)";
       },
     },
     {
@@ -244,24 +284,34 @@ async function programsAsTools(): Promise<Tool[]> {
         ].join("\n");
       },
     },
-    {
+    ...(CAN_MAKE_TOOLS ? [{
       name: "program_guide",
       description: "How a program is written: what it imports, how what it takes and gives is said, the whole of the runtime's API, and programs to go by. It is long: read it once, before you write one.",
       run: () => { WHOLE.add("program_guide"); return runner.programGuide(); },
-    },
+    } satisfies Tool] : []),
     {
       name: "run_program", description: "Run a program, where you work, and see what the run gave. A run that fails is not mended for you: you are told how it failed.",
       parameters: {
         name: "string", "args?": "object: what the run is given, by the names of what the program takes",
         "version?": "number: a version of it, by its number — where it is not the program as it is that is to run",
+        "model?": "string: the model to serve the run, as provider/model — where omitted, the program's own",
+        "budget?": "object: { calls?, cost?, tokens? } cap for this sub-run",
         "check?": "string: a program that judges the run once it is done; its verdict comes with what the run gave",
         "seconds?": "number: how long its program may take, where that is more than a few minutes",
       },
-      run: async ({ name, args, version, check, seconds }) => {
+      run: async ({ name, args, version, model, budget, check, seconds }) => {
+        if (AUDIT_WITH !== undefined && name === AUDIT_WITH) {
+          throw new Error(`${name} runs automatically when you call finish: do not invoke it manually with run_program; finish your changes and tests, then call finish.`);
+        }
         const dir = runner.resolveProject(name), { parameters } = await runner.describeProject(name);
         const takes = parameters === undefined ? undefined : Object.keys(parameters).map((key) => key.replace(/\?$/, ""));
         const leftOut = takes === undefined || args === undefined ? [] : Object.keys(args).filter((key) => !takes.includes(key));
-        const ran = await runner.runProgram({ projectDir: dir, maxRepairAttempts: 0, ...said({ args, version, checkWith: check, workspaceDir: where, timeout: seconds === undefined ? undefined : seconds * 1000 }) });
+        const ran = await runner.runProgram({
+          projectDir: dir,
+          maxRepairAttempts: 0,
+          reserve: CHILD_RESERVE,
+          ...said({ args, version, model, budget, checkWith: check, workspaceDir: where, timeout: seconds === undefined ? undefined : seconds * 1000 }),
+        });
         if (ran.status === "failed") throw new Error(`The run failed: ${ran.reason}`);
         const { check: verdict } = ran;
         return (ran.status === "yielded" ? `The run yielded, to be run again: ${ran.reason}` : `The run is done. It gave: ${JSON.stringify(ran.result ?? null)}`)
@@ -269,6 +319,8 @@ async function programsAsTools(): Promise<Tool[]> {
           + (leftOut.length > 0 ? `\n(Left out of what it was given, since ${name} does not take it: ${leftOut.join(", ")}. It takes: ${takes!.join(", ") || "nothing"}.)` : "");
       },
     },
+  ];
+  const makeTools: Tool[] = [
     {
       name: "make_program", description: "Make a project of a program you wrote: it is run once to be validated, as it is, and is among the programs from then on — or, where it does not run, is not made, and you are told why.",
       parameters: {
@@ -303,9 +355,66 @@ async function programsAsTools(): Promise<Tool[]> {
       },
     },
   ];
+  return CAN_MAKE_TOOLS ? [...useTools, ...makeTools] : useTools;
 }
 // (Before `finish`, which stays the last of the tools.)
 if (PROGRAMS) mine.splice(mine.length - 1, 0, ...(await programsAsTools()));
+
+if (AUDIT_WITH !== undefined) {
+  const runner = await import("@trama-dev/runtime/runner");
+  let auditDir: string;
+  try {
+    auditDir = runner.resolveProject(AUDIT_WITH);
+  } catch {
+    auditDir = await ctx.fail(`The auditWith project is not among your projects: ${JSON.stringify(AUDIT_WITH)}.`);
+  }
+  const where = codebase === workspace ? (await workspace.shell("pwd")).stdout.trim() : (await tools.shell("pwd")).stdout.trim();
+  const AUDITS = 2;
+  const auditCap = given.auditBudget ?? { calls: 10 };
+  const markNow = async () => JSON.stringify([...(await sums())]);
+  let rejections = 0, approvedAt: string | undefined, rejectedAt: string | undefined, lastFindings: string[] = [];
+  beforeFinish = async (summaryText) => {
+    if (rejections >= AUDITS) return undefined;
+    const { changed, made, gone } = await done();
+    if (changed.length === 0 && made.length === 0 && gone.length === 0) return undefined;
+    const mark = await markNow();
+    if (mark === approvedAt) return undefined;
+    if (mark === rejectedAt && lastFindings.length > 0) {
+      rejections += 1;
+      return `Not finished yet: none of the audited files changed since the last audit (${AUDIT_WITH}):\n\n${lastFindings.map((f, i) => `${i + 1}. ${f}`).join("\n\n")}`;
+    }
+    const focus = `${summaryText}\n\nFiles changed: ${changed.join(", ") || "none"}; made: ${made.join(", ") || "none"}; gone: ${gone.join(", ") || "none"}.`;
+    // Pass dryRun: false so an auditor validated via make_program (whose own meta.json input.args has dryRun: true)
+    // runs a live audit here; projects that do not declare dryRun? have it left out automatically by contract fitting.
+    const ran = await runner.runProgram({
+      projectDir: auditDir,
+      workspaceDir: where,
+      maxRepairAttempts: 0,
+      making: false,
+      ...(AUDIT_MODEL !== undefined && { model: AUDIT_MODEL }),
+      budget: auditCap,
+      reserve: CHILD_RESERVE,
+      args: { focus, dryRun: false },
+    });
+    if (ran.status !== "done") {
+      // Degrade gracefully when the child audit runs out of its isolated budget or time: never deadlock finish.
+      return undefined;
+    }
+    const verdict = (ran.result ?? {}) as { approved?: boolean; ok?: boolean; findings?: unknown; notes?: unknown };
+    const findings = Array.isArray(verdict.findings)
+      ? verdict.findings.filter((f): f is string => typeof f === "string" && f.trim() !== "")
+      : typeof verdict.notes === "string" && verdict.notes.trim() !== "" ? [verdict.notes.trim()] : [];
+    const ok = verdict.approved !== undefined ? Boolean(verdict.approved) : verdict.ok !== undefined ? Boolean(verdict.ok) : true;
+    if (ok || findings.length === 0) {
+      approvedAt = mark;
+      return undefined;
+    }
+    rejections += 1;
+    rejectedAt = mark;
+    lastFindings = findings;
+    return `Not finished yet: an independent clean-context audit (${AUDIT_WITH}) found ${findings.length === 1 ? "a defect" : `${findings.length} defects`}:\n\n${findings.map((f, i) => `${i + 1}. ${f}`).join("\n\n")}\n\nVerify each finding, fix the root cause across affected modules, re-run the test suite, and call finish again.${rejections >= AUDITS ? " (The next finish will be accepted.)" : ""}`;
+  };
+}
 
 /** A tool, run as the model called it: what it said — or how it failed, which the model reads as well, and may mend. */
 async function use(call: ToolCallPart): Promise<{ said: string; failed: boolean }> {

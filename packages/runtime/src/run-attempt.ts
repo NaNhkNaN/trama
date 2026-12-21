@@ -408,6 +408,7 @@ export async function runAttempt(
         input: ctx.input,
         state,
         hasWorkspace: Boolean(workspaceDir),
+        making: Boolean(options.making),
         resumed: ctx.resumed,
         yieldReason: ctx.yieldReason,
       });

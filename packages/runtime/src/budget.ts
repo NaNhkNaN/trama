@@ -59,6 +59,24 @@ export function checkedBudget(given: unknown, what = "budget"): Budget {
   return budget;
 }
 
+/**
+ * Combine two optional budgets by taking the tighter (smaller) of each cap:
+ * neither budget can raise what the other allows.
+ */
+export function tighterBudget(first?: Budget, second?: Budget): Budget | undefined {
+  if (!first && !second) return undefined;
+  if (!first) return checkedBudget(second);
+  if (!second) return checkedBudget(first);
+  const a = checkedBudget(first), b = checkedBudget(second), out: Budget = {};
+  for (const cap of CAPS) {
+    const x = a[cap], y = b[cap];
+    if (x !== undefined && y !== undefined) out[cap] = Math.min(x, y);
+    else if (x !== undefined) out[cap] = x;
+    else if (y !== undefined) out[cap] = y;
+  }
+  return out;
+}
+
 /** More than this no one call has used of anything: what a report says beyond it is counted as this. */
 const MOST = 1e15;
 
@@ -113,6 +131,12 @@ export interface Meter {
   capped(): boolean;
   /** Why nothing more may be asked of a model under it — or nothing, while something may. */
   spent(): string | undefined;
+  /**
+   * Why a child run that keeps `reserve` back for this meter (or one above it)
+   * may ask no further (`onGoing`: only caps on cost/tokens that stop a call
+   * under way; otherwise `calls` as well).
+   */
+  reserved(reserve: Budget, onGoing?: boolean): string | undefined;
   /** Take on a call to a backend. Throws, with why, where nothing more may be asked. */
   admit(): Account;
   /** Why what is under way is to go no further: a cap on what calls use has been reached, here or above. */
@@ -133,14 +157,16 @@ export interface Meter {
 /**
  * The count of what a run uses, held to `limit`. What it counts is counted
  * under `above` too — the meter of the run that asked for this one — and is
- * refused where that has no room: a run cannot use what the run it is part of
- * may not.
+ * refused where that has no room (or where taking more would dip into
+ * `reserve`, kept back for `above` to finish its own work): a run cannot use
+ * what the run it is part of may not.
  */
-export function createMeter(limit: Budget = {}, above?: Meter): Meter {
+export function createMeter(limit: Budget = {}, above?: Meter, reserve?: Budget): Meter {
   // What the calls taken on have used, as far as each has said, and how many they are.
   let cost = 0, tokens = 0, calls = 0;
   // The same, of the calls that said which model served them, by that model.
   const models = new Map<string, UsageCount>();
+  const kept = reserve && Object.keys(reserve).length > 0 ? checkedBudget(reserve, "reserve") : undefined;
 
   /** A cap on what calls use that has been reached. */
   const used = (): string | undefined => {
@@ -151,6 +177,18 @@ export function createMeter(limit: Budget = {}, above?: Meter): Meter {
   /** ...or the cap on how many are made: that stops none that is under way, and admits no more. */
   const made = (): string | undefined =>
     limit.calls !== undefined && calls >= limit.calls ? `${calls} of ${limit.calls} calls to a model made` : undefined;
+  const keptBack = (hold: Budget, onGoing = false): string | undefined => {
+    if (limit.cost !== undefined && hold.cost !== undefined && hold.cost > 0 && cost + hold.cost + NEAR >= limit.cost) {
+      return `$${cost.toFixed(4)} used of $${limit.cost} ($${hold.cost} reserved for the run that asked for this one)`;
+    }
+    if (limit.tokens !== undefined && hold.tokens !== undefined && hold.tokens > 0 && tokens + hold.tokens >= limit.tokens) {
+      return `${tokens} tokens used of ${limit.tokens} (${hold.tokens} reserved for the run that asked for this one)`;
+    }
+    if (!onGoing && limit.calls !== undefined && hold.calls !== undefined && hold.calls > 0 && calls + hold.calls >= limit.calls) {
+      return `${calls} of ${limit.calls} calls to a model made (${hold.calls} reserved for the run that asked for this one)`;
+    }
+    return above?.reserved(hold, onGoing);
+  };
   const said = (why: string | undefined, inherited: string | undefined): string | undefined =>
     why !== undefined ? `The budget is spent: ${why}.`
       : inherited?.replace(/^The budget is/, "The budget of a run this one is part of is");
@@ -158,8 +196,12 @@ export function createMeter(limit: Budget = {}, above?: Meter): Meter {
   const meter: Meter = {
     limit,
     capped: () => Object.keys(limit).length > 0 || above?.capped() === true,
-    spent: () => said(used() ?? made(), above?.spent()),
-    reached: () => said(used(), above?.reached()),
+    reserved: (hold, onGoing = false) => {
+      const own = keptBack(hold, onGoing);
+      return own !== undefined ? `The budget of a run this one is part of is spent: ${own}.` : undefined;
+    },
+    spent: () => said(used() ?? made(), above?.spent() ?? (kept && above?.reserved(kept, false))),
+    reached: () => said(used(), above?.reached() ?? (kept && above?.reserved(kept, true))),
     count(more, dollars, read) {
       calls += more;
       cost += dollars;

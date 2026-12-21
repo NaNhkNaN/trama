@@ -24,7 +24,7 @@ export interface Bridge {
 
 /** Only the program receives the initial context. The runner-key bridge has no program state. */
 interface ProgramBridge extends Bridge {
-  init: Pick<Ctx, "input" | "state" | "resumed" | "yieldReason"> & { token: string; hasWorkspace: boolean };
+  init: Pick<Ctx, "input" | "state" | "resumed" | "yieldReason"> & { token: string; hasWorkspace: boolean; making?: boolean };
 }
 
 let cached: { port: string; initPath: string; bridge: ProgramBridge | null } | undefined;

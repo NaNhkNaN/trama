@@ -423,14 +423,31 @@ export function checkedRepairAttempts(attempts: number): number {
   return attempts;
 }
 
-/** The global config, with the model/provider a project was created with taking precedence. */
-export function loadProjectConfig(projectDir: string, meta = readProjectMeta(projectDir)): TramaConfig {
+/** A run-level model override ("provider/model"), split into provider and model id. */
+export function checkedRunModel(given: string): { provider: string; model: string } {
+  if (typeof given !== "string") throw new Error(`Invalid model ${JSON.stringify(given)}: expected "provider/model".`);
+  const trimmed = given.trim();
+  const stroke = trimmed.indexOf("/");
+  if (stroke <= 0 || stroke === trimmed.length - 1) {
+    throw new Error(`Invalid model ${JSON.stringify(given)}: expected "provider/model".`);
+  }
+  return { provider: trimmed.slice(0, stroke), model: trimmed.slice(stroke + 1) };
+}
+
+/** The global config, with the model/provider a project was created with (or a run's explicit override) taking precedence. */
+export function loadProjectConfig(projectDir: string, meta = readProjectMeta(projectDir), runModel?: string): TramaConfig {
   const config = loadConfig();
   // null is how JSON says a field is not there. Anything else a project says
   // is taken, and held to what the global config is held to — an empty or
   // mistyped name is an error here, not a quiet return to another model.
   if (meta.model != null) config.model = meta.model;
   if (meta.provider != null) config.provider = meta.provider;
+  if (meta.budget != null) checkedBudget(meta.budget, `"budget" in meta.json of ${projectDir}`);
+  if (runModel !== undefined) {
+    const chosen = checkedRunModel(runModel);
+    config.provider = chosen.provider;
+    config.model = chosen.model;
+  }
   return checkedConfig(config, `meta.json in ${projectDir}`);
 }
 

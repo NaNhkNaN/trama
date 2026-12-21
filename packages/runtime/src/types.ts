@@ -14,6 +14,14 @@ export interface Ctx {
    */
   state: Record<string, unknown>;
 
+  /**
+   * True when this run may create or change projects (`createProject`,
+   * `updateProject`, `addVersion`, `rollbackProject`, `copyProject`,
+   * `setForProject`); false when started without that capability (e.g.
+   * `making: false`, or a run that checks, fixes, writes, or validates).
+   */
+  readonly making: boolean;
+
   /** True if this run follows a yield (read-only, set by runtime on startup). */
   readonly resumed: boolean;
 

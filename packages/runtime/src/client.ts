@@ -37,6 +37,7 @@ const { init: initData, call } = openBridge(PORT, INIT_PATH);
 export const ctx: Ctx = {
   input: initData.input,
   state: initData.state,
+  making: initData.making === true,
   resumed: initData.resumed,
   yieldReason: initData.yieldReason,
 

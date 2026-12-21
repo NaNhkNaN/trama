@@ -229,6 +229,7 @@ cli
   .command("run <name>")
   .description("Execute a program")
   .option("--timeout <ms>", "Per-phase timeout in ms (applies to each run and repair attempt separately)")
+  .option("--model <provider/model>", "Serve the run's calls with this model (as provider/model) where a call names none of its own")
   .option("--arg <key=value>", "Pass argument to the program (repeatable)", collectArg, [])
   .option("--budget <cap=number>", "Cap what the run may use of a model: cost (US dollars), tokens or calls (repeatable)", collectArg, [])
   .option("--check <project>", "Have the run checked, once it is done, by a project: its name, or a path")
@@ -237,7 +238,7 @@ cli
   .option("--workspace <dir>", "Where the run works, where that is not in its project: a directory the program has as its workspace (workspace.read, workspace.shell and the rest) — the codebase a harness is to work on, say. It is worked in as it is: nothing is copied")
   .option("--no-making", "Give the run no way to make projects, or change them — nor any run it starts: for a run whose program, or the model at work in it, is not to touch what else there is")
   .option("--json", "Say what the run came to as JSON on standard output — its status, its result, its check — and nothing else there: what is said as the run goes is on standard error")
-  .action(command(async (name: string, opts: { timeout?: string; arg: string[]; budget: string[]; check?: string; fixWith?: string; atVersion?: string; workspace?: string; making: boolean; json?: boolean }) => {
+  .action(command(async (name: string, opts: { timeout?: string; model?: string; arg: string[]; budget: string[]; check?: string; fixWith?: string; atVersion?: string; workspace?: string; making: boolean; json?: boolean }) => {
     let timeout: number | undefined;
     if (opts.timeout !== undefined) {
       timeout = Number(opts.timeout);
@@ -257,7 +258,7 @@ cli
     const asked = withinARun();
     // (With --json, from here on: a run that is not begun — no such project, arguments that do not fit — has no document.)
     const say = opts.json ? theResultAlone() : undefined;
-    const result = await stoppable((signal) => runProgram({ projectDir, timeout, args, budget, checkWith: opts.check, ...(opts.fixWith !== undefined && { repairWith: opts.fixWith }), ...(version !== undefined && { version }), ...(workspaceDir !== undefined && { workspaceDir }), ...(opts.making === false && { making: false }), ...(asked && { label: name }), signal }));
+    const result = await stoppable((signal) => runProgram({ projectDir, timeout, ...(opts.model !== undefined && { model: opts.model }), args, budget, checkWith: opts.check, ...(opts.fixWith !== undefined && { repairWith: opts.fixWith }), ...(version !== undefined && { version }), ...(workspaceDir !== undefined && { workspaceDir }), ...(opts.making === false && { making: false }), ...(asked && { label: name }), signal }));
     if (say) await say(result);
     // (Without --json: what the run gave, after what was said as it went — for whoever is looking on.)
     else if (result.status === "done" && result.result !== undefined) console.log(JSON.stringify(result.result, null, 2));

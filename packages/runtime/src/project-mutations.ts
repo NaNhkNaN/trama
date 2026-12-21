@@ -3,7 +3,7 @@ import { cpSync, readFileSync, writeFileSync, mkdirSync, statSync, rmSync } from
 import { join, relative, sep } from "path";
 import { piVersion } from "./pi-adapter.js";
 import { throwIfAborted } from "./abort.js";
-import { createMeter, usageSince, type Meter, type UsageCount } from "./budget.js";
+import { createMeter, checkedBudget, usageSince, type Meter, type UsageCount } from "./budget.js";
 import { readProjectMeta, type ProjectMeta } from "./meta.js";
 import { ensureProjectScaffold, hasProjectMeta, loadConfig, loadProjectConfig, loadState, projectNamed, projectsDir, putInProject, resolveProject, validateProjectName } from "./project.js";
 import { OWN_FIXER, OWN_WRITER, resolveRoleProject } from "./own-programs.js";
@@ -72,12 +72,12 @@ export function rollbackHere(name: string, version: number, ifCurrent?: number, 
 
 export function setHere(name: string, key: string, text?: string, asked?: Pick<AskedToMake, "line">): void {
   const projectDir = resolveProject(name);
-  // (Who judges a project is not said by a run of that project, or by one that run asked for: see `Line`.)
+  // (Who judges a project, and what its budget is, is not said by a run of that project, or by one that run asked for: see `Line`.)
   const [top] = key.split(".");
-  if ((top === "checkWith" || top === "validateWith") && asked?.line?.size) {
+  if ((top === "checkWith" || top === "validateWith" || top === "budget") && asked?.line?.size) {
     const id = identityOf(realRootOf(projectDir));
     if (id !== undefined && asked.line.has(id)) {
-      throw new Error(`Project ${JSON.stringify(name)} is the one this run is a run of, or a run it is part of: who checks its runs, and who validates its versions, is not that run's to say.`);
+      throw new Error(`Project ${JSON.stringify(name)} is the one this run is a run of, or a run it is part of: who checks its runs, who validates its versions, and what its budget is, is not that run's to say.`);
     }
   }
   // (Read, changed and written by one at a time, as the configuration is — see `setConfig`: of two that set an
@@ -112,6 +112,30 @@ function saidWith(projectDir: string, name: string, key: string, text?: string):
       throw new Error(`${name} does not take ${JSON.stringify(arg)}: it takes ${takes.join(", ") || "no arguments"}.`);
     }
     next.input = { ...next.input, args: held.args ?? {} };
+  } else if (top === "budget" && more.length === 0 && arg !== "") {
+    next = { ...meta };
+    if (arg === undefined) {
+      if (text === undefined) {
+        delete next.budget;
+      } else {
+        let parsed: unknown;
+        try { parsed = JSON.parse(text); } catch (err) { throw new Error(`${JSON.stringify(key)} is written as JSON, and this is none: ${messageOf(err)}`); }
+        if (parsed === null) delete next.budget;
+        else next.budget = checkedBudget(parsed, `"budget"`);
+      }
+    } else {
+      const parts: Record<string, unknown> = isJsonObject(next.budget) ? { ...next.budget } : {};
+      if (text === undefined) {
+        delete parts[arg];
+      } else {
+        const num = text.trim() === "" ? NaN : Number(text);
+        if (Number.isNaN(num)) throw new Error(`${JSON.stringify(key)} is a number, and ${JSON.stringify(text)} is none.`);
+        Object.defineProperty(parts, arg, { value: num, enumerable: true, writable: true, configurable: true });
+      }
+      if (Object.keys(parts).length === 0) delete next.budget;
+      else next.budget = checkedBudget(parts, `"budget"`);
+    }
+    loadProjectConfig(projectDir, next);
   } else if ((top === "checkWith" || top === "validateWith" || top === "model" || top === "provider") && arg === undefined) {
     next = { ...meta };
     if (text === undefined) delete next[top]; else next[top] = text;
@@ -119,7 +143,7 @@ function saidWith(projectDir: string, name: string, key: string, text?: string):
     if (top === "validateWith" && text !== undefined) validatorOf(projectDir, next);
     loadProjectConfig(projectDir, next);
   } else {
-    throw new Error(`${JSON.stringify(key)} names nothing of a project's that is set here: checkWith, validateWith, model, provider, and an argument of its own (args.<name>).`);
+    throw new Error(`${JSON.stringify(key)} names nothing of a project's that is set here: checkWith, validateWith, model, provider, budget (budget.<cap>), and an argument of its own (args.<name>).`);
   }
   return JSON.stringify(next, null, 2);
 }
