@@ -58,6 +58,7 @@ const given = ctx.input.args as {
   heldBack?: unknown;
   companions?: unknown;
   from?: unknown;
+  smokeFrom?: unknown;
   architect?: unknown;
   architectArgs?: unknown;
   architectModel?: unknown;
@@ -106,11 +107,19 @@ if (given.project === undefined && given.check === undefined) {
   const architectName = typeof given.architect === "string" && given.architect.trim() !== "" ? given.architect.trim() : "coding-harness";
   const architectArgs = isObj(given.architectArgs) ? given.architectArgs : {};
   const architectModel = typeof given.architectModel === "string" && given.architectModel.trim() !== "" ? given.architectModel.trim() : undefined;
-  const architectTurns = Number(given.architectTurns ?? 35);
   const architectBudget = isObj(given.architectBudget) ? (given.architectBudget as Budget) : undefined;
+  const budgetCalls = typeof architectBudget?.calls === "number" && Number.isFinite(architectBudget.calls) ? architectBudget.calls : undefined;
+  const architectTurns = given.architectTurns !== undefined && given.architectTurns !== ""
+    ? Number(given.architectTurns)
+    : budgetCalls !== undefined ? Math.max(45, Math.ceil(budgetCalls) + 20) : 45;
   const atMost = given.atMost === undefined || given.atMost === "" ? undefined : Number(given.atMost);
   const ask = typeof given.ask === "string" && given.ask.trim() !== "" ? given.ask.trim() : undefined;
   const fromTemplate = typeof given.from === "string" && given.from.trim() !== "" ? given.from.trim() : undefined;
+  const smokeFromRaw = typeof given.smokeFrom === "string" && given.smokeFrom.trim() !== "" ? given.smokeFrom.trim() : undefined;
+  const smokeSourceDir = smokeFromRaw !== undefined ? resolve(smokeFromRaw) : undefined;
+  if (smokeSourceDir !== undefined && !existsSync(smokeSourceDir)) {
+    await ctx.fail(`smokeFrom directory does not exist: ${smokeSourceDir}`);
+  }
   const runArgs = isObj(given.runArgs) ? given.runArgs : {};
   const runModel = typeof given.runModel === "string" && given.runModel.trim() !== "" ? given.runModel.trim() : undefined;
   const runBudget = isObj(given.runBudget) ? (given.runBudget as Budget) : undefined;
@@ -327,11 +336,22 @@ if (given.project === undefined && given.check === undefined) {
       const keptState = ctx.state as { tried?: TriedNote[] };
       const priorTried = Array.isArray(keptState.tried) ? keptState.tried.slice(-4) : [];
 
+      const smokeWorkDir = smokeSourceDir !== undefined ? join(scratchRoot, "smoke-work") : undefined;
+      const refreshSmokeWork = () => {
+        if (smokeSourceDir !== undefined && smokeWorkDir !== undefined) {
+          rmSync(smokeWorkDir, { recursive: true, force: true });
+          cpSync(smokeSourceDir, smokeWorkDir, { recursive: true });
+        }
+      };
+
       const buildArchitectPrompt = (extraDiagnostic?: string): string => [
         `You are evolving a multi-project Trama agent system inside an isolated staged projects directory (your current workspace AND your active Trama projectsDir).`,
         `Entry project being evaluated: "${project}" (external contract parameters=${JSON.stringify(origTargetDesc.parameters ?? null)}, returns=${JSON.stringify(origTargetDesc.returns ?? null)} — DO NOT break "${project}"'s external parameters/returns contract, and NEVER set checkWith or validateWith on "${project}").`,
         ...(ask ? [`Goal / architectural focus:\n${ask}`] : []),
         `Current projects in this staged system:\n${formatManifest(candNs)}`,
+        ...(smokeWorkDir !== undefined
+          ? [`Disposable public smoke-test workspace: ${JSON.stringify(smokeWorkDir)} (reset automatically after your pass — use it to dry-run any new companion subprograms or "${project}" end-to-end instead of hand-building dummy repositories or searching outside your workspace).`]
+          : []),
         `Baseline evaluation of "${project}" on shown training tasks (${shownBase.tally.ok}/${shownBase.tally.of} good, mean score ${shownBase.tally.score}):\n${formatItems(shownBase.items)}`,
         ...(priorTried.length > 0
           ? [`Previously rejected system candidates (do NOT repeat these unsuccessful approaches):\n${priorTried.map((t, idx) => `${idx + 1}. [${t.at}] shown=${t.shown.ok}/${t.shown.of} (score ${t.shown.score}) — ${t.summary}`).join("\n")}`]
@@ -341,11 +361,12 @@ if (given.project === undefined && given.check === undefined) {
         `1. Create new specialized companion subprograms (<new-name>/program.ts + <new-name>/meta.json, or via make_program) — e.g. zero-cost deterministic TypeScript static analyzers / call-graph impact slicers / stateful invariant fuzzers, or budgeted clean-context reviewers.`,
         `2. Upgrade existing companion subprograms (e.g. "${companions.join('", "')}") or "${project}/program.ts" and wire them via default arguments in "${project}/meta.json" ("input.args") or program logic.`,
         `3. Generalize strictly across unseen repositories and domains: NEVER hardcode task names, fixture file paths, or benchmark answers (promotion is decided solely on unseen held-back repositories!).`,
-        `4. Validate every new or modified project (check TypeScript syntax / run a quick dry-run test, and delete any temporary files you create) before calling finish.`,
+        `4. Validate every new or modified project (check TypeScript syntax / run a quick dry-run test, and delete any temporary files you create inside the staged projects directory) before calling finish.`,
         `Trama Runtime API reference for programs:\n${programApi()}`,
       ].join("\n\n");
 
       const runArchitectPass = async (promptText: string) => {
+        refreshSmokeWork();
         // If architect uses an external auditWith project from liveRoot that is not part of the evolved system,
         // execute architect with projectsDir scoped to candNs only when architect doesn't depend on uncopied live helpers.
         const res = await runProgram({
@@ -362,6 +383,7 @@ if (given.project === undefined && given.check === undefined) {
             turns: architectTurns,
           },
         });
+        if (smokeWorkDir !== undefined) rmSync(smokeWorkDir, { recursive: true, force: true });
         return res;
       };
 
@@ -484,15 +506,29 @@ if (given.project === undefined && given.check === undefined) {
           const meanMetric = (arr: EvalItem[]) => {
             const c = arr.reduce((s, x) => s + x.cost, 0) / Math.max(1, arr.length);
             if (c > 0) return c;
-            return arr.reduce((s, x) => s + x.tokens, 0) / Math.max(1, arr.length);
+            const t = arr.reduce((s, x) => s + x.tokens, 0) / Math.max(1, arr.length);
+            if (t > 0) return t;
+            return arr.reduce((s, x) => s + x.calls, 0) / Math.max(1, arr.length);
           };
           const baseUse = meanMetric(baseAll);
           const candUse = meanMetric(candAll);
+          const holdBaseUse = meanMetric(holdBase.items);
+          const holdCandUse = meanMetric(holdCand.items);
           const overPrice = atMost !== undefined && baseUse > 0 && candUse > atMost * baseUse;
 
-          const betterDeciding =
+          const strictlyBetterDeciding =
             holdCand.tally.ok * holdBase.tally.of > holdBase.tally.ok * holdCand.tally.of ||
             (holdCand.tally.ok * holdBase.tally.of === holdBase.tally.ok * holdCand.tally.of && holdCand.tally.score > holdBase.tally.score + 1e-6);
+          const sameDeciding =
+            heldBack.length > 0 &&
+            holdCand.tally.ok * holdBase.tally.of === holdBase.tally.ok * holdCand.tally.of &&
+            holdCand.tally.score >= holdBase.tally.score - 1e-6;
+          const strictlyBetterShown =
+            shownCand.tally.ok * shownBase.tally.of > shownBase.tally.ok * shownCand.tally.of ||
+            (shownCand.tally.ok * shownBase.tally.of === shownBase.tally.ok * shownCand.tally.of && shownCand.tally.score > shownBase.tally.score + 1e-6);
+          const paretoHeldBackEfficiency =
+            sameDeciding && strictlyBetterShown && holdBaseUse > 0 && holdCandUse <= 0.85 * holdBaseUse;
+          const betterDeciding = strictlyBetterDeciding || paretoHeldBackEfficiency;
           const noShownRegression = shownCand.tally.ok >= shownBase.tally.ok;
 
           const changeSummary = `created=[${checkTree.created.join(", ")}], updated=[${checkTree.updated.join(", ")}]`;
@@ -580,6 +616,9 @@ if (given.project === undefined && given.check === undefined) {
             }
 
             keptState.tried = [];
+            const promoteNote = strictlyBetterDeciding
+              ? `deciding ${heldBack.length > 0 ? "heldBack" : "shown"} improved from ${holdBase.tally.ok}/${holdBase.tally.of} (${holdBase.tally.score}) to ${holdCand.tally.ok}/${holdCand.tally.of} (${holdCand.tally.score})`
+              : `shown improved from ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}) to ${shownCand.tally.ok}/${shownCand.tally.of} (${shownCand.tally.score}) while heldBack held at ${holdCand.tally.ok}/${holdCand.tally.of} (${holdCand.tally.score}) with >=15% lower usage (${holdCandUse.toFixed(4)} vs ${holdBaseUse.toFixed(4)})`;
             await ctx.done({
               kept: true,
               before: holdBase.tally,
@@ -588,7 +627,7 @@ if (given.project === undefined && given.check === undefined) {
               shownAfter: shownCand.tally,
               created: checkTree.created,
               updated: checkTree.updated,
-              why: `Promoted staged system (${changeSummary}): deciding ${heldBack.length > 0 ? "heldBack" : "shown"} improved from ${holdBase.tally.ok}/${holdBase.tally.of} (${holdBase.tally.score}) to ${holdCand.tally.ok}/${holdCand.tally.of} (${holdCand.tally.score}).`,
+              why: `Promoted staged system (${changeSummary}): ${promoteNote}.`,
             });
           }
         }

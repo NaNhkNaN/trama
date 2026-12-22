@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createServer } from "node:http";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describeProject, projectsDir, readHistory, runProgram } from "../packages/runtime/dist/index.js";
@@ -285,4 +286,132 @@ test("examples/improve-system discards overfit multi-project edits with zero liv
   // And zero heldBack runs ever touched live `pipeline` history!
   const liveHist = await withEnv(it.env, () => readHistory(at("pipeline")));
   assert.equal(JSON.stringify(liveHist).includes("SECRET_HOLD_99"), false);
+});
+
+test("examples/improve-system provides disposable smokeFrom workspace, auto-scales architectTurns from architectBudget.calls, and promotes Pareto heldBack cost reductions", async (t) => {
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const request = JSON.parse(body);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: request.model, choices, ...(usage && { usage }) })}\n\n`);
+      send([{ index: 0, delta: { role: "assistant", content: "ack" }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: "stop" }]);
+      send([], { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [
+          { id: "fast-worker", cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } },
+        ],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fast-worker", maxRepairAttempts: 0 }));
+  const at = (name) => join(it.agentDir, ".trama", "projects", name);
+
+  // Baseline `worker` handles `heldBack` ("clean_hold") already (1/1, score 1.0) using 2 LLM calls,
+  // but fails `shown` ("noisy--shown!!") while also burning 2 LLM calls.
+  createProjectFixture(at("worker"), {
+    programSource: `
+      import { agent, ctx } from "@trama-dev/runtime";
+      const { raw } = ctx.input.args as { raw?: string };
+      const s = String(raw ?? "sample");
+      await agent.complete({ messages: [{ role: "user", content: "step1:" + s }] });
+      await agent.complete({ messages: [{ role: "user", content: "step2:" + s }] });
+      await ctx.done({ out: s.trim() });
+    `,
+    metaInput: { prompt: "worker", args: { raw: "sample" } },
+  });
+  writeJson(join(at("worker"), "meta.json"), {
+    ...readJson(join(at("worker"), "meta.json")),
+    description: "Normalizes strings.",
+    parameters: { "raw?": "string" },
+    returns: { out: "string" },
+  });
+
+  createProjectFixture(at("judge"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      const { result, args } = ctx.input.args as any;
+      const want = String(args?.raw ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+      const ok = result?.out === want;
+      await ctx.done({ ok, score: ok ? 1 : 0, notes: ok ? "ok" : "mismatch" });
+    `,
+  });
+
+  const smokeTemplate = makeTempDir("trama-smoke-src-");
+  t.after(() => cleanupTempDir(smokeTemplate));
+  writeFileSync(join(smokeTemplate, "sample.txt"), "PUBLIC_SMOKE_FIXTURE");
+
+  const seenPath = join(it.agentDir, "seen-arch.json");
+  createProjectFixture(at("inspect-architect"), {
+    programSource: `
+      import { ctx, workspace } from "@trama-dev/runtime";
+      import { existsSync, readFileSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      const { task, turns } = ctx.input.args as { task?: string; turns?: number };
+      if (!task) { await ctx.done({ summary: "dry" }); }
+      else {
+        const m = task.match(/Disposable public smoke-test workspace: ("[^"]+")/);
+        const smokeDir = m ? JSON.parse(m[1]) : "";
+        const smokeContent = smokeDir && existsSync(join(smokeDir, "sample.txt"))
+          ? readFileSync(join(smokeDir, "sample.txt"), "utf-8")
+          : "MISSING";
+        // Mutate smoke workspace during pass to ensure improve-system cleans it up without polluting candNs
+        if (smokeDir) writeFileSync(join(smokeDir, "scratch.tmp"), "dirty");
+        writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify({ turns, smokeContent, smokeDir }));
+        // Upgrade worker to use a $0 zero-LLM-call deterministic normalization (0 calls <= 0.85 * 2 calls on heldBack!)
+        await workspace.write("worker/program.ts", \`
+          import { ctx } from "@trama-dev/runtime";
+          const { raw } = ctx.input.args as { raw?: string };
+          const out = String(raw ?? "sample").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+          await ctx.done({ out });
+        \`);
+        await ctx.done({ summary: "replaced 2-call LLM path with 0-call deterministic TypeScript" });
+      }
+    `,
+  });
+
+  cpSync(join(REPO_ROOT, "examples", "improve-system"), at("improve-system"), { recursive: true });
+
+  const { result: ran } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        timeout: 120_000,
+        args: {
+          project: "worker",
+          check: "judge",
+          architect: "inspect-architect",
+          architectBudget: { calls: 60 },
+          smokeFrom: smokeTemplate,
+          inputs: [{ raw: "Noisy--Shown!!" }],
+          heldBack: [{ raw: "clean_hold" }],
+          trials: 0,
+        },
+      })
+    )
+  );
+
+  assert.equal(ran.status, "done", ran.reason);
+  assert.equal(ran.result.kept, true, ran.result.why);
+  assert.match(ran.result.why, />=15% lower usage/);
+
+  const seen = readJson(seenPath);
+  assert.equal(seen.turns, 80, "architectTurns should auto-scale to architectBudget.calls + 20");
+  assert.equal(seen.smokeContent, "PUBLIC_SMOKE_FIXTURE");
+  assert.equal(existsSync(seen.smokeDir), false, "disposable smoke workspace should be cleaned up after architect pass");
+  assert.equal(existsSync(join(smokeTemplate, "scratch.tmp")), false, "original smokeFrom source must remain untouched");
 });
