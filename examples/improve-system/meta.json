@@ -1,0 +1,39 @@
+{
+  "description": "Evolves a multi-project trama system in an isolated projectsDir sandbox using white-box execution traces, optional in-sandbox trial refinement, and physically quarantined held-back evaluation before atomic multi-project promotion.",
+  "parameters": {
+    "project?": "string: entry project of the system to improve, by its name",
+    "check?": "string: judge project that checks a run of project, by its name or path",
+    "inputs?": "json: list of shown training input objects [{ ... }]",
+    "heldBack?": "json: list of blind holdout input objects [{ ... }] that decide promotion",
+    "companions?": "json: list of existing companion project names included in the staged system",
+    "from?": "string: directory template copied fresh as each run's workspace (e.g. /tasks/{task})",
+    "architect?": "string: harness project used to evolve the staged system (default: coding-harness)",
+    "architectArgs?": "object: optional extra args passed to the architect harness (e.g. auditWith, auditWhen)",
+    "architectModel?": "string: optional provider/model override for the architect harness",
+    "architectTurns?": "number: max turns per architect pass (default: 35)",
+    "architectBudget?": "object: optional { calls?, cost?, tokens? } cap per architect pass",
+    "runs?": "number: evaluation runs per input (default: 1)",
+    "trials?": "number: in-sandbox diagnostic trial passes on shown inputs before heldBack gating (default: 1)",
+    "atMost?": "number: max mean cost/token multiple allowed vs baseline",
+    "ask?": "string: optional architectural goal or constraints",
+    "runArgs?": "object: base arguments merged under each input when running project",
+    "runModel?": "string: optional provider/model override when evaluating project",
+    "runBudget?": "object: optional { calls?, cost?, tokens? } cap per evaluated run of project"
+  },
+  "returns": {
+    "kept": "boolean",
+    "before": { "ok": "number", "of": "number", "score": "number" },
+    "after?": { "ok": "number", "of": "number", "score": "number" },
+    "shownBefore": { "ok": "number", "of": "number", "score": "number" },
+    "shownAfter?": { "ok": "number", "of": "number", "score": "number" },
+    "created?": ["string"],
+    "updated?": ["string"],
+    "why": "string",
+    "nothing?": "string"
+  },
+  "input": {
+    "prompt": "System-level multi-project evolution loop.",
+    "args": {}
+  },
+  "createdAt": "2026-12-22T00:00:00.000Z"
+}

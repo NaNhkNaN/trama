@@ -22,7 +22,7 @@ import type { ProgramResult, RunOptions, ReplayAllResult, ReplayOptions, ReplayR
 import type { Workspace } from "./types.js";
 import { making, saidOfRollback as formatRollback, createHere, updateHere, addVersionHere, setHere, rollbackHere, copyHere } from "./project-mutations.js";
 
-export { projectsDir, resolveProject, setConfig, validateProjectName } from "./project.js";
+export { projectsDir, resolveProject, setConfig, validateProjectName, withProjectsDir } from "./project.js";
 export { checkedBudget, tighterBudget } from "./budget.js";
 export { notInARun, withinARun } from "./bridge-client.js";
 export type { HistoryRun, HistoryVersion, ProjectCopied, ProjectHistory, RolledBack, VersionMade } from "./runner-types.js";
@@ -81,6 +81,7 @@ export async function runProgram(options: RunOptions): Promise<ProgramResult> {
     return { signal, body: {
       ...request,
       projectDir: resolve(request.projectDir),
+      ...(request.projectsDir !== undefined && { projectsDir: resolve(request.projectsDir) }),
       workspaceDir: request.workspaceDir && resolve(request.workspaceDir),
       repairWith: resolvedNamed(request.repairWith),
       checkWith: resolvedNamed(request.checkWith),

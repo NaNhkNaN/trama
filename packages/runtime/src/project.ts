@@ -6,6 +6,7 @@ import {
   readFileSync, writeFileSync, mkdirSync, existsSync,
   statSync, symlinkSync, rmSync, renameSync, readlinkSync, accessSync, constants,
 } from "fs";
+import { AsyncLocalStorage } from "async_hooks";
 import { randomBytes } from "crypto";
 import { join, dirname, resolve, sep } from "path";
 import { homedir } from "os";
@@ -18,7 +19,7 @@ import { stageFileInProject, stagedNameFor } from "./replace-file.js";
 import { readProjectMeta } from "./meta.js";
 import { describeJson, isJsonObject } from "./serializable.js";
 import { messageOf } from "./errors.js";
-import { dirOfTheRunner, notInARun } from "./bridge-client.js";
+import { dirOfTheRunner, notInARun, projectsOfTheRunner } from "./bridge-client.js";
 import { claimWaitedFor } from "./claim.js";
 
 // --- Locating the runtime itself ---
@@ -49,8 +50,25 @@ export function runtimeVersion(): string | undefined {
  */
 export const tramaDir = (): string => dirOfTheRunner() ?? join(homedir(), ".trama");
 
-/** Where the user's projects live (`~/.trama/projects`), each a directory by its name. */
-export const projectsDir = (): string => join(tramaDir(), "projects");
+const scopedProjectsDir = new AsyncLocalStorage<string>();
+
+/** The scoped projects directory active in this runner execution branch, if any. */
+export const currentProjectsDir = (): string | undefined => scopedProjectsDir.getStore();
+
+/** Execute `fn` with `projectsDir()` scoped to `dir` (or keep the current scope when `dir` is undefined). */
+export function withProjectsDir<T>(dir: string | undefined, fn: () => T): T {
+  return dir === undefined ? fn() : scopedProjectsDir.run(resolve(dir), fn);
+}
+
+/** Where the user's projects live (`~/.trama/projects`, or the run's scoped `projectsDir`), each a directory by its name. */
+export const projectsDir = (): string => scopedProjectsDir.getStore() ?? projectsOfTheRunner() ?? join(tramaDir(), "projects");
+
+export function checkedProjectsDir(dir: string): string {
+  if (typeof dir !== "string" || dir.trim() === "") throw new Error("projectsDir must be a non-empty directory path");
+  const resolved = resolve(dir);
+  if (!isDirectory(resolved)) throw new Error(`projectsDir takes a directory, and there is none at ${resolved}`);
+  return resolved;
+}
 
 /** Whether `dir` holds a project's `meta.json`. */
 export const hasProjectMeta = (dir: string): boolean => existsSync(join(dir, "meta.json"));

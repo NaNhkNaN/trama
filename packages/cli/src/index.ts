@@ -29,6 +29,7 @@ import {
   copyProject,
   saidOfCheck,
   saidOfRollback,
+  withProjectsDir,
 } from "@trama-dev/runtime/runner";
 
 // The trama command is a runner of its own where it is started in no run.
@@ -236,9 +237,10 @@ cli
   .option("--fix-with <project>", "The project that is asked for a fix where the program fails — its name, or a path — where it is not to be the one the configuration names, or program-fixer, which comes with trama")
   .option("--at-version <number>", "Run a version of the program from the project's history, and not the program as it is (see: trama history)")
   .option("--workspace <dir>", "Where the run works, where that is not in its project: a directory the program has as its workspace (workspace.read, workspace.shell and the rest) — the codebase a harness is to work on, say. It is worked in as it is: nothing is copied")
+  .option("--projects-dir <dir>", "Scoped directory of projects (<dir>/<name>) for this run and everything it starts, while .trama/config.json stays the runner's own")
   .option("--no-making", "Give the run no way to make projects, or change them — nor any run it starts: for a run whose program, or the model at work in it, is not to touch what else there is")
   .option("--json", "Say what the run came to as JSON on standard output — its status, its result, its check — and nothing else there: what is said as the run goes is on standard error")
-  .action(command(async (name: string, opts: { timeout?: string; model?: string; arg: string[]; budget: string[]; check?: string; fixWith?: string; atVersion?: string; workspace?: string; making: boolean; json?: boolean }) => {
+  .action(command(async (name: string, opts: { timeout?: string; model?: string; arg: string[]; budget: string[]; check?: string; fixWith?: string; atVersion?: string; workspace?: string; projectsDir?: string; making: boolean; json?: boolean }) => {
     let timeout: number | undefined;
     if (opts.timeout !== undefined) {
       timeout = Number(opts.timeout);
@@ -248,7 +250,13 @@ cli
     }
     const args = parseArgs(opts.arg);
     const budget = parseBudget(opts.budget);
-    const projectDir = resolveProject(name);
+    const scopedProjectsDir = opts.projectsDir === undefined ? undefined : resolve(opts.projectsDir);
+    if (scopedProjectsDir !== undefined && !isDirectory(scopedProjectsDir)) {
+      throw new Error(`--projects-dir takes a directory, and there is none at ${scopedProjectsDir}`);
+    }
+    const projectDir = scopedProjectsDir !== undefined
+      ? withProjectsDir(scopedProjectsDir, () => resolveProject(name))
+      : resolveProject(name);
     const version = versionOf("--at-version", opts.atVersion);
     // (As it is given: from where the command is run. What is not there is not made — a run that was to work somewhere would then work in nothing.)
     const workspaceDir = opts.workspace === undefined ? undefined : resolve(opts.workspace);
@@ -258,7 +266,7 @@ cli
     const asked = withinARun();
     // (With --json, from here on: a run that is not begun — no such project, arguments that do not fit — has no document.)
     const say = opts.json ? theResultAlone() : undefined;
-    const result = await stoppable((signal) => runProgram({ projectDir, timeout, ...(opts.model !== undefined && { model: opts.model }), args, budget, checkWith: opts.check, ...(opts.fixWith !== undefined && { repairWith: opts.fixWith }), ...(version !== undefined && { version }), ...(workspaceDir !== undefined && { workspaceDir }), ...(opts.making === false && { making: false }), ...(asked && { label: name }), signal }));
+    const result = await stoppable((signal) => runProgram({ projectDir, ...(scopedProjectsDir !== undefined && { projectsDir: scopedProjectsDir }), timeout, ...(opts.model !== undefined && { model: opts.model }), args, budget, checkWith: opts.check, ...(opts.fixWith !== undefined && { repairWith: opts.fixWith }), ...(version !== undefined && { version }), ...(workspaceDir !== undefined && { workspaceDir }), ...(opts.making === false && { making: false }), ...(asked && { label: name }), signal }));
     if (say) await say(result);
     // (Without --json: what the run gave, after what was said as it went — for whoever is looking on.)
     else if (result.status === "done" && result.result !== undefined) console.log(JSON.stringify(result.result, null, 2));

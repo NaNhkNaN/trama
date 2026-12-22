@@ -17,7 +17,7 @@ import { checkedEnv, createAllowance } from "./child-process.js";
 import { openJournal, type Journal } from "./journal.js";
 import { messageOf } from "./errors.js";
 import { canonicalJson } from "./serializable.js";
-import { checkedRepairAttempts, checkedTimeout, loadProjectConfig, requireProject, saveState } from "./project.js";
+import { checkedProjectsDir, checkedRepairAttempts, checkedTimeout, currentProjectsDir, loadProjectConfig, requireProject, saveState, withProjectsDir } from "./project.js";
 import { ownProgram, OWN_FIXER, resolveRoleProject } from "./own-programs.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import { contractForVersion, copyToHistory, noteRun, programHashOf, recordAsFound, textOfVersion, versionWith } from "./history.js";
@@ -1163,6 +1163,7 @@ async function runExecution(options: RunOptions, askedFor?: AskedFor, making?: M
 
 async function runProject(options: RunOptions, depth: number, askedFor?: AskedFor, making?: Making, askerCannot?: string): Promise<Execution> {
   const { projectDir } = options;
+  const targetProjectsDir = options.projectsDir !== undefined ? checkedProjectsDir(options.projectsDir) : currentProjectsDir();
   requireProject(projectDir);
   // Nor is it fixed where the project is out of the asking run's reach: what checks that run, or fixes it (see `Beyond`).
   const itDoes = askedFor?.beyond?.get(identityOf(realRootOf(projectDir)) ?? "");
@@ -1186,6 +1187,8 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   // fixer, a project among the user's (put there where it is not: see `ownProgram`). Found now, and not when the
   // program has failed — a run that could not have been fixed as it was to be is not begun, and what fixes a run is
   // known before the run can do anything. (Where no fix is to be asked for, nobody is looked for.)
+  // Caller-supplied repairWith and checkWith resolve in the caller's project namespace before switching to
+  // targetProjectsDir so a staged candidate namespace can never shadow its external judge or auto-install program-fixer.
   const repairWith = maxRepairAttempts <= 0 ? undefined
     : resolveRoleProject("repairWith", options.repairWith ?? config.repairWith, {
         own: OWN_FIXER,
@@ -1193,7 +1196,9 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       });
   // Who checks the run, where it is checked: found now as well — a run that could not be checked as it was to be is not begun.
   // (A check is not checked in its turn, nor is a validation.)
-  const checkWith = askedFor?.purpose === "check" || askedFor?.purpose === "validate" ? undefined : checkerOf(options, meta);
+  const checkWith = askedFor?.purpose === "check" || askedFor?.purpose === "validate" ? undefined
+    : options.checkWith !== undefined ? checkerOf(options, meta)
+    : withProjectsDir(targetProjectsDir, () => checkerOf(options, meta));
   const workspaceMark = options.workspaceDir && checkWith ? options.workspaceMark ?? null : undefined;
   if (workspaceMark != null && (typeof workspaceMark !== "string" || !/^[a-f0-9]{64}$/.test(workspaceMark))) {
     throw new Error("workspaceMark must be a lowercase SHA-256 fingerprint.");
@@ -1205,7 +1210,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   // what it then passes. One that is named and cannot be found is nothing a run is kept from: it is said where a
   // version is asked for.)
   let validator: string | undefined;
-  try { validator = validatorOf(projectDir, meta); } catch { /* (Said where it is needed.) */ }
+  try { validator = withProjectsDir(targetProjectsDir, () => validatorOf(projectDir, meta)); } catch { /* (Said where it is needed.) */ }
   for (const [dir, does] of [[checkWith, "checks"], [repairWith, "fixes"], [validator, "validates"]] as const) {
     const id = dir === undefined ? undefined : identityOf(realRootOf(dir));
     if (id !== undefined && !beyond.has(id)) beyond.set(id, does);
@@ -1287,8 +1292,9 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   const execution = await journalled(journal, backend, async (backend) => {
     // A run of a version has that version's text for its program, where the program is (see `besideTheProgram`).
     const beside = ofVersion === undefined ? undefined : besideTheProgram(projectDir, ofVersion, source!);
-    const execution = await executeProgram({
+    const execution = await withProjectsDir(targetProjectsDir, () => executeProgram({
       projectDir,
+      ...(targetProjectsDir !== undefined && { projectsDir: targetProjectsDir }),
       backend,
       meter,
       making,
@@ -1310,7 +1316,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       repairWith,
       signal: options.signal,
       journal,
-    }).finally(() => beside?.remove());
+    })).finally(() => beside?.remove());
     // A run that is done is checked, where it is to be: once its program has ended and what it did is the
     // project's — a fix that worked among it — and before the run's own end is written down. What the check
     // says is said beside how the run ended, and is no part of that: done is the program's word.

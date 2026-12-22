@@ -203,6 +203,8 @@ function ofTheRun(file: string): Bridge {
 
 /** What the file of a run's runner said of where the runner's own directory is: read once, by the file. */
 let itsDir: { file: string; dir: string | undefined } | undefined;
+/** What the file of a run's runner said of a scoped projects directory for this run, if any. */
+let itsProjects: { file: string; dir: string | undefined } | undefined;
 
 /**
  * Where trama's own directory is — its user's configuration, their
@@ -230,6 +232,26 @@ export function dirOfTheRunner(): string | undefined {
     if (v === RUNNER_FILE_VERSION && typeof named === "string" && isAbsolute(named)) dir = named;
   } catch { /* (No such file, or none that can be read: see above.) */ }
   itsDir = { file, dir };
+  return dir;
+}
+
+/**
+ * Where a run's scoped projects directory is, when the run was started with
+ * `RunOptions.projectsDir`: recorded as `projects` in the file TRAMA_RUNNER
+ * names so the program and any command in its shell resolve project names in
+ * that namespace while configuration stays in `dirOfTheRunner()`.
+ */
+export function projectsOfTheRunner(): string | undefined {
+  const file = process.env.TRAMA_RUNNER;
+  if (!file) return undefined;
+  if (itsProjects?.file === file) return itsProjects.dir;
+  let dir: string | undefined;
+  try {
+    const said: unknown = JSON.parse(readFileSync(file, "utf-8"));
+    const { v, projects: named } = (said !== null && typeof said === "object" ? said : {}) as Record<string, unknown>;
+    if (v === RUNNER_FILE_VERSION && typeof named === "string" && isAbsolute(named)) dir = named;
+  } catch { /* (No such file, or none that can be read: see above.) */ }
+  itsProjects = { file, dir };
   return dir;
 }
 

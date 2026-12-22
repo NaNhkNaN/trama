@@ -60,6 +60,16 @@ export interface ModelConfig {
 export interface RunOptions {
   projectDir: string;
   /**
+   * Optional scoped directory of projects (`<projectsDir>/<name>`) for this
+   * run and everything it starts. Inside the run, `projectsDir()`,
+   * `resolveProject()`, `describeProjects()`, project creations/updates, and
+   * nested runs operate within this directory while `.trama/config.json`
+   * remains the runner's own. Caller-supplied `checkWith` and `repairWith`
+   * are resolved in the caller's project namespace first so a staged system
+   * cannot shadow its external judge.
+   */
+  projectsDir?: string;
+  /**
    * Which version of the project's program the run is of, by its number in
    * the project's history: where it is not the program as it is. The
    * project is as it is — its state, its files — and the program is not

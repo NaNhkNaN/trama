@@ -23,7 +23,7 @@ import { REQUEST_FIELDS, requestOf } from "./model-request.js";
 import { describeJson, isJsonObject } from "./serializable.js";
 import { checkedEnv, variableName } from "./child-process.js";
 import { checkedBudget, type Budget } from "./budget.js";
-import { checkedRepairAttempts, checkedRunModel, checkedTimeout } from "./project.js";
+import { checkedProjectsDir, checkedRepairAttempts, checkedRunModel, checkedTimeout } from "./project.js";
 import { messageOf } from "./errors.js";
 
 const MAX_IPC_BODY = 50 * 1024 * 1024; // 50 MB
@@ -414,14 +414,15 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     // lasts as long as the run does, repairs included.
     "/run/program": route(
       {
-        projectDir: "string", args: "optional object", version: "optional number",
+        projectDir: "string", projectsDir: "optional string", args: "optional object", version: "optional number",
         timeout: "optional number", maxRepairAttempts: "optional number", model: "optional string",
         id: "optional string", label: "optional string", workspaceDir: "optional string", workspaceMark: "optional string", env: "optional object",
         budget: "optional object", reserve: "optional object", repairWith: "optional string", checkWith: "optional string", making: "optional boolean",
       },
-      async ({ id, env, budget, reserve, model, timeout, maxRepairAttempts, ...asked }, connectionClosed, { seq }) => {
+      async ({ id, projectsDir, env, budget, reserve, model, timeout, maxRepairAttempts, ...asked }, connectionClosed, { seq }) => {
         const request: RunRequest = {
           ...asked,
+          ...(projectsDir !== undefined && { projectsDir: asGiven(() => checkedProjectsDir(projectsDir), ofAField) }),
           ...(model !== undefined && { model: runModelOf(model) }),
           timeout: timeoutOf(timeout),
           maxRepairAttempts: attemptsOf(maxRepairAttempts),

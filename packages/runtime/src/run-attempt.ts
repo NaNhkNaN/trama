@@ -20,7 +20,7 @@ import { createIPCServer, listen, closeServer } from "./ipc-server.js";
 import { RUNNER_FILE_VERSION } from "./bridge-client.js";
 import type { Journal } from "./journal.js";
 import { messageOf } from "./errors.js";
-import { ensureProjectScaffold, loadState, saveState, tramaDir } from "./project.js";
+import { ensureProjectScaffold, loadState, saveState, tramaDir, withProjectsDir } from "./project.js";
 import type { Backend } from "./runner-backend.js";
 import { readHistory } from "./history.js";
 import { summarizeJournalIn } from "./journal-view.js";
@@ -42,6 +42,8 @@ const TSX_LOADER = import.meta.resolve("tsx");
 export interface RunOnceOptions {
   /** The project to run. It is also where the program's agent calls work. */
   projectDir: string;
+  /** Optional scoped projects directory inherited by this run and everything it starts. */
+  projectsDir?: string;
   /** The program that is started, from the project: program.ts — or, of a run of another version, that version's file. */
   entry?: string;
   /** What the run is held to, in the place of what the project's meta.json says it takes and gives: of a run of a version made under something else. */
@@ -320,6 +322,7 @@ export async function runAttempt(
   const key = randomBytes(32).toString("hex");
   // Whether the program's process has ended. (Nothing is an answer to it after that, and it is no longer there to stop.)
   let programOver = false;
+  const inScope = <T>(fn: () => T): T => withProjectsDir(options.projectsDir, fn);
   const server = createIPCServer({
     token,
     key,
@@ -332,7 +335,7 @@ export async function runAttempt(
     journal,
     replaying: options.replaying,
     programOver: () => programOver,
-    make: (request, stop, seq) => {
+    make: (request, stop, seq) => inScope(() => {
       if (validating) return handOff("has a project made or changed", stop);
       if (!options.making) {
         throw new Error("This run has no way to make projects, or change them: it was started without one — as a run that checks, fixes or writes is, and any run whose asker says so (making: false), or whose runner has none to give.");
@@ -347,8 +350,8 @@ export async function runAttempt(
         ...itsOwn(seq, stop, "validate"), label, env: options.env, depth: options.depth, beyond: options.beyond, line: options.line,
         writing: (run, path) => { if (run) journal.note("child", { seq, run, journal: path, purpose: request.kind === "create" ? "create" : "update" }); },
       }).finally(release));
-    },
-    run: (request, stop, seq) => {
+    }),
+    run: (request, stop, seq) => inScope(() => {
       if (validating) return handOff("starts another program", stop);
       // The program is waiting, not working: its clock stops for as long as
       // the run it asked for lasts, which has a timeout of its own. That run
@@ -358,18 +361,18 @@ export async function runAttempt(
       const env = options.env || request.env ? { ...options.env, ...request.env } : undefined;
       const { signal, ...asked } = itsOwn(seq, stop);
       return notOverBefore(runProgram({ ...request, env, signal }, { depth: options.depth + 1, ...asked, beyond: options.beyond, line: options.line }, options.making).finally(release));
-    },
+    }),
     // What is read of a project's history is read here — in a validation too: it changes nothing.
-    history: (dir, runs) => readHistory(dir, runs === undefined ? {} : { runs }),
-    digest: (dir, run) => summarizeJournalIn(dir, run === undefined ? {} : { run }),
-    mark: inputMarkOf,
+    history: (dir, runs) => inScope(() => readHistory(dir, runs === undefined ? {} : { runs })),
+    digest: (dir, run) => inScope(() => summarizeJournalIn(dir, run === undefined ? {} : { run })),
+    mark: (dir, args) => inScope(() => inputMarkOf(dir, args)),
     // And what a project says of itself — or every project of the user's: read here, and on the run's record.
-    describe: (named) => (named === undefined ? describeProjects() : describeProject(named)),
+    describe: (named) => inScope(() => (named === undefined ? describeProjects() : describeProject(named))),
     // A replay the program asks for is made here, as a run it asks for is — and in a validation too: it
     // carries nothing out and uses nothing, so there is nothing of it to be kept from. It is the run's
     // own: stopped when the run ends or the program no longer wants it, and not over before it is; the
     // program is waiting meanwhile, and its clock stops. (It leaves no journal: nothing points to it.)
-    replay: ({ all, ...request }, stop) => {
+    replay: ({ all, ...request }, stop) => inScope(() => {
       const release = allowance.hold();
       const asked = {
         ...request,
@@ -378,7 +381,7 @@ export async function runAttempt(
       };
       const made: Promise<ReplayResult | ReplayAllResult> = all ? replayAll(asked) : replayProgram(asked);
       return notOverBefore(made.finally(release));
-    },
+    }),
   });
 
   // The output of a run that has a name is shown under it. It is not its parent's
@@ -416,7 +419,14 @@ export async function runAttempt(
       });
       // Beside it, and as private: where the runner is and the run's other key, for what the run starts — and where
       // this runner's own directory is: what the run starts looks there, and not in whatever home it was given.
-      runnerFile = writeInitFile(initDir, { v: RUNNER_FILE_VERSION, port, key, dir: tramaDir(), ...(options.replaying && { replaying: true }) }, "runner.json");
+      runnerFile = writeInitFile(initDir, {
+        v: RUNNER_FILE_VERSION,
+        port,
+        key,
+        dir: tramaDir(),
+        ...(options.projectsDir !== undefined && { projects: options.projectsDir }),
+        ...(options.replaying && { replaying: true }),
+      }, "runner.json");
 
       const program = spawn(process.execPath, ["--import", TSX_LOADER, guardPath(projectDir, options.entry ?? "program.ts")], {
         cwd: projectDir,
