@@ -52,6 +52,7 @@ const given = ctx.input.args as {
   auditWith?: string;
   auditModel?: string;
   auditBudget?: { calls?: number; cost?: number; tokens?: number };
+  auditWhen?: string;
 };
 /**
  * Which of the user's program tools the model is given:
@@ -75,7 +76,24 @@ const PROGRAMS = PROGRAMS_MODE !== "off";
 const CAN_MAKE_TOOLS = PROGRAMS_MODE === "make" || PROGRAMS_MODE === "all";
 const AUDIT_WITH = typeof given.auditWith === "string" && given.auditWith.trim() !== "" ? given.auditWith.trim() : undefined;
 const AUDIT_MODEL = typeof given.auditModel === "string" && given.auditModel.trim() !== "" ? given.auditModel.trim() : undefined;
-const CHILD_RESERVE = { calls: 3 };
+const AUDIT_WHEN: "always" | "adaptive" = await (async () => {
+  const w = given.auditWhen;
+  if (w === undefined || w === "" || w === "always") return "always";
+  if (w === "adaptive") return "adaptive";
+  return ctx.fail(`Invalid "auditWhen" argument ${JSON.stringify(w)}: expected "always" or "adaptive".`);
+})();
+const ADAPTIVE = AUDIT_WHEN === "adaptive";
+let asked = 0, totalToolCalls = 0;
+/**
+ * Dynamic parent call reserve based on observed tool-call batching:
+ * multi-tool batch models (>= 1.6 tools/turn, e.g. Haiku/Sonnet) need 3 calls;
+ * 1-tool-per-turn models (< 1.6 tools/turn, e.g. Terra) need 6 calls for read -> edit -> test -> finish.
+ */
+const dynamicReserve = (): { calls: number } => {
+  if (!ADAPTIVE || asked < 3 || totalToolCalls === 0) return { calls: 3 };
+  const avg = totalToolCalls / asked;
+  return { calls: avg >= 1.6 ? 3 : Math.min(8, Math.max(6, Math.ceil(6 / Math.max(0.75, avg)))) };
+};
 /** The model that does the work, where the run names one ("provider/model"): else the project's own. */
 const MODEL = typeof given.model === "string" && given.model !== "" ? { model: given.model } : {};
 const task = given.task ?? ctx.input.prompt;
@@ -90,7 +108,9 @@ const TURNS = Number(given.turns ?? 200), TRIES = 4, MOST = 16_000, FORGET_AT = 
 
 const system = `You work on the codebase in the current directory, with the tools you are given, until the task is done.
 
-Look before you change anything: read what matters, run what tells you something. Make changes with edit where a file is long — it replaces one passage and leaves the rest — and with write where a file is new or short. Check your work by running it. When the task is done, call finish and say in a few words what you did. That ends your work.
+Look before you change anything: read what matters, run what tells you something. Make changes with edit where a file is long — it replaces one passage and leaves the rest — and with write where a file is new or short. Check your work by running it. When the task is done, call finish and say in a few words what you did. That ends your work.${ADAPTIVE ? `
+
+Prefer batching: use search to locate definitions and callers across modules, and read_many to read several source files in one call rather than reading one file per turn. Before finishing, inspect sibling modules that interact with what you changed and run targeted boundary probes.` : ""}
 
 What tools said long ago is cut short as the conversation grows, and marked so; and where it outgrows that too, what came before its latest steps is summed up. Either way you are told which of the codebase's files are by then not as they were when you began: go by that, and not by memory, for what you have changed.${PROGRAMS_MODE === "use" ? `
 
@@ -175,6 +195,35 @@ const mine: Tool[] = [
       return (await codebase.read(path)).split("\n").slice(from - 1, to).map((line, at) => `${from + at}\t${line}`).join("\n");
     },
   },
+  ...(ADAPTIVE ? [
+    {
+      name: "read_many",
+      description: "Read several files whole in one call (up to 12 paths): much faster than reading one file per turn.",
+      parameters: { paths: ["string: relative to the codebase"] },
+      run: async ({ paths }: { paths: string[] }) => {
+        if (!Array.isArray(paths) || paths.length === 0) throw new Error("paths must be a non-empty list of file paths.");
+        const out: string[] = [];
+        for (const p of paths.slice(0, 12)) {
+          try {
+            out.push(`===== ${p}\n${await codebase.read(p)}`);
+          } catch (err) {
+            out.push(`===== ${p}\n[error: ${(err as Error).message}]`);
+          }
+        }
+        return out.join("\n\n");
+      },
+    } satisfies Tool,
+    {
+      name: "search",
+      description: "Search the codebase for an extended regular expression (grep -rnE), skipping node_modules and .git.",
+      parameters: { pattern: "string: extended regular expression", "path?": "string: directory or file to search (default .)" },
+      run: async ({ pattern, path }: { pattern: string; path?: string }) => {
+        const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+        const ran = await codebase.shell(`grep -rnE --exclude-dir=node_modules --exclude-dir=.git -e ${q(pattern)} -- ${q(path || ".")} | head -200`, { timeout: 60_000 });
+        return ran.stdout || "(no matches)";
+      },
+    } satisfies Tool,
+  ] : []),
   {
     name: "write", description: "Write a file: the whole of it. For a new file, or a short one.",
     parameters: { path: "string: relative to the codebase", content: "string" },
@@ -309,7 +358,7 @@ async function programsAsTools(): Promise<Tool[]> {
         const ran = await runner.runProgram({
           projectDir: dir,
           maxRepairAttempts: 0,
-          reserve: CHILD_RESERVE,
+          reserve: dynamicReserve(),
           ...said({ args, version, model, budget, checkWith: check, workspaceDir: where, timeout: seconds === undefined ? undefined : seconds * 1000 }),
         });
         if (ran.status === "failed") throw new Error(`The run failed: ${ran.reason}`);
@@ -360,29 +409,164 @@ async function programsAsTools(): Promise<Tool[]> {
 // (Before `finish`, which stays the last of the tools.)
 if (PROGRAMS) mine.splice(mine.length - 1, 0, ...(await programsAsTools()));
 
-if (AUDIT_WITH !== undefined) {
-  const runner = await import("@trama-dev/runtime/runner");
-  let auditDir: string;
-  try {
-    auditDir = runner.resolveProject(AUDIT_WITH);
-  } catch {
-    auditDir = await ctx.fail(`The auditWith project is not among your projects: ${JSON.stringify(AUDIT_WITH)}.`);
+// --- Adaptive telemetry & two-tier pre-finish verification (active when ADAPTIVE or AUDIT_WITH is set) ---
+const normPath = (p: string) => p.replace(/^\.\//, "").replace(/\/+/g, "/").trim();
+const srcFiles = [...began.keys()].filter((p) => /^src\/.*\.(m?js|cjs|ts|mts)$/.test(p)).sort();
+const seenSrc = new Set<string>();
+const srcMarks = new Map<string, string[]>();
+const srcNeighbors = new Map<string, Set<string>>();
+let opSeq = 0, lastEditSeq = 0, lastPassVerifySeq = 0;
+
+if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= 40) {
+  const lineOwners = new Map<string, string | null>();
+  const contents = new Map<string, string>();
+  for (const path of srcFiles) {
+    try {
+      const text = await codebase.read(path);
+      contents.set(path, text);
+      for (const raw of text.split("\n")) {
+        const line = raw.trim();
+        if (line.length < 22 || line.startsWith("//") || line.startsWith("*") || line.startsWith("import ")) continue;
+        lineOwners.set(line, lineOwners.has(line) ? null : path);
+      }
+    } catch { /* unreadable src file */ }
+  }
+  const resolveRel = (fromFile: string, spec: string): string | undefined => {
+    if (!spec.startsWith(".")) return undefined;
+    const parts = fromFile.split("/").slice(0, -1);
+    for (const seg of spec.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") parts.pop();
+      else parts.push(seg);
+    }
+    const base = parts.join("/");
+    for (const cand of [base, `${base}.js`, `${base}.mjs`, `${base}.ts`, `${base}/index.js`, `${base}/index.ts`]) {
+      if (began.has(cand)) return cand;
+    }
+    return undefined;
+  };
+  for (const [path, text] of contents) {
+    const uniq: string[] = [];
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (lineOwners.get(line) === path) {
+        uniq.push(line);
+        if (uniq.length >= 5) break;
+      }
+    }
+    if (uniq.length > 0) srcMarks.set(path, uniq);
+    const re = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](\.[^"']+)["']/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const target = resolveRel(path, m[1]);
+      if (target && target !== path) {
+        if (!srcNeighbors.has(path)) srcNeighbors.set(path, new Set());
+        if (!srcNeighbors.has(target)) srcNeighbors.set(target, new Set());
+        srcNeighbors.get(path)!.add(target);
+        srcNeighbors.get(target)!.add(path);
+      }
+    }
+  }
+}
+
+function observeToolForAdaptive(call: ToolCallPart, output: string, failed: boolean): void {
+  if (!ADAPTIVE) return;
+  const seq = ++opSeq;
+  const args = (call.arguments && typeof call.arguments === "object" ? call.arguments : {}) as Record<string, unknown>;
+  if (!failed && (call.name === "read" || call.name === "read_lines") && typeof args.path === "string") {
+    seenSrc.add(normPath(args.path));
+  } else if (!failed && call.name === "read_many" && Array.isArray(args.paths)) {
+    for (const p of args.paths) if (typeof p === "string") seenSrc.add(normPath(p));
+  } else if (!failed && (call.name === "write" || call.name === "edit") && typeof args.path === "string") {
+    const p = normPath(args.path);
+    seenSrc.add(p);
+    lastEditSeq = seq;
+  } else if (call.name === "shell" && typeof args.command === "string") {
+    const cmd = args.command;
+    const exitOk = !failed && /^exit code 0\b/.test(output);
+    if (exitOk && /\b(npm\s+test| npm\s+run\s+test|node\s+--test|node\s+-e|node\s+--eval|node\s+--input-type|pytest|vitest|jest)\b/.test(cmd)) {
+      lastPassVerifySeq = seq;
+    }
+  }
+  if (srcMarks.size > 0 && output.length > 20) {
+    for (const [path, marks] of srcMarks) {
+      if (!seenSrc.has(path) && marks.some((mark) => output.includes(mark))) seenSrc.add(path);
+    }
+  }
+}
+
+const TEMP_SCRATCH = /(^|\/)(tmp|temp|debug|scratch|probe)[-_a-z0-9]*\.(m?js|cjs|ts|log|txt)$|\.(bak|tmp|orig)$/i;
+
+if (AUDIT_WITH !== undefined || ADAPTIVE) {
+  const runner = AUDIT_WITH !== undefined ? await import("@trama-dev/runtime/runner") : undefined;
+  let auditDir: string | undefined;
+  if (AUDIT_WITH !== undefined && runner !== undefined) {
+    try {
+      auditDir = runner.resolveProject(AUDIT_WITH);
+    } catch {
+      auditDir = await ctx.fail(`The auditWith project is not among your projects: ${JSON.stringify(AUDIT_WITH)}.`);
+    }
   }
   const where = codebase === workspace ? (await workspace.shell("pwd")).stdout.trim() : (await tools.shell("pwd")).stdout.trim();
   const AUDITS = 2;
   const auditCap = given.auditBudget ?? { calls: 10 };
   const markNow = async () => JSON.stringify([...(await sums())]);
-  let rejections = 0, approvedAt: string | undefined, rejectedAt: string | undefined, lastFindings: string[] = [];
+  let rejections = 0, tier1Count = 0, coverageWarned = false;
+  let approvedAt: string | undefined, rejectedAt: string | undefined, lastFindings: string[] = [];
+
   beforeFinish = async (summaryText) => {
-    if (rejections >= AUDITS) return undefined;
     const { changed, made, gone } = await done();
     if (changed.length === 0 && made.length === 0 && gone.length === 0) return undefined;
+
+    // Never reject finish when too few turns remain for the model to act on feedback and call finish again.
+    const reserveNow = dynamicReserve();
+    if (ADAPTIVE && TURNS - asked < reserveNow.calls) return undefined;
+
+    // Tier-1 ($0.00 pure TypeScript structural & module-coverage pre-check in adaptive mode; never consumes AUDITS):
+    if (ADAPTIVE && tier1Count < 2) {
+      const scratch = made.filter((p) => TEMP_SCRATCH.test(p));
+      if (scratch.length > 0) {
+        tier1Count += 1;
+        return `Not finished yet (local pre-check): remove temporary/debug file(s) from the workspace before finishing (${scratch.join(", ")}), re-verify tests, and call finish again.`;
+      }
+      if (lastEditSeq > lastPassVerifySeq) {
+        tier1Count += 1;
+        return `Not finished yet (local pre-check): you modified files since your last passing test/verification command. Run the test suite via shell to verify your latest edits, then call finish again.`;
+      }
+      if (!coverageWarned && srcFiles.length > 0 && srcFiles.length <= 24) {
+        const coupled = new Set<string>();
+        for (const c of changed) {
+          for (const nb of srcNeighbors.get(c) ?? []) if (!seenSrc.has(nb)) coupled.add(nb);
+        }
+        const unseen = srcFiles.filter((p) => !seenSrc.has(p));
+        const toInspect = [...coupled, ...unseen.filter((p) => !coupled.has(p))];
+        if (toInspect.length > 0) {
+          coverageWarned = true;
+          tier1Count += 1;
+          const shownList = toInspect.slice(0, 10);
+          return `Not finished yet (local coverage pre-check — 0 auditor calls spent): ${toInspect.length} source module(s) have not been inspected yet (${shownList.join(", ")}${toInspect.length > 10 ? ", …" : ""}). Silent cross-module defects often live in uninspected sibling modules or callers. Read them in one batch with read_many, check cross-module invariants, run tests if you make fixes, and call finish again.`;
+        }
+      }
+    }
+
+    if (AUDIT_WITH === undefined || runner === undefined || auditDir === undefined) return undefined;
+    if (rejections >= AUDITS) return undefined;
     const mark = await markNow();
     if (mark === approvedAt) return undefined;
     if (mark === rejectedAt && lastFindings.length > 0) {
       rejections += 1;
       return `Not finished yet: none of the audited files changed since the last audit (${AUDIT_WITH}):\n\n${lastFindings.map((f, i) => `${i + 1}. ${f}`).join("\n\n")}`;
     }
+
+    // Clean-Context Audit #1 (rejections === 0) always runs once Tier-1 passes — tainted-context worker self-probes
+    // share the worker's own blind spots and cannot replace an independent clean-context audit. For Audit #2
+    // (rejections >= 1), skip when remaining turns are too tight for a second post-audit fix cycle, and reserve
+    // +3 extra closing calls so Audit #2 never starves the parent worker under tight run budgets.
+    if (ADAPTIVE && rejections >= 1 && TURNS - asked < (reserveNow.calls ?? 3) + 4) return undefined;
+    const auditReserve = ADAPTIVE && rejections >= 1
+      ? { ...reserveNow, calls: (reserveNow.calls ?? 3) + 3 }
+      : reserveNow;
+
     const focus = `${summaryText}\n\nFiles changed: ${changed.join(", ") || "none"}; made: ${made.join(", ") || "none"}; gone: ${gone.join(", ") || "none"}.`;
     // Pass dryRun: false so an auditor validated via make_program (whose own meta.json input.args has dryRun: true)
     // runs a live audit here; projects that do not declare dryRun? have it left out automatically by contract fitting.
@@ -393,7 +577,7 @@ if (AUDIT_WITH !== undefined) {
       making: false,
       ...(AUDIT_MODEL !== undefined && { model: AUDIT_MODEL }),
       budget: auditCap,
-      reserve: CHILD_RESERVE,
+      reserve: auditReserve,
       args: { focus, dryRun: false },
     });
     if (ran.status !== "done") {
@@ -422,10 +606,13 @@ async function use(call: ToolCallPart): Promise<{ said: string; failed: boolean 
     const tool = mine.find((one) => one.name === call.name);
     if (!tool) throw new Error(`There is no tool "${call.name}". The tools: ${mine.map((one) => one.name).join(", ")}.`);
     if (call.argumentsError) throw new Error(`What ${call.name} was called with is not JSON: ${call.argumentsError}`);
-    const said = String(await tool.run(heldTo(tool.parameters, call.arguments)));
-    return { said: said.length > MOST && !WHOLE.has(tool.name) ? `${said.slice(0, MOST)}\n[… and ${said.length - MOST} characters more: ask for less at a time]` : said, failed: false };
+    const raw = String(await tool.run(heldTo(tool.parameters, call.arguments)));
+    observeToolForAdaptive(call, raw, false);
+    return { said: raw.length > MOST && !WHOLE.has(tool.name) ? `${raw.slice(0, MOST)}\n[… and ${raw.length - MOST} characters more: ask for less at a time]` : raw, failed: false };
   } catch (err) {
-    return { said: err instanceof Error ? err.message : String(err), failed: true };
+    const msg = err instanceof Error ? err.message : String(err);
+    observeToolForAdaptive(call, msg, true);
+    return { said: msg, failed: true };
   }
 }
 
@@ -559,7 +746,7 @@ const messages: ModelMessage[] = [{ role: "user", content: task }];
 // tools; `sent`: how many a request was in all when the model was last asked; `perToken`: how many of them a token
 // of the model's came to then — four, until it has said.)
 const FIXED = system.length + JSON.stringify(mine).length;
-let asked = 0, failures = 0, forgotten = 0, summed = 0, sent = 0, perToken = 4;
+let failures = 0, forgotten = 0, summed = 0, sent = 0, perToken = 4;
 while (finished === undefined) {
   if (asked >= TURNS) await ctx.fail(`The model was asked ${TURNS} times and did not say it was done.`);
   asked += 1;
@@ -572,6 +759,57 @@ while (finished === undefined) {
     if (failures >= TRIES) await ctx.fail(`The model could not be asked, ${TRIES} times in a row: ${reply.errorMessage}`);
     // (Too long for the model, by the provider's word for it — which does not say by how much: it is made shorter by half, and asked again.)
     if (/context|too long|too large|maximum.*tokens/i.test(reply.errorMessage ?? "")) { await shorten(sent / 2); continue; }
+    // (A legitimate probe command or output — e.g. path-traversal test strings — can trip a provider's classifier:
+    // Stage 1 scrubs the latest turn's tool arguments & toolResults in place; Stage 2 collapses the turn if still blocked.)
+    if (/blocked|usage policy|content.?filter/i.test(reply.errorMessage ?? "")) {
+      const marker = "[tool output redacted after provider filter block";
+      const argMarker = "[redacted after provider filter block]";
+      const lastAsst = messages.map((m, idx) => (m.role === "assistant" ? idx : -1)).filter((idx) => idx >= 0).at(-1);
+      let changed = false;
+      if (failures === 1 && lastAsst !== undefined) {
+        const asst = messages[lastAsst];
+        if (asst.role === "assistant") {
+          for (const part of asst.content) {
+            if (part.type === "text" && part.text && !part.text.includes(argMarker)) {
+              part.text = argMarker;
+              changed = true;
+            } else if (part.type === "toolCall" && part.arguments && typeof part.arguments === "object") {
+              for (const [k, v] of Object.entries(part.arguments as Record<string, unknown>)) {
+                if (typeof v === "string" && v !== argMarker && (k === "command" || k === "content" || k === "find" || k === "replace" || v.length > 24)) {
+                  (part.arguments as Record<string, unknown>)[k] = argMarker;
+                  changed = true;
+                }
+              }
+            }
+          }
+        }
+        for (let i = lastAsst + 1; i < messages.length; i++) {
+          const m = messages[i];
+          if (m.role === "toolResult" && typeof m.content === "string" && !m.content.includes(marker)) {
+            const exitMatch = /^exit code \d+/.exec(m.content);
+            m.content = `${exitMatch ? `${exitMatch[0]}\n` : ""}${marker} (${m.content.length} chars).\n${await record()}]`;
+            changed = true;
+          }
+        }
+      }
+      if (!changed && lastAsst !== undefined) {
+        const exits = messages.slice(lastAsst + 1)
+          .filter((m): m is Extract<ModelMessage, { role: "toolResult" }> => m.role === "toolResult")
+          .map((m) => `${m.toolName}: ${/^exit code \d+/.exec(typeof m.content === "string" ? m.content : "")?.[0] ?? (m.isError ? "error" : "ok")}`);
+        messages.splice(lastAsst);
+        for (const m of messages) {
+          if (m.role === "toolResult" && typeof m.content === "string" && !m.content.includes(marker)) {
+            const exitMatch = /^exit code \d+/.exec(m.content);
+            m.content = `${exitMatch ? `${exitMatch[0]}\n` : ""}${marker} (${m.content.length} chars).]`;
+          }
+        }
+        const note = `[Your previous tool turn completed (${exits.join(", ") || "ran"}), and its raw text was omitted from conversation history because it triggered a provider content filter.\n${await record()}\nProceed without repeating raw exploit/traversal payloads.]`;
+        const prev = messages.at(-1);
+        if (prev && prev.role === "user" && typeof prev.content === "string") prev.content = `${prev.content}\n\n${note}`;
+        else messages.push({ role: "user", content: note });
+      }
+      continue;
+    }
     await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** failures));
     continue;
   }
@@ -579,6 +817,7 @@ while (finished === undefined) {
   messages.push(reply);
 
   const calls = reply.content.filter((part): part is ToolCallPart => part.type === "toolCall");
+  totalToolCalls += calls.length;
   if (calls.length === 0) {
     messages.push({ role: "user", content: reply.stopReason === "length"
       ? "Your reply was cut off at its limit. Go on, in smaller steps."
@@ -591,6 +830,12 @@ while (finished === undefined) {
       ? { said: "Your reply was cut off at its limit before this call was whole: it was not run. Make it again — in smaller pieces, if it was long.", failed: true }
       : await use(call);
     messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: said, isError: failed });
+  }
+  const turnsLeft = TURNS - asked;
+  if (ADAPTIVE && finished === undefined && turnsLeft > 0 && turnsLeft <= 4) {
+    const last = messages.at(-1);
+    const notice = `\n\n[Harness notice: ${turnsLeft} turn${turnsLeft === 1 ? "" : "s"} remaining of ${TURNS}. Wrap up edits, run one final test check if needed, and call finish before turns run out.]`;
+    if (last && last.role === "toolResult" && typeof last.content === "string") last.content += notice;
   }
   // The conversation has grown long: before the next request it is made shorter — by as much as brings what was
   // read back to ROOM of what it may be, going by the tokens that so many characters came to.

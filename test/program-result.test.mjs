@@ -296,7 +296,7 @@ await tools.write("seen.json", JSON.stringify({ has, began, gave: gave.map((each
   const result = await runProgram({ projectDir, maxRepairAttempts: 0, timeout: 30_000 });
   assert.equal(result.status, "done");
   // (What an earlier trama counted in the state file is handed to the program once more, as the file has it, and is not kept again.)
-  assert.deepEqual(readJson(join(projectDir, "seen.json")), { has: ["input", "resumed", "state", "yieldReason"], began: { __trama_iteration: 5, round: 2 }, gave: [null, null, null, null] });
+  assert.deepEqual(readJson(join(projectDir, "seen.json")), { has: ["input", "making", "resumed", "state", "yieldReason"], began: { __trama_iteration: 5, round: 2 }, gave: [null, null, null, null] });
   assert.deepEqual(readJson(join(projectDir, "state.json")), { round: 3 });
   const readyLogs = readFileSync(join(projectDir, "logs", "latest.jsonl"), "utf-8")
     .trim().split("\n").map(line => JSON.parse(line)).filter(entry => entry.message === "ready");

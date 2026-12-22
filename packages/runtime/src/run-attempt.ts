@@ -23,6 +23,7 @@ import { messageOf } from "./errors.js";
 import { ensureProjectScaffold, loadState, saveState, tramaDir } from "./project.js";
 import type { Backend } from "./runner-backend.js";
 import { readHistory } from "./history.js";
+import { summarizeJournalIn } from "./journal-view.js";
 import { withTempDir } from "./staging.js";
 import type { Making } from "./runner.js";
 import type { ProjectMeta } from "./meta.js";
@@ -360,6 +361,7 @@ export async function runAttempt(
     },
     // What is read of a project's history is read here — in a validation too: it changes nothing.
     history: (dir, runs) => readHistory(dir, runs === undefined ? {} : { runs }),
+    digest: (dir, run) => summarizeJournalIn(dir, run === undefined ? {} : { run }),
     mark: inputMarkOf,
     // And what a project says of itself — or every project of the user's: read here, and on the run's record.
     describe: (named) => (named === undefined ? describeProjects() : describeProject(named)),

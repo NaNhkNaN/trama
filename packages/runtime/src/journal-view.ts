@@ -3,8 +3,54 @@
 // This reads what journal.ts writes, and only to show it. A journal is read
 // as far as it goes — a run may still be writing it, or have died doing so.
 
+import { basename } from "path";
+import { isJsonObject } from "./serializable.js";
 import { JOURNAL_VERSION, journalDirOf, journalIn, readJournalRecords, runsIn, stillBeingWritten, type JournalRecord } from "./journal.js";
 export { requestsWhole, requestsNotWhole } from "./journal-requests.js";
+
+export interface ChildRunDigest {
+  run: string;
+  project: string;
+  purpose?: string;
+  status: string;
+  model?: string;
+  calls: number;
+  tokens: number;
+  cost: number;
+  budgetSpent?: string;
+  reserveStopped: boolean;
+}
+
+export type RunOutcomeKind =
+  | "done"
+  | "yielded"
+  | "turn_cap"
+  | "budget_spent"
+  | "reserve_stopped"
+  | "provider_blocked"
+  | "timed_out"
+  | "failed"
+  | "unfinished";
+
+export interface RunDigest {
+  run: string;
+  project: string;
+  purpose: string;
+  status: string;
+  reason?: string;
+  outcomeKind: RunOutcomeKind;
+  assistantTurns: number;
+  totalToolCalls: number;
+  toolsPerTurn: number;
+  toolCounts: Record<string, number>;
+  failedTools: Record<string, number>;
+  filesRead: string[];
+  filesWritten: string[];
+  commandsRun: string[];
+  models: Record<string, { calls: number; tokens: number; cost: number }>;
+  budgetSpent?: string;
+  children: ChildRunDigest[];
+}
 
 /**
  * The records of a journal file. A file that cannot be read is shown as a run
@@ -286,4 +332,208 @@ export function printJournals(projectDir: string, name: string, options: { run?:
   }
   const path = journalIn(dir, run);
   printJournal(path, readJournal(path));
+}
+
+function classifyOutcome(status: string, reason: string | undefined, timedOut: boolean, budgetSpent: string | undefined): RunOutcomeKind {
+  if (status === "done") return "done";
+  if (status === "yielded") return "yielded";
+  if (status === "unfinished") return "unfinished";
+  if (timedOut) return "timed_out";
+  if (budgetSpent !== undefined && /reserved for the run that asked/i.test(budgetSpent)) return "reserve_stopped";
+  if (budgetSpent !== undefined || /The budget.*is spent/i.test(reason ?? "")) return "budget_spent";
+  if (/blocked|usage policy|content.?filter/i.test(reason ?? "")) return "provider_blocked";
+  if (/asked \d+ times and did not say it was done/i.test(reason ?? "")) return "turn_cap";
+  return "failed";
+}
+
+/**
+ * Deterministically summarize a run's white-box execution trace from its journal records
+ * (and any linked child run journals). Safe against truncated or in-flight journals.
+ */
+export function summarizeJournalRecords(
+  records: JournalRecord[],
+  resolveChild?: (journalPath: string) => JournalRecord[],
+  depth = 0,
+): RunDigest {
+  const head = records[0];
+  const project = typeof head?.project === "string" ? basename(head.project) : "unknown";
+  const run = typeof head?.run === "string" ? head.run : "";
+  const purpose = typeof head?.purpose === "string" ? head.purpose : "run";
+
+  const end = records.find((r) => r.kind === "end");
+  const status = !end ? "unfinished" : end.result?.status ? String(end.result.status) : "failed";
+  const rawReason = end?.result?.reason ?? end?.error;
+  const reason = typeof rawReason === "string" && rawReason.trim() !== "" ? oneLine(rawReason, 240) : undefined;
+  const timedOut = records.some((r) => r.kind === "exit" && Boolean(r.timedOut));
+  let budgetSpent: string | undefined;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i];
+    if (r.kind === "budget" && typeof r.spent === "string") {
+      budgetSpent = r.spent;
+      break;
+    }
+  }
+
+  const toolCounts: Record<string, number> = {};
+  const failedTools: Record<string, number> = {};
+  const readSet = new Set<string>();
+  const writeSet = new Set<string>();
+  const commandsRun: string[] = [];
+  const seenFailedToolCallIds = new Set<string>();
+  const callBySeq = new Map<number, { endpoint: string; request?: Record<string, unknown> }>();
+  const toolNameBySeqTool = new Map<string, string>();
+  let assistantTurns = 0;
+  let totalToolCalls = 0;
+
+  const noteTool = (name: string, args: unknown) => {
+    totalToolCalls += 1;
+    toolCounts[name] = (toolCounts[name] ?? 0) + 1;
+    if (!isJsonObject(args)) return;
+    if (name === "read" || name === "read_lines" || name === "read_file" || name === "view" || name === "read_many") {
+      for (const k of ["path", "file"]) if (typeof args[k] === "string") readSet.add(args[k]);
+      if (Array.isArray(args.paths)) for (const p of args.paths) if (typeof p === "string") readSet.add(p);
+    } else if (name === "write" || name === "edit" || name === "patch" || name === "write_file" || name === "edit_file") {
+      for (const k of ["path", "file"]) if (typeof args[k] === "string") writeSet.add(args[k]);
+      if (Array.isArray(args.edits)) {
+        for (const item of args.edits) if (isJsonObject(item) && typeof item.path === "string") writeSet.add(item.path);
+      }
+    } else if ((name === "shell" || name === "bash" || name === "run" || name === "exec" || name === "probe_shell") && typeof args.command === "string") {
+      if (commandsRun.length < 25) commandsRun.push(oneLine(args.command, 140));
+    }
+  };
+
+  const models: Record<string, { calls: number; tokens: number; cost: number }> = {};
+  const childRecords: Array<{ run: string; journal: string; purpose?: string }> = [];
+
+  for (const rec of records) {
+    if (rec.kind === "call" || rec.kind === "asked") {
+      const ep = String(rec.endpoint ?? "");
+      const req = isJsonObject(rec.request) ? rec.request : undefined;
+      callBySeq.set(Number(rec.seq), { endpoint: ep, request: req });
+      if ((ep === "/workspace/read" || ep === "/tools/read") && typeof req?.path === "string") readSet.add(req.path);
+      else if ((ep === "/workspace/write" || ep === "/tools/write") && typeof req?.path === "string") writeSet.add(req.path);
+      else if ((ep === "/workspace/shell" || ep === "/tools/shell") && typeof req?.command === "string" && commandsRun.length < 25) {
+        commandsRun.push(oneLine(req.command, 140));
+      } else if (ep === "/agent/complete" && Array.isArray(req?.messages)) {
+        for (const msg of req.messages) {
+          if (isJsonObject(msg) && msg.role === "toolResult" && msg.isError === true) {
+            const id = typeof msg.toolCallId === "string" ? msg.toolCallId : `${rec.seq}:${String(msg.toolName ?? "tool")}`;
+            if (!seenFailedToolCallIds.has(id)) {
+              seenFailedToolCallIds.add(id);
+              const tname = typeof msg.toolName === "string" ? msg.toolName : "unknown";
+              failedTools[tname] = (failedTools[tname] ?? 0) + 1;
+            }
+          }
+        }
+      }
+    } else if (rec.kind === "result" && rec.ok === true) {
+      const call = callBySeq.get(Number(rec.seq));
+      if (call?.endpoint === "/agent/complete" && isJsonObject(rec.result)) {
+        assistantTurns += 1;
+        const content = Array.isArray(rec.result.content) ? rec.result.content : [];
+        for (const part of content) {
+          if (isJsonObject(part) && part.type === "toolCall" && typeof part.name === "string") {
+            noteTool(part.name, part.arguments);
+          }
+        }
+      }
+    } else if (rec.kind === "tool-call" && typeof rec.name === "string") {
+      toolNameBySeqTool.set(`${rec.seq}/${rec.tool}`, rec.name);
+      noteTool(rec.name, rec.args);
+    } else if (rec.kind === "tool-result" && rec.ok === false) {
+      const tname = toolNameBySeqTool.get(`${rec.seq}/${rec.tool}`) ?? "unknown";
+      failedTools[tname] = (failedTools[tname] ?? 0) + 1;
+    } else if (rec.kind === "usage") {
+      const m = typeof rec.model === "string" && rec.model !== "" ? rec.model : "unknown";
+      const cur = (models[m] ??= { calls: 0, tokens: 0, cost: 0 });
+      cur.calls += 1;
+      cur.tokens += (Number(rec.input) || 0) + (Number(rec.output) || 0) + (Number(rec.cacheRead) || 0) + (Number(rec.cacheWrite) || 0);
+      cur.cost = Number((cur.cost + (Number(rec.cost) || 0)).toFixed(6));
+    } else if (rec.kind === "child" && typeof rec.journal === "string" && rec.journal !== "") {
+      childRecords.push({
+        run: typeof rec.run === "string" ? rec.run : "",
+        journal: rec.journal,
+        ...(typeof rec.purpose === "string" && { purpose: rec.purpose }),
+      });
+    }
+  }
+
+  const children: ChildRunDigest[] = [];
+  if (resolveChild && depth < 2) {
+    for (const c of childRecords) {
+      const sub = resolveChild(c.journal);
+      if (sub.length === 0) continue;
+      const d = summarizeJournalRecords(sub, resolveChild, depth + 1);
+      const modelKeys = Object.keys(d.models);
+      const calls = Object.values(d.models).reduce((s, v) => s + v.calls, 0);
+      const tokens = Object.values(d.models).reduce((s, v) => s + v.tokens, 0);
+      const cost = Number(Object.values(d.models).reduce((s, v) => s + v.cost, 0).toFixed(6));
+      children.push({
+        run: c.run || d.run,
+        project: d.project,
+        ...(c.purpose !== undefined ? { purpose: c.purpose } : d.purpose !== "run" ? { purpose: d.purpose } : {}),
+        status: d.status,
+        ...(modelKeys.length > 0 && { model: modelKeys.join(",") }),
+        calls,
+        tokens,
+        cost,
+        ...(d.budgetSpent !== undefined && { budgetSpent: d.budgetSpent }),
+        reserveStopped: d.outcomeKind === "reserve_stopped",
+      });
+    }
+  }
+
+  const toolsPerTurn = assistantTurns > 0 ? Number((totalToolCalls / assistantTurns).toFixed(2)) : 0;
+  return {
+    run,
+    project,
+    purpose,
+    status,
+    ...(reason !== undefined && { reason }),
+    outcomeKind: classifyOutcome(status, reason, timedOut, budgetSpent),
+    assistantTurns,
+    totalToolCalls,
+    toolsPerTurn,
+    toolCounts,
+    failedTools,
+    filesRead: [...readSet].sort().slice(0, 60),
+    filesWritten: [...writeSet].sort().slice(0, 60),
+    commandsRun,
+    models,
+    ...(budgetSpent !== undefined && { budgetSpent }),
+    children,
+  };
+}
+
+/** Summarize the latest (or named) recorded run journal of `projectDir`, or null if none exists. */
+export function summarizeJournalIn(projectDir: string, options: { run?: string } = {}): RunDigest | null {
+  const dir = journalDirOf(projectDir);
+  const runs = runsIn(dir);
+  if (runs.length === 0) return null;
+  const chosen = options.run ?? runs[runs.length - 1];
+  if (!runs.includes(chosen)) return null;
+  const records = readJournal(journalIn(dir, chosen));
+  if (records.length === 0) return null;
+  return summarizeJournalRecords(records, (childPath) => readJournal(childPath));
+}
+
+/** Compact single-line / two-line white-box trace summary suitable for feeding to a meta-harness writer. */
+export function formatRunDigest(digest: RunDigest): string {
+  const toolsList = Object.entries(digest.toolCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([k, v]) => `${k}×${v}${digest.failedTools[k] ? `(${digest.failedTools[k]} err)` : ""}`)
+    .join(", ");
+  const modelParts = Object.entries(digest.models).map(([m, u]) => `${m}:${u.calls}c/$${u.cost.toFixed(4)}`);
+  const childParts = digest.children
+    .filter((c) => c.purpose !== "check")
+    .map((c) => `${c.project}${c.model ? `(${c.model})` : ""}:${c.calls}c/$${c.cost.toFixed(4)}${c.reserveStopped ? "[reserve-stop]" : ""}`);
+  const listed = (arr: string[], limit = 10) => (arr.length <= limit ? arr.join(", ") : `${arr.slice(0, limit).join(", ")}, +${arr.length - limit} more`);
+  return [
+    `trace[${digest.outcomeKind}]: turns=${digest.assistantTurns}, tools=${digest.totalToolCalls} (${digest.toolsPerTurn}/turn${toolsList ? `: ${toolsList}` : ""})` +
+      (modelParts.length > 0 ? `, models=[${modelParts.join("; ")}]` : "") +
+      (childParts.length > 0 ? `, subruns=[${childParts.join("; ")}]` : ""),
+    `coverage: read(${digest.filesRead.length})=[${listed(digest.filesRead) || "none"}], edited(${digest.filesWritten.length})=[${listed(digest.filesWritten) || "none"}]` +
+      (digest.budgetSpent ? `; budget="${oneLine(digest.budgetSpent, 90)}"` : ""),
+  ].join("\n    ");
 }

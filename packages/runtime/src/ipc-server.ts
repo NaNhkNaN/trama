@@ -14,6 +14,7 @@ import type { RunnerAgent } from "./agent.js";
 import type { RunContext } from "./context.js";
 import type { MakeRequest, ProgramResult, ProjectCopied, ProjectHistory, ReplayAllResult, ReplayRequest, ReplayResult, RolledBack, RunRequest, VersionMade } from "./runner-types.js";
 import type { ProjectDescription } from "./contract.js";
+import type { RunDigest } from "./journal-view.js";
 import { OFF_THE_RECORD, recordable, type Journal, type RecordedCall } from "./journal.js";
 import { LeftTheRecord, askAgain, besideTheRecord, type Replay, type RecordedCall as Replayed } from "./replay.js";
 import type { OwnTool } from "./agent-backend.js";
@@ -249,6 +250,8 @@ export interface IpcBackends {
   make(request: MakeRequest, stop: AbortSignal, seq: number): Promise<RolledBack | VersionMade | ProjectCopied | void>;
   /** A project's history as it is on file: all of it, or the latest so many of its runs. */
   history(projectDir: string, runs?: number): ProjectHistory;
+  /** Structured white-box execution digest of a project's recorded run (latest or named). */
+  digest(projectDir: string, run?: string): RunDigest | null;
   /** The mark of what a run of a project is started with, where it is asked for with these arguments (see `inputMarkOf`). */
   mark(projectDir: string, args?: Record<string, unknown>): string;
   /** What a project says of itself — what it is for, what it takes and gives — or, with no name, what each of the user's projects says. */
@@ -278,7 +281,7 @@ function isAuthorized(header: string | undefined, token: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, replay, history, mark, describe }: IpcBackends) {
+function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, replay, history, digest, mark, describe }: IpcBackends) {
   /** What the program has asked for that lasts — a run, a project made — and has not ended, by the id it gave each. */
   const runsAskedFor = new Map<string, AbortController>();
   /** Ids the program asked to stop before what bears them was seen here: such a thing starts stopped. */
@@ -473,6 +476,7 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     // could read itself: so it is on the run's record, and a replay is told what the run was told, and not
     // what the history has come to since. The same of the mark by which runs on record are found.
     "/project/history": route({ projectDir: "string", runs: "optional number" }, b => history(b.projectDir, b.runs)),
+    "/project/digest": route({ projectDir: "string", run: "optional string" }, b => digest(b.projectDir, b.run)),
     "/project/mark": route({ projectDir: "string", args: "optional object" }, b => mark(b.projectDir, b.args)),
     // And what a project says it takes and gives: its meta.json is read, its program is not run.
     "/project/describe": route({ name: "optional string" }, b => describe(b.name)),

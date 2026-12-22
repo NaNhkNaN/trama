@@ -22,11 +22,11 @@
 // and no more. Whoever has a loop ask this writer says here the inputs the loop may show.
 import { join } from "node:path";
 import { ctx, tools, workspace } from "@trama-dev/runtime";
-import { programApi, readHistory, resolveProject, runProgram } from "@trama-dev/runtime/runner";
+import { formatRunDigest, programApi, readHistory, resolveProject, runProgram, summarizeJournal } from "@trama-dev/runtime/runner";
 
 type Input = Record<string, unknown>;
 /** What the runs of a version came to, on one input. */
-interface Came { input: Input; of: number; good: number; notDone: string[]; cost: number; tokens: number; calls: number; scores: number[]; notes: string[] }
+interface Came { input: Input; of: number; good: number; notDone: string[]; cost: number; tokens: number; calls: number; scores: number[]; notes: string[]; traces: string[] }
 
 // What it is handed by the runner, as any writer is (see examples/write-by-harness): `prompt`, `program`, `kept`,
 // `types`, `copy`. And what is its own, said in its meta.json ({ "input": { "args": { … } } }):
@@ -39,8 +39,9 @@ interface Came { input: Input; of: number; good: number; notDone: string[]; cost
 //   tries    how many versions are run, the writer asked again after each (1): after the last, to choose among them
 const given = ctx.input.args as {
   prompt?: string; program?: string; kept?: boolean; types?: string; copy?: string;
-  writer?: string; inputs?: unknown; from?: string; check?: string; runs?: unknown; tries?: unknown;
+  writer?: string; inputs?: unknown; from?: string; check?: string; runs?: unknown; tries?: unknown; traces?: boolean | string;
 };
+const showTraces = given.traces === true || given.traces === "true";
 const { prompt, program, kept, types = programApi(), copy, writer = "write-by-harness" } = given;
 
 if (prompt === undefined) {
@@ -110,7 +111,7 @@ fi`);
   async function ran(text: string, name: string): Promise<Came[]> {
     const came: Came[] = [];
     for (const [n, input] of inputs.entries()) {
-      const one: Came = { input, of: runs, good: 0, notDone: [], cost: 0, tokens: 0, calls: 0, scores: [], notes: [] };
+      const one: Came = { input, of: runs, good: 0, notDone: [], cost: 0, tokens: 0, calls: 0, scores: [], notes: [], traces: [] };
       for (let run = 0; run < runs; run++) {
         const project = `${name}/project-${n}-${run}`;
         const made = await tools.shell(`mkdir -p ${quoted(project)} && cp -R ${quoted(where)}/. ${quoted(project)}`, { timeout: 600_000 });
@@ -135,6 +136,10 @@ fi`);
         if (said?.ok) one.good++;
         if (said?.score !== undefined) one.scores.push(said.score);
         if (said?.notes !== undefined && !one.notes.includes(said.notes)) one.notes.push(said.notes);
+        if (showTraces && one.traces.length < 3) {
+          const digest = await summarizeJournal(dir).catch(() => null);
+          if (digest) one.traces.push(formatRunDigest(digest));
+        }
         // Bound disk use across repeated runs. The outer finally also covers failures.
         const cleanup = await tools.shell(`rm -rf ${quoted(project)}${workspaceDir ? " " + quoted(workspaceDir) : ""}`, { timeout: 600_000 });
         if (cleanup.exitCode !== 0) throw new TrialError(`Trial cleanup failed: ${cleanup.stderr.trim()}`);
@@ -203,7 +208,7 @@ done`);
       const more = before === undefined ? undefined : times(came, before);
       told.push([
         `${tried === 1 ? "What you wrote" : `What you wrote then (the ${tried === 2 ? "second" : tried === 3 ? "third" : `${tried}th`})`} — kept at ${join(process.cwd(), at)}:`,
-        ...came.map((one) => `- started with ${startedWith(one.input)}: ${saidOf(one)}.${one.notes.length ? ` What was said of a run of it: ${one.notes.join(" | ")}` : ""}`),
+        ...came.map((one) => `- started with ${startedWith(one.input)}: ${saidOf(one)}.${one.notes.length ? ` What was said of a run of it: ${one.notes.join(" | ")}` : ""}${showTraces && one.traces.length > 0 ? `\n    ${one.traces.join("\n    ")}` : ""}`),
         ...(more === undefined ? [] : [`A run of it used ${more} times what a run of the program it was written from did.`]),
       ].join("\n"));
       const last = tried === tries;
@@ -212,7 +217,7 @@ done`);
       const next = await ask([
         prompt,
         `What you wrote for this was run, to see what comes of it: ${runs} run${runs === 1 ? "" : "s"} of each of ${inputs.length === 1 ? "this" : "these"}${before === undefined ? "" : " — and as many of the program it was written from"}.`,
-        ...(before === undefined ? [] : [["The program it was written from:", ...before.map((one) => `- started with ${startedWith(one.input)}: ${saidOf(one)}.`)].join("\n")]),
+        ...(before === undefined ? [] : [["The program it was written from:", ...before.map((one) => `- started with ${startedWith(one.input)}: ${saidOf(one)}.${showTraces && one.traces.length > 0 ? `\n    ${one.traces.join("\n    ")}` : ""}`)].join("\n")]),
         ...told,
         last
           ? `Now choose: nothing more is written, and nothing is run again. What is handed over is one of the versions that were run, each kept where it is said above` +

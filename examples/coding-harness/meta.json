@@ -12,7 +12,8 @@
       "calls?": "number: max model calls per audit run (default 10)",
       "cost?": "number: max USD cost per audit run",
       "tokens?": "number: max tokens per audit run"
-    }
+    },
+    "auditWhen?": "string: when to run auditWith — \"always\" (default) or \"adaptive\" (enables batch read_many/search, zero-cost Tier-1 coverage & test gate, risk-gated Tier-2 auditing, and tool-batch-aware dynamic reserve)"
   },
   "returns": {
     "summary?": "string: what the model says it did — absent where it never said it was done",

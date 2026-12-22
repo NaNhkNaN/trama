@@ -15,7 +15,7 @@ const runnerCalls = {
   "/project/create": "lasting", "/project/update": "lasting", "/project/version": "lasting",
   "/project/rollback": "lasting", "/project/copy": "lasting", "/project/set": "lasting",
   "/project/replay": "lasting",
-  "/project/history": "read", "/project/mark": "read", "/project/describe": "read",
+  "/project/history": "read", "/project/digest": "read", "/project/mark": "read", "/project/describe": "read",
 } as const satisfies Record<Extract<Endpoint, `/run/${string}` | `/project/${string}`>, "lasting" | "read" | "stop">;
 
 type RunnerCall = keyof typeof runnerCalls;

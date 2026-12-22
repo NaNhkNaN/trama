@@ -13,7 +13,7 @@
     "confirm?": "number: how many times the runs that decide are made again where a version passes (0)",
     "atMost?": "number: how many times what a run of the earliest version uses a run of the new version may use, at the most (no limit without it) — of the earliest version of which runs of these inputs are on record",
     "atMostOf?": "number: the version that price is of, by its number, where it is to be another than the earliest",
-    "tell?": "string: which runs the writer is told of — wanting, or all",
+    "tell?": "string: which runs the writer is told of — wanting, all, traces (wanting + white-box journal digests & quarantined heldBack), or all+traces",
     "write?": "string: the project that writes the update, by its name (see examples/write-by-harness) — else whoever the configuration names, or the writer that comes with trama (program-writer)"
   },
   "returns": {

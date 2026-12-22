@@ -12,7 +12,8 @@ import { RUNTIME_TYPES, runProgram as runHere, replayProgram as replayHere, repl
 import { createWorkspace as workspaceHere, ensureWorkspaceDir } from "./workspace.js";
 import { parentBridge, remoteWorkspace, withOptions } from "./bridge-client.js";
 import { guardPath } from "./path-guard.js";
-import { printJournals, whoChecked } from "./journal-view.js";
+import { printJournals, summarizeJournalIn, whoChecked } from "./journal-view.js";
+import type { RunDigest } from "./journal-view.js";
 import type { ProjectCopied, ProjectHistory, RolledBack, VersionMade } from "./runner-types.js";
 import { readHistory as historyHere, textIsOf } from "./history.js";
 import { describeProject as describeHere, describeProjects as describeAllHere } from "./contract.js";
@@ -28,7 +29,8 @@ export type { HistoryRun, HistoryVersion, ProjectCopied, ProjectHistory, RolledB
 export type { ProjectDescription } from "./contract.js";
 export type { Budget, Check, ProgramResult, RunOptions, ReplayOptions, ReplayResult, ReplayAllResult } from "./runner-types.js";
 export { failureOf, saidOfCheck } from "./runner.js";
-export { requestsWhole } from "./journal-view.js";
+export { formatRunDigest, requestsWhole, summarizeJournalRecords } from "./journal-view.js";
+export type { ChildRunDigest, RunDigest, RunOutcomeKind } from "./journal-view.js";
 export type { Workspace, ObserveResult } from "./types.js";
 
 // --- Running a project, making one, and reaching a workspace ---
@@ -168,6 +170,16 @@ export async function showReplay(name: string, options: { run?: string; all?: bo
  */
 export async function readHistory(projectDir: string, options: { runs?: number } = {}): Promise<ProjectHistory> {
   return dispatch("/project/history", () => historyHere(projectDir, options),
+    () => ({ body: withOptions({ projectDir: resolve(projectDir) }, options) }));
+}
+
+/**
+ * Structured white-box execution digest of a project's recorded run journal
+ * (latest run, or `options.run`): turns, tool-calls-per-turn, tool/error counts,
+ * read/edited workspace files, model usage, child sub-runs, and outcome classification.
+ */
+export async function summarizeJournal(projectDir: string, options: { run?: string } = {}): Promise<RunDigest | null> {
+  return dispatch("/project/digest", () => summarizeJournalIn(projectDir, options),
     () => ({ body: withOptions({ projectDir: resolve(projectDir) }, options) }));
 }
 

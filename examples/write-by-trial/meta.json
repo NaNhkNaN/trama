@@ -11,7 +11,8 @@
     "from?": "string: what a run works on, where that is not the project itself — a directory, copied afresh for every run and handed to it as its workspace; {name} in it stands for the input's argument of that name",
     "check?": "string: the project that judges a run, by its name",
     "runs?": "number: how many runs of each input (1)",
-    "tries?": "number: how many versions are run, the writer asked again after each — after the last, to choose among them (1)"
+    "tries?": "number: how many versions are run, the writer asked again after each — after the last, to choose among them (1)",
+    "traces?": "boolean: whether to include structured white-box execution digests from each trial run's journal (false)"
   },
   "returns": {
     "program?": "string: the whole of the program — a version that was run, as it was run",

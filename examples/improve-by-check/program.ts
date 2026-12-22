@@ -15,12 +15,12 @@
 
 import { join } from "node:path";
 import { ctx, tools } from "@trama-dev/runtime";
-import { inputMarkOf, readHistory, resolveProject, rollbackProject, runProgram, updateProject } from "@trama-dev/runtime/runner";
+import { formatRunDigest, inputMarkOf, readHistory, resolveProject, rollbackProject, runProgram, summarizeJournal, updateProject } from "@trama-dev/runtime/runner";
 import type { HistoryRun, HistoryVersion, ProjectHistory } from "@trama-dev/runtime/runner";
 
 type Input = Record<string, unknown>;
 /** What a judge said of one run. (A score that was not given is none: 0.) */
-interface Verdict { ok: boolean; score: number; notes?: string }
+interface Verdict { ok: boolean; score: number; notes?: string; trace?: string; used?: { cost: number; tokens: number; calls: number } }
 /** What it said of some runs, together: how many were found good, of how many, and their mean score. */
 interface Tally { ok: number; of: number; score: number }
 
@@ -101,7 +101,11 @@ if (!(margin >= 0) || !Number.isFinite(margin)) await ctx.fail('"margin" is by h
 if (!Number.isInteger(confirm) || confirm < 0) await ctx.fail('"confirm" is how many times the runs that decide are made again: 0 or more.');
 if (atMost !== undefined && !(atMost > 0 && Number.isFinite(atMost))) await ctx.fail('"atMost" is how many times what a run of the earliest version uses a run of the new version may use: more than 0.');
 if (atMostOf !== undefined && !(Number.isInteger(atMostOf) && atMostOf >= 1)) await ctx.fail('"atMostOf" is the version a price is of, by its number: 1 or more.');
-if (tell !== "wanting" && tell !== "all") await ctx.fail('"tell" is which runs the writer is told of: wanting, or all.');
+if (tell !== "wanting" && tell !== "all" && tell !== "traces" && tell !== "all+traces") {
+  await ctx.fail('"tell" is which runs the writer is told of: wanting, all, traces, or all+traces.');
+}
+const withTraces = tell === "traces" || tell === "all+traces";
+const tellGood = tell === "all" || tell === "all+traces";
 
 /** A project of the user's, by its name — or the round's end, in words: a name that is no project's is no fault of this program, to be fixed. */
 const named = async (what: string, name: string): Promise<string> => {
@@ -142,7 +146,11 @@ let remade = 0;
  * It keeps no list of what it tried, nor of what it decided: which versions were written from the program, and what
  * the runs of each came to, is on the project's record — see `writtenBefore`.
  */
-const kept = ctx.state as { notes?: Record<string, Record<string, string[]>>; said?: Record<string, Record<string, string>> };
+const kept = ctx.state as {
+  notes?: Record<string, Record<string, string[]>>;
+  said?: Record<string, Record<string, string>>;
+  heldBack?: Record<string, Record<string, Record<string, Verdict[]>>>;
+};
 kept.notes ??= {};
 kept.said ??= {};
 /** What a run of the version this round wrote said as it failed twice, where it did and may be told. */
@@ -279,25 +287,81 @@ function baselineAt(start: ProjectHistory, end: ProjectHistory): HistoryVersion 
  * program. Where that fails too: of the program as it is, it is a run found wanting, and what it said as it failed
  * is what there is to mend; of a version that is being tried, nothing is decided — RunFailed.
  */
+async function judgeIdentityKey(): Promise<string | undefined> {
+  const judging = await readHistory(judge, { runs: 0 });
+  const program = judging.versions.find((version) => version.version === judging.current)?.sha256;
+  const own = await inputMarkOf(judge).catch(() => undefined);
+  return program !== undefined && own !== undefined ? `${judge}:${program}:${own}` : undefined;
+}
+
 async function verdicts(history: ProjectHistory, tried?: number, again = 0): Promise<Verdict[][]> {
   const thisJudges = await theJudgeNow();
+  // Ensure baseline unversioned program is recorded once before quarantining heldBack copies when inputs is empty.
+  if (withTraces && tried === undefined && history.current === undefined && inputs.length === 0) {
+    // Let the first run record the baseline head if no shown inputs exist; otherwise shown inputs record it first.
+  }
   // The versions that are the program as it is now — or the version that is tried: the one it is, and any before it with the same text.
   const of = tried ?? history.current;
   const text = identity(history.versions.find((version) => version.version === of));
   const same = new Set(history.versions.filter((version) => text !== undefined && identity(version) === text).map((version) => version.version));
-  const each: Verdict[][] = [], heard: Array<[string, string]> = [];
+  const each: Verdict[][] = [], heard: Array<[string, string]> = [], heldHeard: Array<[string, Verdict]> = [];
+  let jKey = await judgeIdentityKey();
   for (const [n, input] of all.entries()) {
     if (again > 0 && !decides(n)) { each.push([]); continue; }
+    const isHeldBack = n >= inputs.length;
+    const quarantine = withTraces && isHeldBack && (of !== undefined || inputs.length > 0);
+    const liveHistory = quarantine && text === undefined ? await readHistory(dir, { runs: 0 }) : history;
+    const activeOf = tried ?? liveHistory.current;
+    const activeText = text ?? identity(liveHistory.versions.find((v) => v.version === activeOf));
     const mark = await inputKey(input);
-    const found: Verdict[] = again > 0 || of === undefined ? [] : history.runs
-      .filter((run) => run.version !== undefined && same.has(run.version) && run.ended === undefined && runKey(run) === mark)
-      .flatMap(({ check: said }) => (said && thisJudges(said) && said.ok !== undefined ? [{ ok: said.ok, score: said.score ?? 0, notes: whole(said.notes, text, mark) }] : []))
-      .slice(-runs);
+    const cachedHeld = quarantine && again === 0 && jKey !== undefined && activeText !== undefined
+      ? (kept.heldBack?.[jKey]?.[activeText]?.[mark] ?? []).slice(-runs)
+      : [];
+    const found: Verdict[] = quarantine ? [...cachedHeld] : again > 0 || of === undefined ? [] : await Promise.all(
+      history.runs
+        .filter((run) => run.version !== undefined && same.has(run.version) && run.ended === undefined && runKey(run) === mark)
+        .flatMap((run) => {
+          const said = run.check;
+          return said && thisJudges(said) && said.ok !== undefined ? [{ run: run.run, ok: said.ok, score: said.score ?? 0, notes: whole(said.notes, text, mark) }] : [];
+        })
+        .slice(-runs)
+        .map(async (item): Promise<Verdict> => {
+          let trace: string | undefined;
+          if (withTraces && !isHeldBack && item.run) {
+            const d = await summarizeJournal(dir, { run: item.run }).catch(() => null);
+            if (d) trace = formatRunDigest(d);
+          }
+          return { ok: item.ok, score: item.score, ...(item.notes !== undefined && { notes: item.notes }), ...(trace !== undefined && { trace }) };
+        }),
+    );
     while (found.length < runs) {
       // (Not fixed where it fails: a fix would be another version, in the middle of what is held against each other.)
-      const work = `work/v${of ?? 0}-${n}-${found.length}${again > 0 ? `-again${again}` : ""}`;
-      const make = async (work: string) => {
+      const work = `work/v${activeOf ?? 0}-${n}-${found.length}${again > 0 ? `-again${again}` : ""}`;
+      const make = async (work: string): Promise<{ ran: Awaited<ReturnType<typeof runProgram>>; trace?: string; used?: { cost: number; tokens: number; calls: number } }> => {
         const workspaceDir = await fresh(input, work);
+        if (quarantine && activeOf !== undefined) {
+          const qProj = `${work}-qproj`;
+          const versionSrc = join(dir, "history", `${String(activeOf).padStart(4, "0")}.ts`);
+          const prep = await tools.shell(
+            `rm -rf ${quoted(qProj)} && mkdir -p ${quoted(qProj)} && cp -R ${quoted(dir)}/. ${quoted(qProj)} && rm -rf ${quoted(join(qProj, "history"))} ${quoted(join(qProj, "logs"))} && if [ -f ${quoted(versionSrc)} ]; then cp ${quoted(versionSrc)} ${quoted(join(qProj, "program.ts"))}; fi`,
+            { timeout: 600_000 },
+          );
+          if (prep.exitCode !== 0) {
+            if (workspaceDir !== undefined) await tools.shell(`rm -rf ${quoted(work)}`, { timeout: 600_000 }).catch(() => {});
+            await tools.shell(`rm -rf ${quoted(qProj)}`, { timeout: 600_000 }).catch(() => {});
+            return ctx.fail(`A quarantined project copy could not be prepared: ${prep.stderr.trim()}`);
+          }
+          const qDir = join(process.cwd(), qProj);
+          const went = await runProgram({
+            projectDir: qDir, args: input, checkWith: judge, maxRepairAttempts: 0, making: false,
+            ...(workspaceDir !== undefined && { workspaceDir, workspaceMark: tasks.get(input)?.mark }),
+          }).then((ran) => ({ ran }), (err: unknown) => ({ err }));
+          const qUsed = (await readHistory(qDir, { runs: 1 }).catch(() => ({ runs: [] }))).runs.at(-1)?.used;
+          if (workspaceDir !== undefined) await tools.shell(`rm -rf ${quoted(work)}`, { timeout: 600_000 }).catch(() => {});
+          await tools.shell(`rm -rf ${quoted(qProj)}`, { timeout: 600_000 }).catch(() => {});
+          if ("err" in went) return ctx.fail(`A run of ${project} could not be begun, started with ${JSON.stringify(input)}: ${(went.err as Error).message}`);
+          return { ran: went.ran, ...(qUsed && { used: qUsed }) };
+        }
         // (A run that is judged is given no way to make projects, or change them: a version under judgment is not to go to itself, whatever is said of it.)
         const went = await runProgram({ projectDir: dir, args: input, checkWith: judge, maxRepairAttempts: 0, making: false, ...(tried !== undefined && { version: tried }), ...(workspaceDir !== undefined && { workspaceDir, workspaceMark: tasks.get(input)?.mark }) })
           .then((ran) => ({ ran }), (err: unknown) => ({ err }));
@@ -307,20 +371,33 @@ async function verdicts(history: ProjectHistory, tried?: number, again = 0): Pro
         // (A run that could not so much as be begun — an input that does not fit what the project says it takes — is
         // no run that failed, and nothing this program got wrong: the round ends, saying so.)
         if ("err" in went) return ctx.fail(`A run of ${project} could not be begun, started with ${JSON.stringify(input)}: ${(went.err as Error).message}`);
-        return went.ran;
+        let trace: string | undefined;
+        if (withTraces && !isHeldBack) {
+          const latestRun = (await readHistory(dir, { runs: 1 }).catch(() => ({ runs: [] }))).runs.at(-1)?.run;
+          const d = await summarizeJournal(dir, latestRun ? { run: latestRun } : {}).catch(() => null);
+          if (d) trace = formatRunDigest(d);
+        }
+        return { ran: went.ran, ...(trace !== undefined && { trace }) };
       };
-      let ran = await make(work);
-      if (ran.status !== "done") {
+      let made = await make(work);
+      if (made.ran.status !== "done") {
         remade++;
-        ran = await make(`${work}-remade`);
+        made = await make(`${work}-remade`);
       }
+      const { ran, trace, used } = made;
       if (ran.status !== "done") {
         const said = `The run ${ran.status}, and ${ran.status} when it was made again: ${(ran.reason ?? "").trim().slice(0, 1000)}`;
         if (tried !== undefined) throw Object.assign(new RunFailed(said), { shown: n < inputs.length, on: input });
-        found.push({ ok: false, score: 0, notes: said });
+        const v: Verdict = { ok: false, score: 0, notes: said, ...(trace !== undefined && { trace }), ...(used && { used }) };
+        found.push(v);
+        if (quarantine) heldHeard.push([mark, { ok: false, score: 0, ...(used && { used }) }]);
       } else if (ran.check?.ok === undefined) throw new NoVerdict(ran.check?.error ?? "the run was not checked.");
-      else found.push({ ok: ran.check.ok, score: ran.check.score ?? 0, notes: ran.check.notes });
-      if (ran.check?.notes !== undefined && n < inputs.length) heard.push([mark, ran.check.notes]);
+      else {
+        const v: Verdict = { ok: ran.check.ok, score: ran.check.score ?? 0, ...(!quarantine && { notes: ran.check.notes }), ...(trace !== undefined && { trace }), ...(used && { used }) };
+        found.push(v);
+        if (quarantine) heldHeard.push([mark, { ok: ran.check.ok, score: ran.check.score ?? 0, ...(used && { used }) }]);
+      }
+      if (!quarantine && ran.check?.notes !== undefined && n < inputs.length) heard.push([mark, ran.check.notes]);
     }
     each.push(found);
   }
@@ -329,6 +406,15 @@ async function verdicts(history: ProjectHistory, tried?: number, again = 0): Pro
   if (heard.length > 0) {
     const under = text ?? (tried === undefined ? identity(baselineAt(history, await readHistory(dir, { runs: 0 }))) : undefined);
     if (under !== undefined) for (const [mark, notes] of heard) ((kept.notes![under] ??= {})[mark] = [...(kept.notes![under][mark] ?? []), notes].slice(-(runs * (1 + confirm))));
+  }
+  if (heldHeard.length > 0) {
+    jKey ??= await judgeIdentityKey();
+    const latestHist = await readHistory(dir, { runs: 0 });
+    const under = text ?? identity(latestHist.versions.find((v) => v.version === (tried ?? latestHist.current)));
+    if (jKey !== undefined && under !== undefined) {
+      const bucket = (((kept.heldBack ??= {})[jKey] ??= {})[under] ??= {});
+      for (const [mark, v] of heldHeard) bucket[mark] = [...(bucket[mark] ?? []), v].slice(-(runs * (1 + confirm)));
+    }
   }
   return each;
 }
@@ -483,8 +569,9 @@ async function round(): Promise<Record<string, unknown>> {
 
   // Ask for an update: with what is wanted, and what was found wanting — of the inputs that may be shown, the latest of
   // each. (And, where it is asked for, what the judge said of the latest that was found good.)
-  const said = (ok: boolean) => inputs.flatMap((input, n) => before[n].filter((verdict) => verdict.ok === ok).slice(-1).map((verdict) => `- started with ${startedWith(input)}: ${verdict.notes ?? (ok ? "found good" : "found not good")}`));
-  const wanting = said(false), good = tell === "all" ? said(true) : [];
+  const said = (ok: boolean) => inputs.flatMap((input, n) => before[n].filter((verdict) => verdict.ok === ok).slice(-1).map((verdict) =>
+    `- started with ${startedWith(input)}: ${verdict.notes ?? (ok ? "found good" : "found not good")}${withTraces && verdict.trace ? `\n    ${verdict.trace}` : ""}`));
+  const wanting = said(false), good = tellGood ? said(true) : [];
   // And of the inputs held back, how many of their runs were found wanting — that, and no more: where they decide, a
   // program may be good on all it is shown and wanting still, and whoever writes is to know there is something to
   // mend. (No more than a writer hears of them anyway: what a version that was tried came to on what decides is told.)
@@ -599,4 +686,5 @@ const standing = identity(now.versions.find((version) => version.version === now
 kept.notes = standing !== undefined && kept.notes[standing] ? { [standing]: kept.notes[standing] } : {};
 const said = { ...(standing !== undefined ? kept.said[standing] : undefined), ...(saidAsItFailed !== undefined && { [saidAsItFailed.version]: saidAsItFailed.said }) };
 kept.said = standing !== undefined && Object.keys(said).length > 0 ? { [standing]: said } : {};
+if (!withTraces) delete kept.heldBack;
 await ctx.done(came);
