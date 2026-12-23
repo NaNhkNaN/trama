@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describeProject, projectsDir, readHistory, runProgram } from "../packages/runtime/dist/index.js";
 import { user } from "./pi-user.mjs";
@@ -707,4 +707,172 @@ test("examples/coding-harness adaptive checkpoint tool and isolated run_program 
   assert.equal(readFileSync(join(ws, "src", "a.js"), "utf-8"), aOrig);
   assert.equal(existsSync(join(ws, "src", "extra_bad.js")), false);
   assert.equal(existsSync(join(ws, "src", "branch_only.js")), false);
+});
+
+test("examples/code-auditor and adaptive examples/coding-harness integrate ctx.usage budget guards, $0 finish npm test, and size-guarded Turn-1 preload", async (t) => {
+  const { execFileSync } = await import("child_process");
+  const { mkdtempSync } = await import("fs");
+  const { tmpdir } = await import("os");
+
+  // 1. Type-check examples/code-auditor against @trama-dev/runtime with types: [] (zero node:* dependencies)
+  const tcDir = mkdtempSync(join(tmpdir(), "trama-auditor-types-"));
+  t.after(() => cleanupTempDir(tcDir));
+  cpSync(join(REPO_ROOT, "examples", "code-auditor"), tcDir, { recursive: true });
+  mkdirSync(join(tcDir, "node_modules", "@trama-dev"), { recursive: true });
+  execFileSync("ln", ["-s", join(REPO_ROOT, "packages", "runtime"), join(tcDir, "node_modules", "@trama-dev", "runtime")]);
+  writeFileSync(join(tcDir, "tsconfig.json"), JSON.stringify({
+    compilerOptions: { noEmit: true, strict: true, target: "es2022", module: "nodenext", moduleResolution: "nodenext", skipLibCheck: true, types: [] },
+    files: ["program.ts"],
+  }));
+  execFileSync(process.execPath, [join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"), "-p", tcDir], { encoding: "utf-8", stdio: "pipe" });
+
+  // 2. End-to-end adaptive coding-harness + code-auditor under tight shared budget={calls:5}:
+  //    - Compact workspace (<=48KB src/) preloads src/calc.js into Turn 1 and runs initial $0 npm test!
+  //    - Turn 1 worker edits src/calc.js (still buggy on negative values, passing visible npm test).
+  //    - Turn 2 worker calls finish WITHOUT running npm test via shell -> coding-harness runs $0 npm test automatically inside finish,
+  //      passes Tier-1 (src/calc.js was preloaded -> seenSrc has it!), and launches code-auditor with reserve={calls:3} (leaving 5-2-3 = 0? wait: budget={calls:6} -> 6-2-3 = 1 call for auditor!).
+  //    - Because auditor sees remaining.calls === 1 via ctx.usage(), auditor immediately restricts tools to [verdict] on its 1st call and returns its finding cleanly!
+  //    - Turn 3 worker fixes src/calc.js cleanly; Turn 4 calls finish -> $0 npm test passes, remaining calls (< reserve) skips re-audit cleanly and settles done!
+  const workerPrompts = [];
+  const auditorToolsSeen = [];
+  let callNum = 0;
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      callNum += 1;
+      const request = JSON.parse(body);
+      const sysText = request.messages[0]?.content ?? "";
+      const isAuditor = /independent clean-context auditor/i.test(sysText);
+      let does;
+      if (isAuditor) {
+        auditorToolsSeen.push((request.tools ?? []).map((tl) => tl.function.name));
+        does = {
+          name: "verdict",
+          args: {
+            approved: false,
+            findings: ["src/calc.js clampPositive: returns -0 on -0 input instead of 0"],
+          },
+        };
+      } else {
+        workerPrompts.push(request.messages[1]?.content ?? "");
+        const wTurn = workerPrompts.length;
+        if (wTurn === 1) {
+          does = {
+            name: "write",
+            args: {
+              path: "src/calc.js",
+              content: "export const clampPositive = (x) => (x < 0 ? 0 : x);\n",
+            },
+          };
+        } else if (wTurn === 2) {
+          does = { name: "finish", args: { summary: "fixed clampPositive" } };
+        } else if (wTurn === 3) {
+          does = {
+            name: "write",
+            args: {
+              path: "src/calc.js",
+              content: "export const clampPositive = (x) => (x <= 0 ? 0 : x);\n",
+            },
+          };
+        } else {
+          does = { name: "finish", args: { summary: "fixed -0 boundary in clampPositive" } };
+        }
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: request.model, choices, ...(usage && { usage }) })}\n\n`);
+      send([{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `tc-${callNum}`, type: "function", function: { name: does.name, arguments: JSON.stringify(does.args ?? {}) } }] }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+      send([], { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [
+          { id: "worker", cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 } },
+          { id: "reviewer", cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } },
+        ],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "worker", maxRepairAttempts: 0 }));
+  const at = (name) => join(it.agentDir, ".trama", "projects", name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("harness"), { recursive: true });
+  cpSync(join(REPO_ROOT, "examples", "code-auditor"), at("code-auditor"), { recursive: true });
+
+  // Verify code-auditor dryRun=true makes 0 LLM calls
+  const { result: dryAudit } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("code-auditor"), timeout: 30_000 }))
+  );
+  assert.deepEqual(dryAudit, { status: "done", result: { approved: true, findings: [], probesRun: 0 } });
+  assert.equal(callNum, 0);
+
+  // Compact workspace (<= 48 KB)
+  const smallWs = makeTempDir("trama-small-ws-");
+  t.after(() => cleanupTempDir(smallWs));
+  mkdirSync(join(smallWs, "src"), { recursive: true });
+  mkdirSync(join(smallWs, "test"), { recursive: true });
+  writeJson(join(smallWs, "package.json"), { name: "small-pkg", type: "module", scripts: { test: "node --test test/basic.test.js" } });
+  writeFileSync(join(smallWs, "src", "calc.js"), "export const clampPositive = (x) => x;\n");
+  writeFileSync(
+    join(smallWs, "test", "basic.test.js"),
+    `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { clampPositive } from "../src/calc.js";\ntest("clamps negative", () => { assert.equal(clampPositive(-5), 0); });\n`
+  );
+
+  const { result: smallRun } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("harness"),
+        workspaceDir: smallWs,
+        budget: { calls: 6 },
+        args: {
+          task: "Fix clampPositive in src/calc.js",
+          auditWhen: "adaptive",
+          auditWith: "code-auditor",
+          auditModel: "fake/reviewer",
+          auditBudget: { calls: 4 },
+        },
+        timeout: 60_000,
+      })
+    )
+  );
+  assert.equal(smallRun.status, "done", smallRun.reason);
+  assert.match(workerPrompts[0], /\[Preloaded src\/ modules \(1 files,/, "compact <=48KB repo should preload src/ into Turn 1");
+  assert.match(workerPrompts[0], /\[Initial `npm test` \(\$0 pre-check\)\]/, "Turn 1 should include $0 initial npm test output");
+  // Auditor had budget={calls:4} BUT parent had 6 - 2 = 4 left with reserve={calls:3} -> remaining.calls === 1 -> forced [verdict] on call 1!
+  assert.deepEqual(auditorToolsSeen, [["verdict"]], "code-auditor must detect remaining.calls === 1 via ctx.usage() and switch immediately to verdict");
+  assert.equal(readFileSync(join(smallWs, "src", "calc.js"), "utf-8"), "export const clampPositive = (x) => (x <= 0 ? 0 : x);\n");
+
+  // Large workspace (> 48 KB src/) must skip full-source preload to protect context & token budget!
+  const largeWs = makeTempDir("trama-large-ws-");
+  t.after(() => cleanupTempDir(largeWs));
+  mkdirSync(join(largeWs, "src"), { recursive: true });
+  writeJson(join(largeWs, "package.json"), { name: "large-pkg", type: "module" });
+  for (let i = 0; i < 6; i++) {
+    writeFileSync(join(largeWs, "src", `mod${i}.js`), `export const m${i} = "${"X".repeat(10_000)}";\n`);
+  }
+  workerPrompts.length = 0;
+  const { result: largeRun } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("harness"),
+        workspaceDir: largeWs,
+        budget: { calls: 2 },
+        args: { task: "Inspect large repo", auditWhen: "adaptive", turns: 2 },
+        timeout: 60_000,
+      })
+    )
+  );
+  assert.equal(largeRun.status, "done", largeRun.reason);
+  assert.match(workerPrompts[0], /\[Large codebase notice: src\/ has 6 modules — full source preload skipped/, ">48KB repo must skip full src/ preload");
+  assert.doesNotMatch(workerPrompts[0], /XXXXX/, ">48KB repo must not dump raw src/ bodies into Turn 1");
 });

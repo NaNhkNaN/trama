@@ -3,6 +3,21 @@
 // what the LLM is shown when it writes or repairs a program, so the doc comments here
 // are part of the prompt. Runner-side types live in runner-types.ts.
 
+/**
+ * Read-only snapshot of what this run may use of a model, what it has used so
+ * far, and the tightest remaining headroom across its own budget and any
+ * parent run's budget or reserve. Uncapped dimensions are omitted from `limit`
+ * and `remaining`.
+ */
+export interface UsageSnapshot {
+  /** This run's own declared budget caps, where set. */
+  limit: { cost?: number; tokens?: number; calls?: number };
+  /** Cumulative model usage counted under this run so far (including child runs it asked for). */
+  used: { calls: number; tokens: number; cost: number };
+  /** Effective remaining headroom before a model call is refused or stopped (accounting for parent budgets and reserves). */
+  remaining: { cost?: number; tokens?: number; calls?: number };
+}
+
 export interface Ctx {
   /** Original user prompt and any arguments */
   input: { prompt: string; args: Record<string, unknown> };
@@ -30,6 +45,14 @@ export interface Ctx {
 
   /** Write a structured log entry */
   log(message: string, data?: Record<string, unknown>): Promise<void>;
+
+  /**
+   * Read what this run has used of a model so far, its own budget caps, and
+   * the effective remaining headroom across its budget chain (including any
+   * parent budget and reserve). Recorded on the run's journal so replays see
+   * the same readings.
+   */
+  usage(): Promise<UsageSnapshot>;
 
   /**
    * Signal that a long-running program has finished startup and is now serving.

@@ -1,0 +1,23 @@
+{
+  "description": "An independent clean-context codebase auditor: inspects changed and unchanged modules against architectural invariants, runs read-only adversarial probes with automatic workspace restoration, and returns { approved, findings, probesRun }.",
+  "parameters": {
+    "focus?": "string: summary of changes and modules to audit",
+    "model?": "string: model override (provider/model) — omit to use the project's own model",
+    "maxChars?": "number: maximum characters of src/ modules preloaded up front (64000; set 0 on very large repos to inspect selectively)",
+    "dryRun?": "boolean: fast validation mode that returns an immediate empty approval without asking a model"
+  },
+  "returns": {
+    "approved": "boolean: true when every cross-module invariant and adversarial probe passes",
+    "findings": [
+      "string"
+    ],
+    "probesRun": "number"
+  },
+  "input": {
+    "prompt": "Audit the workspace changes for cross-module contract and boundary defects.",
+    "args": {
+      "dryRun": true
+    }
+  },
+  "createdAt": "2026-12-23T00:00:00.000Z"
+}

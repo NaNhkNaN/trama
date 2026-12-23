@@ -22,7 +22,7 @@ import { createToolAsks, imagesOf, toolsOf } from "./own-tools.js";
 import { REQUEST_FIELDS, requestOf } from "./model-request.js";
 import { describeJson, isJsonObject } from "./serializable.js";
 import { checkedEnv, variableName } from "./child-process.js";
-import { checkedBudget, type Budget } from "./budget.js";
+import { checkedBudget, type Budget, type BudgetStatus } from "./budget.js";
 import { checkedProjectsDir, checkedRepairAttempts, checkedRunModel, checkedTimeout } from "./project.js";
 import { messageOf } from "./errors.js";
 
@@ -248,6 +248,8 @@ export interface IpcBackends {
   run(request: RunRequest, stop: AbortSignal, seq: number): Promise<ProgramResult>;
   /** Make a project, or change one, on the program's behalf — until it is done or `stop` says to stop. */
   make(request: MakeRequest, stop: AbortSignal, seq: number): Promise<RolledBack | VersionMade | ProjectCopied | void>;
+  /** Read-only snapshot of this run's budget caps, cumulative usage, and effective remaining headroom. */
+  usage(): BudgetStatus;
   /** A project's history as it is on file: all of it, or the latest so many of its runs. */
   history(projectDir: string, runs?: number): ProjectHistory;
   /** Structured white-box execution digest of a project's recorded run (latest or named). */
@@ -281,7 +283,7 @@ function isAuthorized(header: string | undefined, token: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, replay, history, digest, mark, describe }: IpcBackends) {
+function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, replay, usage, history, digest, mark, describe }: IpcBackends) {
   /** What the program has asked for that lasts — a run, a project made — and has not ended, by the id it gave each. */
   const runsAskedFor = new Map<string, AbortController>();
   /** Ids the program asked to stop before what bears them was seen here: such a thing starts stopped. */
@@ -401,6 +403,7 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     ),
 
     "/ctx/log": route({ message: "string", data: "optional any" }, b => ctx.log(b.message, b.data)),
+    "/ctx/usage": route({}, () => usage()),
     "/ctx/ready": route({ data: "optional object" }, b => ctx.ready(b.data)),
     // The state is the program's: each call that persists it hands over its current copy.
     "/ctx/checkpoint": route({ state: "object" }, b => ctx.checkpoint(b.state)),

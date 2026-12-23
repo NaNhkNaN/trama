@@ -4,7 +4,7 @@ import { existsSync as isThere, readdirSync, readFileSync } from "fs";
 import { basename, join } from "path";
 import { llm } from "./fake-llm.mjs";
 import { checkedBudget, createMeter } from "../packages/runtime/dist/budget.js";
-import { runProgram, validateProgram } from "../packages/runtime/dist/runner.js";
+import { replayProgram, runProgram, validateProgram } from "../packages/runtime/dist/runner.js";
 import { createBackend } from "../packages/runtime/dist/runner-backend.js";
 import { loadConfig } from "../packages/runtime/dist/project.js";
 import { createProject, updateProject } from "../packages/runtime/dist/index.js";
@@ -843,4 +843,125 @@ test("a run in which a call was stopped for the budget has that on record, thoug
   assert.deepEqual(result.result.went, ["trama runtime error: Error: The budget is spent: $1.5000 used of $1."]);
   assert.deepEqual(messages, ["[trama] The budget is spent: $1.5000 used of $1."]);
   assert.deepEqual(journalsOf(projectDir)[0].filter((record) => record.kind === "budget").map((record) => record.spent), ["The budget is spent: $1.5000 used of $1."]);
+});
+
+test("ctx.usage reports own caps, cumulative usage, and tightest remaining headroom across parent budgets and reserves, and replays deterministically", async (t) => {
+  // 1. Multi-level Meter.status() equivalence with Meter.spent() across reserves and uncapped intermediate meters.
+  const grand = createMeter({ calls: 10, tokens: 5000, cost: 5 });
+  const midUncapped = createMeter({}, grand, { calls: 3 });
+  const leaf = createMeter({ calls: 6, tokens: 2000 }, midUncapped, { calls: 2 });
+  assert.deepEqual(leaf.status(), {
+    limit: { calls: 6, tokens: 2000 },
+    used: { calls: 0, tokens: 0, cost: 0 },
+    remaining: { calls: 6, tokens: 2000, cost: 5 },
+  });
+  // After grand uses 4 calls directly (6 left on grand; midUncapped reserves 3 on grand -> 3 left for midUncapped & leaf):
+  grand.count(4, 1, 1000);
+  assert.deepEqual(midUncapped.status().remaining, { calls: 3, tokens: 4000, cost: 4 });
+  assert.deepEqual(leaf.status().remaining, { calls: 3, tokens: 2000, cost: 4 });
+  leaf.count(3, 0.5, 600);
+  assert.equal(leaf.status().remaining.calls, 0);
+  assert.ok(leaf.spent() !== undefined, "remaining.calls === 0 matches spent()");
+
+  // 2. Live run + nested child with reserve + deterministic replayProgram with the model gone.
+  const parentDir = makeTempDir("trama-usage-parent-");
+  const childDir = makeTempDir("trama-usage-child-");
+  t.after(() => { cleanupTempDir(parentDir); cleanupTempDir(childDir); });
+
+  createProjectFixture(childDir, {
+    programSource: `import { ctx, agent } from "@trama-dev/runtime";
+const before = await ctx.usage();
+await agent.instruct("child-q1");
+const mid = await ctx.usage();
+// Branch on live remaining calls so only 1 more call runs if remaining.calls === 1!
+let extra = "skipped";
+if (mid.remaining.calls !== undefined && mid.remaining.calls >= 1) {
+  extra = await agent.instruct("child-q2");
+}
+const after = await ctx.usage();
+await ctx.done({ before, mid, after, extra });
+`,
+  });
+
+  createProjectFixture(parentDir, {
+    programSource: `import { ctx, agent } from "@trama-dev/runtime";
+import { runProgram } from "@trama-dev/runtime/runner";
+const start = await ctx.usage();
+await agent.instruct("parent-q1");
+const afterFirst = await ctx.usage();
+const child = await runProgram({
+  projectDir: ${JSON.stringify(childDir)},
+  maxRepairAttempts: 0,
+  budget: { calls: 5 },
+  reserve: { calls: 2 },
+});
+const end = await ctx.usage();
+await ctx.done({ start, afterFirst, child: child.result, end });
+`,
+  });
+
+  standIn(t, {
+    ask: async (prompt, call) => {
+      call.used(took(250));
+      return `ok:${prompt}`;
+    },
+  });
+
+  // Uncapped run first: limit and remaining are {}, used tracks calls/tokens/cost.
+  const uncappedDir = makeTempDir("trama-usage-free-");
+  t.after(() => cleanupTempDir(uncappedDir));
+  createProjectFixture(uncappedDir, {
+    programSource: `import { ctx, agent } from "@trama-dev/runtime";
+const a = await ctx.usage();
+await agent.instruct("free-q");
+const b = await ctx.usage();
+await ctx.done({ a, b });
+`,
+  });
+  const freeRun = await runProgram({ projectDir: uncappedDir, maxRepairAttempts: 0, timeout: 20_000 });
+  assert.equal(freeRun.status, "done");
+  assert.deepEqual(freeRun.result, {
+    a: { limit: {}, used: { calls: 0, tokens: 0, cost: 0 }, remaining: {} },
+    b: { limit: {}, used: { calls: 1, tokens: 250, cost: 0.25 }, remaining: {} },
+  });
+
+  // Capped parent ({ calls: 5, tokens: 2000 }):
+  // - parent uses 1 call (4 left)
+  // - child gets budget { calls: 5 }, reserve { calls: 2 } -> child sees remaining.calls === 2 (NOT 5!)
+  // - child makes 2 calls, hits remaining.calls === 0
+  // - parent sees used.calls === 3, remaining.calls === 2
+  const capped = await runProgram({
+    projectDir: parentDir,
+    budget: { calls: 5, tokens: 2000 },
+    maxRepairAttempts: 0,
+    timeout: 30_000,
+  });
+  assert.equal(capped.status, "done", capped.reason);
+  assert.deepEqual(capped.result.start, {
+    limit: { calls: 5, tokens: 2000 },
+    used: { calls: 0, tokens: 0, cost: 0 },
+    remaining: { calls: 5, tokens: 2000 },
+  });
+  assert.equal(capped.result.afterFirst.remaining.calls, 4);
+  assert.equal(capped.result.child.before.limit.calls, 5);
+  assert.equal(capped.result.child.before.remaining.calls, 2, "child must see parent headroom minus reserve (4 - 2 = 2)");
+  assert.equal(capped.result.child.mid.remaining.calls, 1);
+  assert.equal(capped.result.child.after.remaining.calls, 0);
+  assert.equal(capped.result.child.extra, "ok:child-q2");
+  assert.deepEqual(capped.result.end, {
+    limit: { calls: 5, tokens: 2000 },
+    used: { calls: 3, tokens: 750, cost: 0.75 },
+    remaining: { calls: 2, tokens: 1250 },
+  });
+
+  // Deterministic replay with model failing if called: /ctx/usage answers from the journal record!
+  standIn(t, {
+    ask: async () => { throw new Error("replay must not call the model"); },
+  });
+  const replayedChild = await replayProgram({ projectDir: childDir });
+  assert.equal(replayedChild.same, true);
+  assert.deepEqual(replayedChild.result, { status: "done", result: capped.result.child });
+  const replayedParent = await replayProgram({ projectDir: parentDir });
+  assert.equal(replayedParent.same, true);
+  assert.deepEqual(replayedParent.result, capped);
 });

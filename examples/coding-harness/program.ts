@@ -138,6 +138,7 @@ type Tool = Pick<AgentTool, "name" | "description" | "parameters"> & { run(given
 const WHOLE = new Set<string>(ADAPTIVE ? ["read_many"] : []);
 const READ_MANY_FILE_CAP = 8_000;
 const SOURCE_COVERAGE_LIMIT = 40;
+const PRELOAD_SRC_CHAR_CAP = 48_000;
 
 let finished: string | undefined;
 let beforeFinish: ((summary: string) => Promise<string | undefined>) | undefined;
@@ -177,7 +178,7 @@ async function sumsIn(dir?: string): Promise<Map<string, string>> {
 const sums = () => sumsIn();
 const began = await sums();
 const seenSrc = new Set<string>();
-let opSeq = 0, lastEditSeq = 0, lastPassVerifySeq = 0, childCallsUsed = 0;
+let opSeq = 0, lastEditSeq = 0, lastPassVerifySeq = 0, lastTurnTokens = 0;
 const normPath = (p: string) => p.replace(/^\.\//, "").replace(/\/+/g, "/").trim();
 const snapRoot = ADAPTIVE ? (await codebase.shell("mktemp -d /tmp/trama-ckpt.XXXXXX")).stdout.trim() : undefined;
 const snapSums = new Map<string, Map<string, string>>();
@@ -450,10 +451,6 @@ async function programsAsTools(): Promise<Tool[]> {
             reserve: dynamicReserve(),
             ...said({ args, version, model, budget, checkWith: check, workspaceDir: targetWhere, timeout: seconds === undefined ? undefined : seconds * 1000 }),
           });
-          const subDig = await runner.summarizeJournal(dir).catch(() => undefined);
-          if (subDig?.models) {
-            for (const m of Object.values(subDig.models)) childCallsUsed += m.calls;
-          }
           if (useBranch && targetWhere !== undefined && beforeBranch) {
             const afterBranch = await sumsIn(targetWhere);
             const bChanged = [...afterBranch].filter(([p, s]) => beforeBranch!.has(p) && beforeBranch!.get(p) !== s).map(([p]) => p).sort();
@@ -517,14 +514,16 @@ if (PROGRAMS) mine.splice(mine.length - 1, 0, ...(await programsAsTools()));
 const srcFiles = [...began.keys()].filter((p) => /^src\/.*\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/.test(p)).sort();
 const srcMarks = new Map<string, string[]>();
 const srcNeighbors = new Map<string, Set<string>>();
+const compactSrcContents = new Map<string, string>();
+let totalCompactSrcChars = 0;
 
 if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT) {
   const lineOwners = new Map<string, string | null>();
-  const contents = new Map<string, string>();
   for (const path of srcFiles) {
     try {
       const text = await codebase.read(path);
-      contents.set(path, text);
+      compactSrcContents.set(path, text);
+      totalCompactSrcChars += text.length;
       for (const raw of text.split("\n")) {
         const line = raw.trim();
         if (line.length < 22 || line.startsWith("//") || line.startsWith("*") || line.startsWith("import ")) continue;
@@ -546,7 +545,7 @@ if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT)
     }
     return undefined;
   };
-  for (const [path, text] of contents) {
+  for (const [path, text] of compactSrcContents) {
     const uniq: string[] = [];
     for (const raw of text.split("\n")) {
       const line = raw.trim();
@@ -596,6 +595,30 @@ function observeToolForAdaptive(call: ToolCallPart, output: string, failed: bool
 
 const TEMP_SCRATCH = /(^|\/)(tmp|temp|debug|scratch|probe)[-_a-z0-9]*\.(m?js|cjs|ts|log|txt)$|\.(bak|tmp|orig)$/i;
 
+async function readRealNpmTestScript(): Promise<string | undefined> {
+  try {
+    const pkg = JSON.parse(await codebase.read("package.json")) as { scripts?: { test?: unknown } };
+    const t = typeof pkg?.scripts?.test === "string" ? pkg.scripts.test.trim() : "";
+    return t && !/no test specified/i.test(t) ? t : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function adaptiveHeadroom(): Promise<{ callsLeft: number; tokensLeft?: number; costLeft?: number }> {
+  const u = await ctx.usage();
+  const byTurns = Math.max(0, TURNS - asked);
+  const byCalls = u.remaining.calls ?? Infinity;
+  const byTokens = u.remaining.tokens !== undefined && lastTurnTokens > 0
+    ? Math.max(0, Math.floor(u.remaining.tokens / lastTurnTokens))
+    : Infinity;
+  return {
+    callsLeft: Math.min(byTurns, byCalls, byTokens),
+    tokensLeft: u.remaining.tokens,
+    costLeft: u.remaining.cost,
+  };
+}
+
 if (AUDIT_WITH !== undefined || ADAPTIVE) {
   const runner = AUDIT_WITH !== undefined ? await import("@trama-dev/runtime/runner") : undefined;
   let auditDir: string | undefined;
@@ -617,11 +640,12 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
     const { changed, made, gone } = await done();
     if (changed.length === 0 && made.length === 0 && gone.length === 0) return undefined;
 
-    // Never reject finish when too few turns remain for the model to act on feedback and call finish again.
+    // Query exact effective budget headroom (own budget + parent budget + reserves) via ctx.usage().
     const reserveNow = dynamicReserve();
-    if (ADAPTIVE && TURNS - asked < reserveNow.calls) return undefined;
+    const headroom = ADAPTIVE ? await adaptiveHeadroom() : undefined;
+    if (ADAPTIVE && headroom !== undefined && headroom.callsLeft < reserveNow.calls) return undefined;
 
-    // Tier-1 ($0.00 pure TypeScript structural & module-coverage pre-check in adaptive mode; never consumes AUDITS):
+    // Tier-1 ($0.00 pure TypeScript structural, test, & module-coverage pre-check in adaptive mode; never consumes AUDITS):
     if (ADAPTIVE && tier1Count < 2) {
       const scratch = made.filter((p) => TEMP_SCRATCH.test(p));
       if (scratch.length > 0) {
@@ -629,8 +653,20 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
         return `Not finished yet (local pre-check): remove temporary/debug file(s) from the workspace before finishing (${scratch.join(", ")}), re-verify tests, and call finish again.`;
       }
       if (lastEditSeq > lastPassVerifySeq) {
-        tier1Count += 1;
-        return `Not finished yet (local pre-check): you modified files since your last passing test/verification command. Run the test suite via shell to verify your latest edits, then call finish again.`;
+        const testScript = await readRealNpmTestScript();
+        if (testScript !== undefined) {
+          const ran = await codebase.shell("npm test", { timeout: 60_000 });
+          if (!ran.timedOut && ran.exitCode === 0) {
+            lastPassVerifySeq = ++opSeq;
+          } else {
+            tier1Count += 1;
+            const detail = shown(ran);
+            return `Not finished yet (local test check — 0 model calls spent): \`npm test\` failed after your latest edits:\n\n${detail.length > 3500 ? `${detail.slice(0, 3500)}\n[… ${detail.length - 3500} chars more]` : detail}\n\nFix the failing behavior and call finish again.`;
+          }
+        } else {
+          tier1Count += 1;
+          return `Not finished yet (local pre-check): you modified files since your last passing test/verification command. Run the test suite via shell to verify your latest edits, then call finish again.`;
+        }
       }
       if (!coverageWarned && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT) {
         const coupled = new Set<string>();
@@ -658,9 +694,9 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
 
     // Clean-Context Audit #1 (rejections === 0) always runs once Tier-1 passes — tainted-context worker self-probes
     // share the worker's own blind spots and cannot replace an independent clean-context audit. For Audit #2
-    // (rejections >= 1), skip when remaining turns are too tight for a second post-audit fix cycle, and reserve
-    // +3 extra closing calls so Audit #2 never starves the parent worker under tight run budgets.
-    if (ADAPTIVE && rejections >= 1 && TURNS - (asked + childCallsUsed) < (reserveNow.calls ?? 3) + 4) return undefined;
+    // (rejections >= 1), skip when effective remaining calls/token-turns (from ctx.usage()) are too tight for a
+    // second post-audit fix cycle, and reserve +3 extra closing calls so Audit #2 never starves the parent worker.
+    if (ADAPTIVE && rejections >= 1 && headroom !== undefined && headroom.callsLeft < (reserveNow.calls ?? 3) + 4) return undefined;
     const auditReserve = ADAPTIVE && rejections >= 1
       ? { ...reserveNow, calls: (reserveNow.calls ?? 3) + 3 }
       : reserveNow;
@@ -678,10 +714,6 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
       reserve: auditReserve,
       args: { focus, dryRun: false },
     });
-    const auditDig = await runner.summarizeJournal(auditDir).catch(() => undefined);
-    if (auditDig?.models) {
-      for (const m of Object.values(auditDig.models)) childCallsUsed += m.calls;
-    }
     if (ran.status !== "done") {
       // Degrade gracefully when the child audit runs out of its isolated budget or time: never deadlock finish.
       return undefined;
@@ -843,7 +875,67 @@ async function shorten(characters: number): Promise<void> {
   if (can >= characters) { await forget(characters); forgotten += 1; } else { await sumUp(); summed += 1; }
 }
 
-const messages: ModelMessage[] = [{ role: "user", content: task }];
+async function buildInitialTurnContent(): Promise<string> {
+  if (!ADAPTIVE || codebase !== workspace || !began.has("package.json")) return task;
+  const sections: string[] = [task];
+  const allPaths = [...began.keys()].sort();
+  if (allPaths.length <= 120) {
+    sections.push(`[Workspace files (${allPaths.length})]\n${allPaths.join("\n")}`);
+  } else {
+    const dirCounts = new Map<string, number>();
+    for (const p of allPaths) {
+      const top = p.includes("/") ? p.split("/").slice(0, 2).join("/") : "(root)";
+      dirCounts.set(top, (dirCounts.get(top) ?? 0) + 1);
+    }
+    const summaryLines = [...dirCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([d, n]) => `  ${d}: ${n} file(s)`);
+    sections.push(`[Workspace overview (${allPaths.length} files, ${srcFiles.length} src/ modules)]\n${summaryLines.join("\n")}`);
+  }
+  for (const docName of ["ARCHITECTURE.md", "README.md"]) {
+    if (began.has(docName)) {
+      try {
+        const docText = await codebase.read(docName);
+        seenSrc.add(docName);
+        sections.push(`[${docName}]\n${cutTo(docText, 4_500)}`);
+        break;
+      } catch { /* unreadable doc */ }
+    }
+  }
+  const testScript = await readRealNpmTestScript();
+  if (testScript !== undefined) {
+    const ran = await codebase.shell("npm test", { timeout: 30_000 });
+    sections.push(`[Initial \`npm test\` ($0 pre-check)]\n${cutTo(shown(ran), 3_500)}`);
+  }
+  const testFiles = allPaths.filter((p) => /^(?:test|tests)\/.*\.(?:test|spec)\.(?:[cm]?js|[cm]?ts)$/.test(p)).slice(0, 3);
+  if (testFiles.length > 0) {
+    const testChunks: string[] = [];
+    let testBytes = 0;
+    for (const tf of testFiles) {
+      try {
+        const text = await codebase.read(tf);
+        if (testBytes + text.length > 12_000) break;
+        seenSrc.add(tf);
+        testChunks.push(`===== ${tf}\n${text}`);
+        testBytes += text.length;
+      } catch { /* skip */ }
+    }
+    if (testChunks.length > 0) sections.push(`[Visible tests]\n${testChunks.join("\n\n")}`);
+  }
+  // Size-guarded src/ preload: ONLY preload full src/ modules when compact (<= 40 files and <= 48,000 chars total).
+  // On large repositories (> 48 KB), skip full-source dump to preserve context and token budgets.
+  if (compactSrcContents.size > 0 && compactSrcContents.size === srcFiles.length && totalCompactSrcChars <= PRELOAD_SRC_CHAR_CAP) {
+    const chunks: string[] = [];
+    for (const [p, text] of compactSrcContents) {
+      seenSrc.add(p);
+      chunks.push(`===== ${p}\n${text}`);
+    }
+    sections.push(`[Preloaded src/ modules (${compactSrcContents.size} files, ${totalCompactSrcChars} chars)]\n${chunks.join("\n\n")}`);
+  } else if (srcFiles.length > 0) {
+    sections.push(`[Large codebase notice: src/ has ${srcFiles.length} modules — full source preload skipped to preserve context and token budget. Use \`search\` and batched \`read_many\` (or helper programs) to inspect only the relevant call-graph slice and interacting modules.]`);
+  }
+  return sections.join("\n\n");
+}
+
+const messages: ModelMessage[] = [{ role: "user", content: await buildInitialTurnContent() }];
 // (`FIXED`: how many characters every request has beside its conversation — what the model is told to be, and its
 // tools; `sent`: how many a request was in all when the model was last asked; `perToken`: how many of them a token
 // of the model's came to then — four, until it has said.)
@@ -951,6 +1043,7 @@ while (finished === undefined) {
     continue;
   }
   failures = 0;
+  lastTurnTokens = reply.usage.input + reply.usage.output + reply.usage.cacheRead + reply.usage.cacheWrite;
   messages.push(reply);
 
   const calls = reply.content.filter((part): part is ToolCallPart => part.type === "toolCall");
@@ -968,12 +1061,15 @@ while (finished === undefined) {
       : await use(call);
     messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: said, isError: failed });
   }
-  const turnsLeft = Math.min(TURNS - asked, Math.max(0, TURNS - (asked + childCallsUsed)));
-  if (ADAPTIVE && finished === undefined && turnsLeft >= 0 && turnsLeft <= 4) {
-    const last = messages.at(-1);
-    const childNote = childCallsUsed > 0 ? ` (${childCallsUsed} child subprogram call${childCallsUsed === 1 ? "" : "s"} also consumed from shared budget)` : "";
-    const notice = `\n\n[Harness notice: ${Math.max(1, turnsLeft)} turn${Math.max(1, turnsLeft) === 1 ? "" : "s"} remaining of ${TURNS}${childNote}. Wrap up edits, run one final test check if needed, and call finish now.]`;
-    if (last && last.role === "toolResult" && typeof last.content === "string") last.content += notice;
+  if (ADAPTIVE && finished === undefined) {
+    const headroom = await adaptiveHeadroom();
+    if (headroom.callsLeft >= 0 && headroom.callsLeft <= 4) {
+      const last = messages.at(-1);
+      const tokenNote = headroom.tokensLeft !== undefined ? `, ${headroom.tokensLeft} tokens remaining` : "";
+      const costNote = headroom.costLeft !== undefined ? `, $${headroom.costLeft.toFixed(4)} remaining` : "";
+      const notice = `\n\n[Harness notice: ~${Math.max(1, headroom.callsLeft)} effective turn${Math.max(1, headroom.callsLeft) === 1 ? "" : "s"} remaining across run & budget caps${tokenNote}${costNote}. Wrap up edits and call finish now (${AUDIT_WITH ? `${AUDIT_WITH} and ` : ""}test verification run automatically on finish).]`;
+      if (last && last.role === "toolResult" && typeof last.content === "string") last.content += notice;
+    }
   }
   // The conversation has grown long: before the next request it is made shorter — by as much as brings what was
   // read back to ROOM of what it may be, going by the tokens that so many characters came to.

@@ -8,7 +8,7 @@ import type { Beyond, Line, ProgramResult, ReplayAllResult, ReplayResult } from 
 import { describeProject, describeProjects, type Held } from "./contract.js";
 import type { Replay } from "./replay.js";
 import { onAbort, rejectOnAbort } from "./abort.js";
-import type { Meter } from "./budget.js";
+import { uncappedStatus, type Meter } from "./budget.js";
 import { LATEST_LOG_PATH, createContext } from "./context.js";
 import { createAgent } from "./agent.js";
 import { createTools } from "./tools.js";
@@ -362,7 +362,8 @@ export async function runAttempt(
       const { signal, ...asked } = itsOwn(seq, stop);
       return notOverBefore(runProgram({ ...request, env, signal }, { depth: options.depth + 1, ...asked, beyond: options.beyond, line: options.line }, options.making).finally(release));
     }),
-    // What is read of a project's history is read here — in a validation too: it changes nothing.
+    // What is read of this run's budget usage or a project's history is read here — in a validation too: it changes nothing.
+    usage: () => (options.meter ? options.meter.status() : uncappedStatus()),
     history: (dir, runs) => inScope(() => readHistory(dir, runs === undefined ? {} : { runs })),
     digest: (dir, run) => inScope(() => summarizeJournalIn(dir, run === undefined ? {} : { run })),
     mark: (dir, args) => inScope(() => inputMarkOf(dir, args)),

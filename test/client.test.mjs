@@ -153,7 +153,7 @@ test("the types of the program-facing API can be imported from where the API is"
   const exported = /export type \{([^}]*)\}/.exec(declarations)?.[1].split(",").map(name => name.trim()).sort();
   assert.deepEqual(exported, [
     "Agent", "AgentOptions", "AgentResult", "AgentTool", "Ctx", "ImagePart", "ModelMessage", "ModelReply", "ModelRequest", "ObserveResult", "OutsideAgent",
-    "Schema", "SchemaField", "ShellResult", "TextPart", "Thinking", "ThinkingPart", "ToolCallPart", "Tools", "Workspace",
+    "Schema", "SchemaField", "ShellResult", "TextPart", "Thinking", "ThinkingPart", "ToolCallPart", "Tools", "UsageSnapshot", "Workspace",
   ]);
 });
 

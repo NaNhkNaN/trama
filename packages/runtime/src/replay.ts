@@ -78,7 +78,8 @@ const NOT_WHOLE = "the record does not have it whole: it was too large to keep";
  * asked for is to stop — which is said of a call, and is no call to the
  * world itself. (In a replay no run is in flight to be stopped.)
  */
-export const besideTheRecord = (endpoint: string): boolean => endpoint.startsWith("/ctx/") || endpoint === "/run/stop";
+export const besideTheRecord = (endpoint: string): boolean =>
+  (endpoint.startsWith("/ctx/") && endpoint !== "/ctx/usage") || endpoint === "/run/stop";
 
 /**
  * A value with one directory's path made another's, wherever a text in it

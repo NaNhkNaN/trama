@@ -3,7 +3,7 @@
 // (ipc-server.ts), which does the real work.
 
 import { randomUUID } from "crypto";
-import type { Ctx, Agent, AgentOptions, AgentTool, Thinking, Schema, SchemaField, ShellResult, Tools, OutsideAgent, AgentResult, ObserveResult, Workspace, ModelRequest, ModelReply, ModelMessage, TextPart, ImagePart, ThinkingPart, ToolCallPart } from "./types.js";
+import type { Ctx, UsageSnapshot, Agent, AgentOptions, AgentTool, Thinking, Schema, SchemaField, ShellResult, Tools, OutsideAgent, AgentResult, ObserveResult, Workspace, ModelRequest, ModelReply, ModelMessage, TextPart, ImagePart, ThinkingPart, ToolCallPart } from "./types.js";
 import type { ImageKind, ToolImage } from "./agent-backend.js";
 import type { RequestBody } from "./ipc-protocol.js";
 import type { ToolEvent } from "./own-tools.js";
@@ -11,7 +11,7 @@ import { openBridge, remoteWorkspace, withOptions } from "./bridge-client.js";
 import { messageOf } from "./errors.js";
 import { assertSerializable, toLogData } from "./serializable.js";
 
-export type { Ctx, Agent, AgentOptions, AgentTool, Thinking, Schema, SchemaField, ShellResult, Tools, OutsideAgent, AgentResult, ObserveResult, Workspace, ModelRequest, ModelReply, ModelMessage, TextPart, ImagePart, ThinkingPart, ToolCallPart };
+export type { Ctx, UsageSnapshot, Agent, AgentOptions, AgentTool, Thinking, Schema, SchemaField, ShellResult, Tools, OutsideAgent, AgentResult, ObserveResult, Workspace, ModelRequest, ModelReply, ModelMessage, TextPart, ImagePart, ThinkingPart, ToolCallPart };
 
 const PORT = process.env.TRAMA_PORT;
 if (!PORT) {
@@ -43,6 +43,9 @@ export const ctx: Ctx = {
 
   async log(msg, data) {
     await call("/ctx/log", { message: msg, data: toLogData(data) });
+  },
+  async usage() {
+    return await call("/ctx/usage", {});
   },
   async ready(data) {
     await call("/ctx/ready", { data: toLogData(data) as Record<string, unknown> | undefined });

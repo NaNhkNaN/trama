@@ -118,6 +118,33 @@ export interface UsageCount {
   cost: number;
 }
 
+/** Read-only snapshot of a meter's own caps, cumulative usage, and effective remaining headroom across ancestors and reserves. */
+export interface BudgetStatus {
+  limit: Budget;
+  used: UsageCount;
+  remaining: Budget;
+}
+
+/** Default status for a run that has no meter attached. */
+export const uncappedStatus = (): BudgetStatus => ({
+  limit: {},
+  used: { calls: 0, tokens: 0, cost: 0 },
+  remaining: {},
+});
+
+const minCap = (a: number | undefined, b: number | undefined): number | undefined =>
+  a !== undefined && b !== undefined ? Math.min(a, b) : a ?? b;
+
+function intersectRemaining(first: Budget, second?: Budget): Budget {
+  if (!second) return first;
+  const out: Budget = {};
+  for (const cap of CAPS) {
+    const v = minCap(first[cap], second[cap]);
+    if (v !== undefined) out[cap] = v;
+  }
+  return out;
+}
+
 /** What a meter has added since an earlier reading (`before`). */
 export function usageSince(meter: Meter, before: UsageCount): UsageCount {
   const now = meter.counted();
@@ -137,6 +164,10 @@ export interface Meter {
    * under way; otherwise `calls` as well).
    */
   reserved(reserve: Budget, onGoing?: boolean): string | undefined;
+  /** Effective remaining headroom on this meter and its ancestors after holding back `hold` (internal helper for child reserves). */
+  roomUnder(hold?: Budget): Budget;
+  /** Read-only snapshot of own caps, cumulative usage, and effective remaining headroom across ancestors and reserves. */
+  status(): BudgetStatus;
   /** Take on a call to a backend. Throws, with why, where nothing more may be asked. */
   admit(): Account;
   /** Why what is under way is to go no further: a cap on what calls use has been reached, here or above. */
@@ -192,6 +223,23 @@ export function createMeter(limit: Budget = {}, above?: Meter, reserve?: Budget)
   const said = (why: string | undefined, inherited: string | undefined): string | undefined =>
     why !== undefined ? `The budget is spent: ${why}.`
       : inherited?.replace(/^The budget is/, "The budget of a run this one is part of is");
+  const ownRoom = (hold?: Budget): Budget => {
+    const out: Budget = {};
+    if (limit.cost !== undefined) {
+      const held = hold?.cost && hold.cost > 0 ? hold.cost : 0;
+      const raw = limit.cost - cost - held;
+      out.cost = raw <= NEAR ? 0 : raw;
+    }
+    if (limit.tokens !== undefined) {
+      const held = hold?.tokens && hold.tokens > 0 ? hold.tokens : 0;
+      out.tokens = Math.max(0, limit.tokens - tokens - held);
+    }
+    if (limit.calls !== undefined) {
+      const held = hold?.calls && hold.calls > 0 ? hold.calls : 0;
+      out.calls = Math.max(0, limit.calls - calls - held);
+    }
+    return out;
+  };
 
   const meter: Meter = {
     limit,
@@ -199,6 +247,18 @@ export function createMeter(limit: Budget = {}, above?: Meter, reserve?: Budget)
     reserved: (hold, onGoing = false) => {
       const own = keptBack(hold, onGoing);
       return own !== undefined ? `The budget of a run this one is part of is spent: ${own}.` : undefined;
+    },
+    roomUnder: (hold) => {
+      let rem = ownRoom(hold);
+      if (above) rem = intersectRemaining(rem, above.status().remaining);
+      if (above && hold) rem = intersectRemaining(rem, above.roomUnder(hold));
+      return rem;
+    },
+    status: () => {
+      let rem = ownRoom();
+      if (above) rem = intersectRemaining(rem, above.status().remaining);
+      if (above && kept) rem = intersectRemaining(rem, above.roomUnder(kept));
+      return { limit: { ...limit }, used: meter.counted(), remaining: rem };
     },
     spent: () => said(used() ?? made(), above?.spent() ?? (kept && above?.reserved(kept, false))),
     reached: () => said(used(), above?.reached() ?? (kept && above?.reserved(kept, true))),

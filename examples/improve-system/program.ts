@@ -349,7 +349,7 @@ if (given.project === undefined && given.check === undefined) {
 
     const formatItems = (items: EvalItem[]): string =>
       items.map((it, i) => {
-        const head = `${i + 1}. input=${JSON.stringify(it.input)} -> ${it.ok ? "GOOD" : "WANTING"} (score=${it.score}, calls=${it.calls}, cost=$${it.cost.toFixed(4)})${it.notes ? `\n   judge: ${it.notes}` : ""}`;
+        const head = `${i + 1}. input=${JSON.stringify(it.input)} -> ${it.ok ? "GOOD" : "WANTING"} (score=${it.score}, calls=${it.calls}, tokens=${it.tokens}, cost=$${it.cost.toFixed(4)})${it.notes ? `\n   judge: ${it.notes}` : ""}`;
         return it.trace ? `${head}\n   ${it.trace}` : head;
       }).join("\n");
 
@@ -379,6 +379,7 @@ if (given.project === undefined && given.check === undefined) {
         `Entry project being evaluated: "${project}" (external contract parameters=${JSON.stringify(origTargetDesc.parameters ?? null)}, returns=${JSON.stringify(origTargetDesc.returns ?? null)} — DO NOT break "${project}"'s external parameters/returns contract, and NEVER set checkWith or validateWith on "${project}").`,
         ...(ask ? [`Goal / architectural focus:\n${ask}`] : []),
         `Current projects in this staged system:\n${formatManifest(candNs)}`,
+        ...(runBudget !== undefined ? [`Per-task evaluation budget cap enforced on every run of "${project}": ${JSON.stringify(runBudget)} (shared across "${project}" and any child subprograms it invokes).`] : []),
         ...(smokeWorkDir !== undefined
           ? [`Disposable public smoke-test workspace: ${JSON.stringify(smokeWorkDir)} (reset automatically after your pass — use it to dry-run any new companion subprograms or "${project}" end-to-end instead of hand-building dummy repositories or searching outside your workspace).`]
           : []),
