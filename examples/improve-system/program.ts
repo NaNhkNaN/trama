@@ -9,7 +9,7 @@
 // diagnostic trial on shown inputs, and promotes atomically to the live
 // `projectsDir()` only if physically quarantined `heldBack` evaluation improves.
 
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -49,6 +49,14 @@ interface TriedNote {
   at: string;
   summary: string;
   shown: Tally;
+  outcome?: string;
+}
+interface LineageNote {
+  gen: number;
+  at: string;
+  summary: string;
+  shownBefore: Tally;
+  shownAfter: Tally;
 }
 
 const given = ctx.input.args as {
@@ -109,9 +117,12 @@ if (given.project === undefined && given.check === undefined) {
   const architectModel = typeof given.architectModel === "string" && given.architectModel.trim() !== "" ? given.architectModel.trim() : undefined;
   const architectBudget = isObj(given.architectBudget) ? (given.architectBudget as Budget) : undefined;
   const budgetCalls = typeof architectBudget?.calls === "number" && Number.isFinite(architectBudget.calls) ? architectBudget.calls : undefined;
+  const auditReserveCalls = isObj(architectArgs.auditBudget) && typeof (architectArgs.auditBudget as Budget).calls === "number" && Number.isFinite((architectArgs.auditBudget as Budget).calls)
+    ? Math.max(0, Math.floor(Number((architectArgs.auditBudget as Budget).calls)))
+    : 0;
   const architectTurns = given.architectTurns !== undefined && given.architectTurns !== ""
     ? Number(given.architectTurns)
-    : budgetCalls !== undefined ? Math.max(45, Math.ceil(budgetCalls) + 20) : 45;
+    : budgetCalls !== undefined ? Math.max(6, Math.floor(budgetCalls - auditReserveCalls)) : 45;
   const atMost = given.atMost === undefined || given.atMost === "" ? undefined : Number(given.atMost);
   const ask = typeof given.ask === "string" && given.ask.trim() !== "" ? given.ask.trim() : undefined;
   const fromTemplate = typeof given.from === "string" && given.from.trim() !== "" ? given.from.trim() : undefined;
@@ -252,6 +263,8 @@ if (given.project === undefined && given.check === undefined) {
               cpSync(templateDir, workDir, { recursive: true });
             }
             const evalProjDir = join(evalNs, project);
+            const evalMeta = JSON.parse(readFileSync(join(evalProjDir, "meta.json"), "utf-8"));
+            const declaresDryRun = isObj(evalMeta.parameters) && ("dryRun" in evalMeta.parameters || "dryRun?" in evalMeta.parameters);
             const res = await runProgram({
               projectDir: evalProjDir,
               projectsDir: evalNs,
@@ -261,7 +274,7 @@ if (given.project === undefined && given.check === undefined) {
               checkWith: judgeDir,
               making: false,
               maxRepairAttempts: 0,
-              args: { ...runArgs, ...inp },
+              args: { ...(declaresDryRun && { dryRun: false }), ...runArgs, ...inp },
             });
             const hist = await readHistory(evalProjDir, { runs: 1 });
             const lastRun = hist.runs.at(-1);
@@ -269,7 +282,23 @@ if (given.project === undefined && given.check === undefined) {
             let trace: string | undefined;
             if (captureTraces) {
               const dig = await summarizeJournal(evalProjDir);
-              if (dig) trace = formatRunDigest(dig);
+              if (dig) {
+                const subLines: string[] = [];
+                const seenChildren = new Set<string>();
+                for (const ch of dig.children) {
+                  if (ch.purpose === "check" || seenChildren.has(ch.project)) continue;
+                  seenChildren.add(ch.project);
+                  const childDir = join(evalNs, ch.project);
+                  if (!existsSync(childDir)) continue;
+                  const cDig = await summarizeJournal(childDir).catch(() => null);
+                  if (cDig) {
+                    subLines.push(
+                      `    subtrace[${ch.project}/${cDig.outcomeKind}]: turns=${cDig.assistantTurns}, tools=${cDig.totalToolCalls}, read=${cDig.filesRead.length}, edited=${cDig.filesWritten.length}, cmds=${cDig.commandsRun.length}`
+                    );
+                  }
+                }
+                trace = [formatRunDigest(dig), ...subLines].join("\n");
+              }
             }
             if (res.status !== "done") {
               items.push({
@@ -333,8 +362,9 @@ if (given.project === undefined && given.check === undefined) {
         why: `All ${shownBase.tally.of} shown training runs already pass and no "ask" goal was given.`,
       });
     } else {
-      const keptState = ctx.state as { tried?: TriedNote[] };
+      const keptState = ctx.state as { tried?: TriedNote[]; lineage?: LineageNote[] };
       const priorTried = Array.isArray(keptState.tried) ? keptState.tried.slice(-4) : [];
+      const priorLineage = Array.isArray(keptState.lineage) ? keptState.lineage.slice(-4) : [];
 
       const smokeWorkDir = smokeSourceDir !== undefined ? join(scratchRoot, "smoke-work") : undefined;
       const refreshSmokeWork = () => {
@@ -352,9 +382,13 @@ if (given.project === undefined && given.check === undefined) {
         ...(smokeWorkDir !== undefined
           ? [`Disposable public smoke-test workspace: ${JSON.stringify(smokeWorkDir)} (reset automatically after your pass — use it to dry-run any new companion subprograms or "${project}" end-to-end instead of hand-building dummy repositories or searching outside your workspace).`]
           : []),
+        `Architect pass budget: at most ${architectTurns} turns${budgetCalls !== undefined ? ` (${budgetCalls} total model calls shared across your turns, any subprogram smoke runs, and any pre-finish audit)` : ""} — prefer dryRun: true or $0 deterministic checks when smoke-testing, place any temporary scratch files in /tmp (or delete them before finishing), and call finish before turns run out.`,
         `Baseline evaluation of "${project}" on shown training tasks (${shownBase.tally.ok}/${shownBase.tally.of} good, mean score ${shownBase.tally.score}):\n${formatItems(shownBase.items)}`,
+        ...(priorLineage.length > 0
+          ? [`Previously promoted generations already active in this staged system (preserve and build upon their gains rather than reverting them):\n${priorLineage.map((g) => `- Gen ${g.gen} [${g.at}]: shown ${g.shownBefore.ok}/${g.shownBefore.of} (${g.shownBefore.score}) -> ${g.shownAfter.ok}/${g.shownAfter.of} (${g.shownAfter.score}) — ${g.summary}`).join("\n")}`]
+          : []),
         ...(priorTried.length > 0
-          ? [`Previously rejected system candidates (do NOT repeat these unsuccessful approaches):\n${priorTried.map((t, idx) => `${idx + 1}. [${t.at}] shown=${t.shown.ok}/${t.shown.of} (score ${t.shown.score}) — ${t.summary}`).join("\n")}`]
+          ? [`Previously rejected system candidates from the current baseline (do NOT repeat these unsuccessful approaches):\n${priorTried.map((t, idx) => `${idx + 1}. [${t.at}] shown=${t.shown.ok}/${t.shown.of} (score ${t.shown.score})${t.outcome ? ` [${t.outcome}]` : ""} — ${t.summary}`).join("\n")}`]
           : []),
         ...(extraDiagnostic ? [extraDiagnostic] : []),
         `What you can evolve in this staged directory:`,
@@ -397,9 +431,74 @@ if (given.project === undefined && given.check === undefined) {
         for (const h of reservedHelpers) rmSync(join(candNs, h), { recursive: true, force: true });
       };
 
+      // Verify candidate system integrity and diff against baseline
+      const validateCandidateTree = async (): Promise<{ valid: boolean; error?: string; created: string[]; updated: string[] }> => {
+        const created: string[] = [];
+        const updated: string[] = [];
+        const entries = readdirSync(candNs).filter((n) => {
+          if (n.startsWith(".") || reservedHelpers.has(n)) return false;
+          try { return lstatSync(join(candNs, n)).isDirectory(); } catch { return false; }
+        });
+        if (!entries.includes(project)) return { valid: false, error: `Entry project "${project}" was removed.`, created, updated };
+
+        for (const name of entries.sort()) {
+          try { validateProjectName(name); } catch (e) { return { valid: false, error: (e as Error).message, created, updated }; }
+          const cdir = join(candNs, name);
+          if (!existsSync(join(cdir, "meta.json")) || !existsSync(join(cdir, "program.ts"))) {
+            return { valid: false, error: `Project "${name}" in staged namespace is missing meta.json or program.ts.`, created, updated };
+          }
+          let desc;
+          try {
+            desc = await withProjectsDir(candNs, () => describeProject(cdir));
+          } catch (e) {
+            return { valid: false, error: `Project "${name}" has invalid meta.json: ${(e as Error).message}`, created, updated };
+          }
+          const cmeta = JSON.parse(readFileSync(join(cdir, "meta.json"), "utf-8"));
+          if (name === project) {
+            if (!isDeepStrictEqual(desc.returns ?? null, origTargetDesc.returns ?? null)) {
+              return { valid: false, error: `Entry project "${project}" changed its declared returns contract.`, created, updated };
+            }
+            const origParams = origTargetDesc.parameters ?? {};
+            const nextParams = desc.parameters ?? {};
+            for (const [k, v] of Object.entries(origParams)) {
+              if (!isDeepStrictEqual(nextParams[k], v)) {
+                return { valid: false, error: `Entry project "${project}" altered or removed existing parameter "${k}".`, created, updated };
+              }
+            }
+            if (cmeta.checkWith !== undefined || cmeta.validateWith !== undefined) {
+              return { valid: false, error: `Entry project "${project}" must not set checkWith or validateWith.`, created, updated };
+            }
+          }
+          const bdir = join(baseNs, name);
+          if (!existsSync(bdir)) {
+            created.push(name);
+          } else {
+            const progChanged = readFileSync(join(cdir, "program.ts"), "utf-8") !== readFileSync(join(bdir, "program.ts"), "utf-8");
+            const bmeta = JSON.parse(readFileSync(join(bdir, "meta.json"), "utf-8"));
+            const metaChanged = !isDeepStrictEqual(
+              { provider: cmeta.provider, model: cmeta.model, budget: cmeta.budget, args: cmeta.input?.args ?? {}, parameters: cmeta.parameters },
+              { provider: bmeta.provider, model: bmeta.model, budget: bmeta.budget, args: bmeta.input?.args ?? {}, parameters: bmeta.parameters },
+            );
+            if (progChanged || metaChanged) updated.push(name);
+          }
+        }
+        return { valid: true, created, updated };
+      };
+
       const pass1 = await runArchitectPass(buildArchitectPrompt());
       removeReserved();
-      if (pass1.status !== "done") {
+      const budgetStopOnPass1 = pass1.status !== "done" && /The budget is spent:|asked \d+ times and did not say it was done/i.test(pass1.reason ?? "");
+      const salvagedTree = budgetStopOnPass1 ? await validateCandidateTree() : undefined;
+      if (pass1.status !== "done" && !(salvagedTree?.valid && salvagedTree.created.length + salvagedTree.updated.length > 0)) {
+        keptState.tried = [
+          ...priorTried,
+          {
+            at: new Date().toISOString().slice(0, 19),
+            summary: `architect pass aborted before valid changes (${briefFailure(pass1.reason ?? pass1.status)})`,
+            shown: shownBase.tally,
+            outcome: budgetStopOnPass1 ? "architect_budget_exhausted" : "architect_pass_failed",
+          },
+        ];
         await ctx.done({
           kept: false,
           before: shownBase.tally,
@@ -407,58 +506,7 @@ if (given.project === undefined && given.check === undefined) {
           why: `Architect pass did not complete: ${pass1.reason ?? pass1.status}`,
         });
       } else {
-        // Verify candidate system integrity and diff against baseline
-        const validateCandidateTree = async (): Promise<{ valid: boolean; error?: string; created: string[]; updated: string[] }> => {
-          const created: string[] = [];
-          const updated: string[] = [];
-          const entries = readdirSync(candNs).filter((n) => !n.startsWith(".") && !reservedHelpers.has(n));
-          if (!entries.includes(project)) return { valid: false, error: `Entry project "${project}" was removed.`, created, updated };
-
-          for (const name of entries.sort()) {
-            try { validateProjectName(name); } catch (e) { return { valid: false, error: (e as Error).message, created, updated }; }
-            const cdir = join(candNs, name);
-            if (!existsSync(join(cdir, "meta.json")) || !existsSync(join(cdir, "program.ts"))) {
-              return { valid: false, error: `Project "${name}" in staged namespace is missing meta.json or program.ts.`, created, updated };
-            }
-            let desc;
-            try {
-              desc = await withProjectsDir(candNs, () => describeProject(cdir));
-            } catch (e) {
-              return { valid: false, error: `Project "${name}" has invalid meta.json: ${(e as Error).message}`, created, updated };
-            }
-            const cmeta = JSON.parse(readFileSync(join(cdir, "meta.json"), "utf-8"));
-            if (name === project) {
-              if (!isDeepStrictEqual(desc.returns ?? null, origTargetDesc.returns ?? null)) {
-                return { valid: false, error: `Entry project "${project}" changed its declared returns contract.`, created, updated };
-              }
-              const origParams = origTargetDesc.parameters ?? {};
-              const nextParams = desc.parameters ?? {};
-              for (const [k, v] of Object.entries(origParams)) {
-                if (!isDeepStrictEqual(nextParams[k], v)) {
-                  return { valid: false, error: `Entry project "${project}" altered or removed existing parameter "${k}".`, created, updated };
-                }
-              }
-              if (cmeta.checkWith !== undefined || cmeta.validateWith !== undefined) {
-                return { valid: false, error: `Entry project "${project}" must not set checkWith or validateWith.`, created, updated };
-              }
-            }
-            const bdir = join(baseNs, name);
-            if (!existsSync(bdir)) {
-              created.push(name);
-            } else {
-              const progChanged = readFileSync(join(cdir, "program.ts"), "utf-8") !== readFileSync(join(bdir, "program.ts"), "utf-8");
-              const bmeta = JSON.parse(readFileSync(join(bdir, "meta.json"), "utf-8"));
-              const metaChanged = !isDeepStrictEqual(
-                { provider: cmeta.provider, model: cmeta.model, budget: cmeta.budget, args: cmeta.input?.args ?? {}, parameters: cmeta.parameters },
-                { provider: bmeta.provider, model: bmeta.model, budget: bmeta.budget, args: bmeta.input?.args ?? {}, parameters: bmeta.parameters },
-              );
-              if (progChanged || metaChanged) updated.push(name);
-            }
-          }
-          return { valid: true, created, updated };
-        };
-
-        let checkTree = await validateCandidateTree();
+        let checkTree = salvagedTree ?? (await validateCandidateTree());
         let shownCand: { items: EvalItem[]; tally: Tally } | undefined;
 
         for (let t = 0; t < trials; t++) {
@@ -477,12 +525,21 @@ if (given.project === undefined && given.check === undefined) {
           for (const h of reservedHelpers) copyCleanProject(join(liveRoot, h), join(candNs, h));
           const retryPass = await runArchitectPass(buildArchitectPrompt(diag));
           removeReserved();
-          if (retryPass.status !== "done") break;
+          if (retryPass.status !== "done" && !/The budget is spent:|asked \d+ times and did not say it was done/i.test(retryPass.reason ?? "")) break;
           checkTree = await validateCandidateTree();
           shownCand = undefined;
         }
 
         if (!checkTree.valid) {
+          keptState.tried = [
+            ...priorTried,
+            {
+              at: new Date().toISOString().slice(0, 19),
+              summary: `invalid staged tree (${checkTree.error ?? "validation error"})`,
+              shown: shownBase.tally,
+              outcome: "validation_failed",
+            },
+          ];
           await ctx.done({
             kept: false,
             before: shownBase.tally,
@@ -504,11 +561,15 @@ if (given.project === undefined && given.check === undefined) {
           const baseAll = [...shownBase.items, ...(heldBack.length > 0 ? holdBase.items : [])];
           const candAll = [...shownCand.items, ...(heldBack.length > 0 ? holdCand.items : [])];
           const meanMetric = (arr: EvalItem[]) => {
-            const c = arr.reduce((s, x) => s + x.cost, 0) / Math.max(1, arr.length);
+            const denom = Math.max(1, arr.length);
+            if (runBudget?.cost !== undefined) return arr.reduce((s, x) => s + x.cost, 0) / denom;
+            if (runBudget?.calls !== undefined) return arr.reduce((s, x) => s + x.calls, 0) / denom;
+            if (runBudget?.tokens !== undefined) return arr.reduce((s, x) => s + x.tokens, 0) / denom;
+            const c = arr.reduce((s, x) => s + x.cost, 0) / denom;
             if (c > 0) return c;
-            const t = arr.reduce((s, x) => s + x.tokens, 0) / Math.max(1, arr.length);
+            const t = arr.reduce((s, x) => s + x.tokens, 0) / denom;
             if (t > 0) return t;
-            return arr.reduce((s, x) => s + x.calls, 0) / Math.max(1, arr.length);
+            return arr.reduce((s, x) => s + x.calls, 0) / denom;
           };
           const baseUse = meanMetric(baseAll);
           const candUse = meanMetric(candAll);
@@ -534,12 +595,18 @@ if (given.project === undefined && given.check === undefined) {
           const changeSummary = `created=[${checkTree.created.join(", ")}], updated=[${checkTree.updated.join(", ")}]`;
 
           if (!betterDeciding || !noShownRegression || overPrice) {
+            const outcomeTag = overPrice
+              ? "exceeded_usage_cap"
+              : !noShownRegression
+                ? "regressed_on_shown"
+                : "did_not_generalize_on_heldBack";
             keptState.tried = [
               ...priorTried,
               {
                 at: new Date().toISOString().slice(0, 19),
                 summary: `${changeSummary}${typeof (pass1.result as any)?.summary === "string" ? ` (${String((pass1.result as any).summary).slice(0, 180)})` : ""}`,
                 shown: shownCand.tally,
+                outcome: outcomeTag,
               },
             ];
             const reason = overPrice
@@ -558,77 +625,201 @@ if (given.project === undefined && given.check === undefined) {
               why: `System stays unchanged (${changeSummary}): ${reason}`,
             });
           } else {
-            // Atomically promote new companion projects first, then updated companions, then entry project!
-            const syncMetaSettings = async (name: string, cmeta: Record<string, any>, bmeta?: Record<string, any>) => {
-              for (const field of ["provider", "model"] as const) {
-                if ((cmeta[field] ?? undefined) !== (bmeta?.[field] ?? undefined)) {
-                  await setForProject(name, field, cmeta[field] === undefined ? undefined : String(cmeta[field]));
-                }
+            // Strict Two-Phase Atomic Multi-Project Promotion (2PC):
+            //   Phase 0: Verify optimistic concurrency on all live projects before mutating anything.
+            //   Phase 1: Create new companions and pre-validate (`addVersion` aside, pre-arming `args.dryRun=true` when
+            //            supported so harness validation never loops on empty prompts) WITHOUT switching live active versions yet.
+            //   Phase 2: Commit `rollbackProject` pointer switches and `meta.json` settings across all updated projects.
+            //   Rollback: If ANY step in Phase 1 or Phase 2 fails, run LIFO undo stack so zero partial residue remains in liveRoot.
+            const liveDirOf = (name: string) => (name === project ? liveTargetDir : liveCompanionDirs.get(name)!);
+            let concurrentDrift: { name: string; expected: number | undefined; cur: number | undefined } | undefined;
+            for (const [trackedName, expectedVer] of baseVersions.entries()) {
+              const curVer = (await readHistory(liveDirOf(trackedName))).current;
+              if (curVer !== expectedVer) {
+                concurrentDrift = { name: trackedName, expected: expectedVer, cur: curVer };
+                break;
               }
-              if (!isDeepStrictEqual(cmeta.budget ?? undefined, bmeta?.budget ?? undefined)) {
-                await setForProject(name, "budget", cmeta.budget === undefined ? undefined : JSON.stringify(cmeta.budget));
-              }
-              const nextArgs = isObj(cmeta.input?.args) ? cmeta.input.args : {};
-              const prevArgs = isObj(bmeta?.input?.args) ? bmeta!.input.args : {};
-              const allKeys = new Set([...Object.keys(prevArgs), ...Object.keys(nextArgs)]);
-              for (const k of allKeys) {
-                if (!isDeepStrictEqual(nextArgs[k], prevArgs[k])) {
-                  const v = nextArgs[k];
-                  const asText = v === undefined ? undefined : typeof v === "string" ? v : JSON.stringify(v);
-                  await setForProject(name, `args.${k}`, asText);
-                }
-              }
-            };
+            }
 
-            for (const cname of checkTree.created) {
-              const cdir = join(candNs, cname);
-              const prog = readFileSync(join(cdir, "program.ts"), "utf-8");
-              const cmeta = JSON.parse(readFileSync(join(cdir, "meta.json"), "utf-8"));
-              await createProject(cname, String(cmeta.description ?? cmeta.input?.prompt ?? `Companion project ${cname}`), {
-                program: prog,
-                ...(typeof cmeta.description === "string" && { description: cmeta.description }),
-                ...(isObj(cmeta.parameters) && { parameters: cmeta.parameters }),
-                ...(cmeta.returns !== undefined && { returns: cmeta.returns }),
-                ...(isObj(cmeta.input?.args) && { args: cmeta.input.args }),
+            if (concurrentDrift !== undefined) {
+              await ctx.done({
+                kept: false,
+                before: holdBase.tally,
+                after: holdCand.tally,
+                shownBefore: shownBase.tally,
+                shownAfter: shownCand.tally,
+                created: checkTree.created,
+                updated: checkTree.updated,
+                why: `Promotion aborted cleanly before mutation: live project "${concurrentDrift.name}" changed concurrently (version ${String(concurrentDrift.expected)} -> ${String(concurrentDrift.cur)}).`,
               });
-              await syncMetaSettings(cname, cmeta);
-            }
+            } else {
+              const syncMetaSettings = async (name: string, cmeta: Record<string, any>, bmeta?: Record<string, any>) => {
+                for (const field of ["provider", "model"] as const) {
+                  if ((cmeta[field] ?? undefined) !== (bmeta?.[field] ?? undefined)) {
+                    await setForProject(name, field, cmeta[field] === undefined ? undefined : String(cmeta[field]));
+                  }
+                }
+                if (!isDeepStrictEqual(cmeta.budget ?? undefined, bmeta?.budget ?? undefined)) {
+                  await setForProject(name, "budget", cmeta.budget === undefined ? undefined : JSON.stringify(cmeta.budget));
+                }
+                const nextArgs = isObj(cmeta.input?.args) ? cmeta.input.args : {};
+                const prevArgs = isObj(bmeta?.input?.args) ? bmeta!.input.args : {};
+                const allKeys = new Set([...Object.keys(prevArgs), ...Object.keys(nextArgs)]);
+                for (const k of allKeys) {
+                  if (!isDeepStrictEqual(nextArgs[k], prevArgs[k])) {
+                    const v = nextArgs[k];
+                    const asText = v === undefined ? undefined : typeof v === "string" ? v : JSON.stringify(v);
+                    await setForProject(name, `args.${k}`, asText);
+                  }
+                }
+              };
 
-            const orderedUpdates = [...checkTree.updated.filter((n) => n !== project), ...(checkTree.updated.includes(project) ? [project] : [])];
-            for (const uname of orderedUpdates) {
-              const cdir = join(candNs, uname);
-              const bdir = join(baseNs, uname);
-              const cprog = readFileSync(join(cdir, "program.ts"), "utf-8");
-              const bprog = readFileSync(join(bdir, "program.ts"), "utf-8");
-              const cmeta = JSON.parse(readFileSync(join(cdir, "meta.json"), "utf-8"));
-              const bmeta = JSON.parse(readFileSync(join(bdir, "meta.json"), "utf-8"));
-              if (cprog !== bprog || !isDeepStrictEqual(cmeta.parameters, bmeta.parameters)) {
-                const expectedCur = baseVersions.get(uname);
-                const { version } = await addVersion(uname, cprog, {
-                  detail: "improve-system promotion",
-                  ...(typeof cmeta.description === "string" && { description: cmeta.description }),
-                  ...(isObj(cmeta.parameters) && { parameters: cmeta.parameters }),
-                  ...(cmeta.returns !== undefined && { returns: cmeta.returns }),
+              const orderedUpdates = [...checkTree.updated.filter((n) => n !== project), ...(checkTree.updated.includes(project) ? [project] : [])];
+              const undoStack: Array<() => Promise<void> | void> = [];
+
+              // Snapshot exact pre-promotion state of every updated live project for deterministic byte-exact rollback
+              for (const uname of orderedUpdates) {
+                const ldir = liveDirOf(uname);
+                const origMetaBytes = readFileSync(join(ldir, "meta.json"));
+                const origProgBytes = readFileSync(join(ldir, "program.ts"));
+                const histDir = join(ldir, "history");
+                const indexPath = join(histDir, "index.jsonl");
+                const origIndexSize = existsSync(indexPath) ? lstatSync(indexPath).size : undefined;
+                const origHistFiles = existsSync(histDir) ? new Set(readdirSync(histDir)) : undefined;
+                undoStack.push(() => {
+                  writeFileSync(join(ldir, "meta.json"), origMetaBytes);
+                  writeFileSync(join(ldir, "program.ts"), origProgBytes);
+                  if (origHistFiles === undefined) {
+                    rmSync(histDir, { recursive: true, force: true });
+                  } else {
+                    for (const f of readdirSync(histDir)) {
+                      if (!origHistFiles.has(f)) rmSync(join(histDir, f), { force: true });
+                    }
+                    if (origIndexSize === undefined) rmSync(indexPath, { force: true });
+                    else if (existsSync(indexPath)) truncateSync(indexPath, origIndexSize);
+                  }
                 });
-                await rollbackProject(uname, version, expectedCur !== undefined ? { ifCurrent: expectedCur } : undefined);
               }
-              await syncMetaSettings(uname, cmeta, bmeta);
-            }
 
-            keptState.tried = [];
-            const promoteNote = strictlyBetterDeciding
-              ? `deciding ${heldBack.length > 0 ? "heldBack" : "shown"} improved from ${holdBase.tally.ok}/${holdBase.tally.of} (${holdBase.tally.score}) to ${holdCand.tally.ok}/${holdCand.tally.of} (${holdCand.tally.score})`
-              : `shown improved from ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}) to ${shownCand.tally.ok}/${shownCand.tally.of} (${shownCand.tally.score}) while heldBack held at ${holdCand.tally.ok}/${holdCand.tally.of} (${holdCand.tally.score}) with >=15% lower usage (${holdCandUse.toFixed(4)} vs ${holdBaseUse.toFixed(4)})`;
-            await ctx.done({
-              kept: true,
-              before: holdBase.tally,
-              after: holdCand.tally,
-              shownBefore: shownBase.tally,
-              shownAfter: shownCand.tally,
-              created: checkTree.created,
-              updated: checkTree.updated,
-              why: `Promoted staged system (${changeSummary}): ${promoteNote}.`,
-            });
+              let promoFailedReason: string | undefined;
+              try {
+                // Phase 1a: Create & validate newly minted companion projects
+                for (const cname of checkTree.created) {
+                  const cdir = join(candNs, cname);
+                  const prog = readFileSync(join(cdir, "program.ts"), "utf-8");
+                  const cmeta = JSON.parse(readFileSync(join(cdir, "meta.json"), "utf-8"));
+                  const cAcceptsDry = isObj(cmeta.parameters) && ("dryRun" in cmeta.parameters || "dryRun?" in cmeta.parameters);
+                  const rawArgs = isObj(cmeta.input?.args) ? cmeta.input.args : undefined;
+                  const createArgs = cAcceptsDry && rawArgs?.dryRun === undefined ? { ...(rawArgs ?? {}), dryRun: true } : rawArgs;
+                  const targetCreatedDir = join(liveRoot, cname);
+                  undoStack.push(() => {
+                    rmSync(targetCreatedDir, { recursive: true, force: true });
+                  });
+                  await createProject(cname, String(cmeta.description ?? cmeta.input?.prompt ?? `Companion project ${cname}`), {
+                    program: prog,
+                    ...(typeof cmeta.description === "string" && { description: cmeta.description }),
+                    ...(isObj(cmeta.parameters) && { parameters: cmeta.parameters }),
+                    ...(cmeta.returns !== undefined && { returns: cmeta.returns }),
+                    ...(createArgs !== undefined && { args: createArgs }),
+                  });
+                  if (cAcceptsDry && rawArgs?.dryRun === undefined) {
+                    await setForProject(cname, "args.dryRun", undefined);
+                  }
+                  await syncMetaSettings(cname, cmeta);
+                }
+
+                // Phase 1b: Pre-validate (`addVersion` aside) ALL updated projects before flipping ANY live version pointer
+                const stagedRollbacks: Array<{
+                  uname: string;
+                  version?: number;
+                  expectedCur: number | undefined;
+                  cmeta: Record<string, any>;
+                  bmeta: Record<string, any>;
+                }> = [];
+
+                for (const uname of orderedUpdates) {
+                  const cdir = join(candNs, uname);
+                  const bdir = join(baseNs, uname);
+                  const cprog = readFileSync(join(cdir, "program.ts"), "utf-8");
+                  const bprog = readFileSync(join(bdir, "program.ts"), "utf-8");
+                  const cmeta = JSON.parse(readFileSync(join(cdir, "meta.json"), "utf-8"));
+                  const bmeta = JSON.parse(readFileSync(join(bdir, "meta.json"), "utf-8"));
+                  const expectedCur = baseVersions.get(uname);
+
+                  if (cprog !== bprog || !isDeepStrictEqual(cmeta.parameters, bmeta.parameters)) {
+                    const baseAcceptsDry = isObj(bmeta.parameters) && ("dryRun" in bmeta.parameters || "dryRun?" in bmeta.parameters);
+                    const candAcceptsDry = isObj(cmeta.parameters) && ("dryRun" in cmeta.parameters || "dryRun?" in cmeta.parameters);
+                    const preArmDryRun = baseAcceptsDry && candAcceptsDry && bmeta.input?.args?.dryRun === undefined;
+                    if (preArmDryRun) await setForProject(uname, "args.dryRun", "true");
+                    try {
+                      const { version } = await addVersion(uname, cprog, {
+                        detail: "improve-system promotion",
+                        ...(typeof cmeta.description === "string" && { description: cmeta.description }),
+                        ...(isObj(cmeta.parameters) && { parameters: cmeta.parameters }),
+                        ...(cmeta.returns !== undefined && { returns: cmeta.returns }),
+                      });
+                      stagedRollbacks.push({ uname, version, expectedCur, cmeta, bmeta });
+                    } finally {
+                      if (preArmDryRun) await setForProject(uname, "args.dryRun", undefined);
+                    }
+                  } else {
+                    stagedRollbacks.push({ uname, expectedCur, cmeta, bmeta });
+                  }
+                }
+
+                // Phase 2: All validations succeeded -> switch active version pointers and apply meta settings
+                for (const item of stagedRollbacks) {
+                  if (item.version !== undefined) {
+                    await rollbackProject(item.uname, item.version, item.expectedCur !== undefined ? { ifCurrent: item.expectedCur } : undefined);
+                  }
+                  await syncMetaSettings(item.uname, item.cmeta, item.bmeta);
+                }
+              } catch (promoErr) {
+                for (const undo of undoStack.reverse()) {
+                  try { await undo(); } catch { /* best-effort rollback */ }
+                }
+                promoFailedReason = briefFailure((promoErr as Error)?.message ?? String(promoErr));
+              }
+
+              if (promoFailedReason !== undefined) {
+                await ctx.done({
+                  kept: false,
+                  before: holdBase.tally,
+                  after: holdCand.tally,
+                  shownBefore: shownBase.tally,
+                  shownAfter: shownCand.tally,
+                  created: checkTree.created,
+                  updated: checkTree.updated,
+                  why: `Promotion failed validation and rolled back all projects cleanly (${changeSummary}): ${promoFailedReason}`,
+                });
+              } else {
+                const nextGen = (priorLineage.at(-1)?.gen ?? 0) + 1;
+                keptState.tried = [];
+                keptState.lineage = [
+                  ...priorLineage,
+                  {
+                    gen: nextGen,
+                    at: new Date().toISOString().slice(0, 19),
+                    summary: `${changeSummary}${typeof (pass1.result as any)?.summary === "string" ? ` (${String((pass1.result as any).summary).slice(0, 160)})` : ""}`,
+                    shownBefore: shownBase.tally,
+                    shownAfter: shownCand.tally,
+                  },
+                ];
+                const promoteNote = strictlyBetterDeciding
+                  ? `deciding ${heldBack.length > 0 ? "heldBack" : "shown"} improved from ${holdBase.tally.ok}/${holdBase.tally.of} (${holdBase.tally.score}) to ${holdCand.tally.ok}/${holdCand.tally.of} (${holdCand.tally.score})`
+                  : `shown improved from ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}) to ${shownCand.tally.ok}/${shownCand.tally.of} (${shownCand.tally.score}) while heldBack held at ${holdCand.tally.ok}/${holdCand.tally.of} (${holdCand.tally.score}) with >=15% lower usage (${holdCandUse.toFixed(4)} vs ${holdBaseUse.toFixed(4)})`;
+                await ctx.done({
+                  kept: true,
+                  before: holdBase.tally,
+                  after: holdCand.tally,
+                  shownBefore: shownBase.tally,
+                  shownAfter: shownCand.tally,
+                  created: checkTree.created,
+                  updated: checkTree.updated,
+                  why: `Promoted staged system (${changeSummary}): ${promoteNote}.`,
+                });
+              }
+            }
           }
         }
       }

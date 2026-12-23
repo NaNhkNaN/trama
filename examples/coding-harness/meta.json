@@ -13,7 +13,8 @@
       "cost?": "number: max USD cost per audit run",
       "tokens?": "number: max tokens per audit run"
     },
-    "auditWhen?": "string: when to run auditWith — \"always\" (default) or \"adaptive\" (enables batch read_many/search, zero-cost Tier-1 coverage & test gate, risk-gated Tier-2 auditing, and tool-batch-aware dynamic reserve)"
+    "auditWhen?": "string: when to run auditWith — \"always\" (default) or \"adaptive\" (enables batch read_many/search, workspace checkpoint rollback, zero-cost Tier-1 coverage & test gate, clean-context auditing, and tool-batch-aware dynamic reserve)",
+    "dryRun?": "boolean: validate arguments and auditWith target without asking a model"
   },
   "returns": {
     "summary?": "string: what the model says it did — absent where it never said it was done",

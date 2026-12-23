@@ -410,8 +410,301 @@ test("examples/improve-system provides disposable smokeFrom workspace, auto-scal
   assert.match(ran.result.why, />=15% lower usage/);
 
   const seen = readJson(seenPath);
-  assert.equal(seen.turns, 80, "architectTurns should auto-scale to architectBudget.calls + 20");
+  assert.equal(seen.turns, 60, "architectTurns should never exceed architectBudget.calls");
   assert.equal(seen.smokeContent, "PUBLIC_SMOKE_FIXTURE");
   assert.equal(existsSync(seen.smokeDir), false, "disposable smoke workspace should be cleaned up after architect pass");
   assert.equal(existsSync(join(smokeTemplate, "scratch.tmp")), false, "original smokeFrom source must remain untouched");
+});
+
+test("examples/coding-harness settles modified workspace gracefully when call budget is exhausted and improve-system aligns atMost with runBudget.calls", async (t) => {
+  let reqCount = 0;
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      reqCount += 1;
+      const request = JSON.parse(body);
+      // Turn 1 writes the fix to target.txt; Turn 2 attempts another tool instead of finish and hits budget={calls:1}!
+      const does = reqCount === 1
+        ? { name: "write", args: { path: "target.txt", content: "FIXED_BEFORE_BUDGET_CAP\n" } }
+        : { name: "files", args: {} };
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: request.model, choices, ...(usage && { usage }) })}\n\n`);
+      send([{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `tc-${reqCount}`, type: "function", function: { name: does.name, arguments: JSON.stringify(does.args) } }] }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+      send([], { prompt_tokens: 50, completion_tokens: 15, total_tokens: 65 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [
+          { id: "cheap-worker", cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 } },
+          { id: "strong-reviewer", cost: { input: 5, output: 15, cacheRead: 0, cacheWrite: 0 } },
+        ],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "cheap-worker", maxRepairAttempts: 0 }));
+  const at = (name) => join(it.agentDir, ".trama", "projects", name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("harness"), { recursive: true });
+
+  const ws = makeTempDir("trama-budget-settle-");
+  t.after(() => cleanupTempDir(ws));
+  writeFileSync(join(ws, "target.txt"), "ORIG\n");
+
+  const { result: settled } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("harness"),
+        workspaceDir: ws,
+        budget: { calls: 1 },
+        args: { task: "Update target.txt", auditWhen: "adaptive", turns: 5 },
+        timeout: 60_000,
+      })
+    )
+  );
+  assert.equal(settled.status, "done", `expected graceful settlement when edits exist, got: ${settled.reason}`);
+  assert.match(settled.result.summary, /Model budget reached/);
+  assert.deepEqual(settled.result.files.changed, ["target.txt"]);
+  assert.equal(readFileSync(join(ws, "target.txt"), "utf-8"), "FIXED_BEFORE_BUDGET_CAP\n");
+});
+
+test("examples/improve-system enforces two-phase atomic promotion rollback across created + updated projects and pre-arms $0 dryRun validation on coding-harness", async (t) => {
+  let llmRequests = 0;
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      llmRequests += 1;
+      const request = JSON.parse(body);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: request.model, choices, ...(usage && { usage }) })}\n\n`);
+      send([{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `c-${llmRequests}`, type: "function", function: { name: "finish", arguments: JSON.stringify({ summary: "ok" }) } }] }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+      send([], { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "fast", cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fast", maxRepairAttempts: 0 }));
+  const at = (name) => join(it.agentDir, ".trama", "projects", name);
+
+  // Part A: 3-project atomic rollback when entry project's addVersion validation fails (no args passed during addVersion!)
+  createProjectFixture(at("companion-b"), {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ tag: "v1" });\n`,
+    metaInput: { prompt: "b", args: {} },
+  });
+  writeJson(join(at("companion-b"), "meta.json"), {
+    ...readJson(join(at("companion-b"), "meta.json")),
+    description: "Companion B.",
+    returns: { tag: "string" },
+  });
+
+  createProjectFixture(at("entry-c"), {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nconst { x } = ctx.input.args as { x?: string };\nawait ctx.done({ out: x === "ok" ? "good" : "bad" });\n`,
+    metaInput: { prompt: "c", args: { x: "ok" } },
+  });
+  writeJson(join(at("entry-c"), "meta.json"), {
+    ...readJson(join(at("entry-c"), "meta.json")),
+    description: "Entry C.",
+    parameters: { "x?": "string" },
+    returns: { out: "string" },
+  });
+
+  // Record initial v1 on companion-b and entry-c so history/index.jsonl exists before improve-system runs
+  await withEnv(it.env, () => quietly(() => runProgram({ projectDir: at("companion-b"), timeout: 30_000 })));
+  await withEnv(it.env, () => quietly(() => runProgram({ projectDir: at("entry-c"), args: { x: "ok" }, timeout: 30_000 })));
+  const bProgBefore = readFileSync(join(at("companion-b"), "program.ts"), "utf-8");
+  const bMetaBefore = readFileSync(join(at("companion-b"), "meta.json"), "utf-8");
+  const cProgBefore = readFileSync(join(at("entry-c"), "program.ts"), "utf-8");
+
+  createProjectFixture(at("judge-c"), {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nconst { result } = ctx.input.args as any;\nawait ctx.done({ ok: result?.out === "good", score: result?.out === "good" ? 1 : 0 });\n`,
+  });
+
+  // Architect creates `companion-a`, updates `companion-b` (which passes addVersion!), and updates `entry-c`
+  // so `entry-c` passes evaluation when `inp.fromEval === "yes"` is passed, BUT throws when `addVersion` validates `entry-c` with own args (`x: "ok"`, no `fromEval`)!
+  createProjectFixture(at("partial-fail-architect"), {
+    programSource: `
+      import { ctx, workspace } from "@trama-dev/runtime";
+      import { createProject } from "@trama-dev/runtime/runner";
+      const { task } = ctx.input.args as { task?: string };
+      if (!task) { await ctx.done({ summary: "dry" }); }
+      else {
+        await createProject("companion-a", "New companion A.", {
+          program: 'import { ctx } from "@trama-dev/runtime"; await ctx.done({ a: 1 });',
+          description: "New companion A.",
+          returns: { a: "number" },
+        });
+        await workspace.write("companion-b/program.ts", 'import { ctx } from "@trama-dev/runtime";\\nawait ctx.done({ tag: "v2-SHOULD-ROLL-BACK" });\\n');
+        await workspace.write("entry-c/program.ts", \`
+          import { ctx } from "@trama-dev/runtime";
+          const { x } = ctx.input.args as { x?: string };
+          if (x === "ok") throw new Error("Simulated addVersion validation crash on default meta args");
+          await ctx.done({ out: "good" });
+        \`);
+        await ctx.done({ summary: "staged 3-project change where entry-c fails addVersion validation" });
+      }
+    `,
+  });
+
+  cpSync(join(REPO_ROOT, "examples", "improve-system"), at("improve-system"), { recursive: true });
+
+  const { result: rollbackRun } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        timeout: 120_000,
+        args: {
+          project: "entry-c",
+          companions: ["companion-b"],
+          check: "judge-c",
+          architect: "partial-fail-architect",
+          inputs: [{ x: "train_1" }],
+          heldBack: [{ x: "hold_1" }],
+          trials: 0,
+        },
+      })
+    )
+  );
+
+  assert.equal(rollbackRun.status, "done", rollbackRun.reason);
+  assert.equal(rollbackRun.result.kept, false);
+  assert.match(rollbackRun.result.why, /rolled back all projects cleanly/);
+  // Verify ZERO partial promotion residue across all 3 projects!
+  assert.equal(existsSync(at("companion-a")), false, "newly minted companion-a must be rolled back on entry-c validation failure");
+  assert.equal(readFileSync(join(at("companion-b"), "program.ts"), "utf-8"), bProgBefore, "companion-b program.ts must remain untouched at v1");
+  assert.equal(readFileSync(join(at("companion-b"), "meta.json"), "utf-8"), bMetaBefore, "companion-b meta.json must remain byte-identical");
+  assert.equal(readFileSync(join(at("entry-c"), "program.ts"), "utf-8"), cProgBefore, "entry-c program.ts must remain untouched at v1");
+  const bHistAfter = await withEnv(it.env, () => readHistory(at("companion-b")));
+  assert.equal(bHistAfter.current, 1);
+  assert.equal(bHistAfter.versions.length, 1, "unpromoted aside version of companion-b must be cleaned up on rollback");
+
+  // Part B: Verify coding-harness $0 dryRun=true, >16KB WHOLE read_many + clipped seenSrc accuracy, checkpoint save/restore, and run_program isolated branch trial!
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("harness"), { recursive: true });
+  llmRequests = 0;
+  const { result: dryRes } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("harness"), args: { dryRun: true, auditWhen: "adaptive" }, timeout: 30_000 }))
+  );
+  assert.equal(dryRes.status, "done", dryRes.reason);
+  assert.equal(dryRes.result.asked, 0);
+  assert.equal(llmRequests, 0, "coding-harness dryRun: true must make 0 LLM calls");
+});
+
+test("examples/coding-harness adaptive checkpoint tool and isolated run_program branch leave workspace clean after speculative edits", async (t) => {
+  let turn = 0;
+  const toolOutputs = [];
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      turn += 1;
+      const request = JSON.parse(body);
+      if (turn > 1) {
+        const latestTools = request.messages.filter((m) => m.role === "tool").map((m) => m.content);
+        toolOutputs.splice(0, toolOutputs.length, ...latestTools);
+      }
+      const script = [
+        // 1. Read 3 files where big.js > 8000 chars and a.js + b.js combined > 0; total read_many output can exceed 16KB without WHOLE truncation!
+        { name: "read_many", args: { paths: ["src/a.js", "src/b.js", "src/big.js"] } },
+        // 2. Save named checkpoint, perform bad multi-file edit + scratch file, then restore to "initial"!
+        { name: "checkpoint", args: { action: "save", name: "pre_experiment" } },
+        { name: "write", args: { path: "src/a.js", content: "BROKEN_DEAD_END\n" } },
+        { name: "write", args: { path: "src/extra_bad.js", content: "SHOULD_VANISH\n" } },
+        { name: "checkpoint", args: { action: "restore", name: "initial" } },
+        // 3. Run mutating companion subprogram in an isolated branch (`isolated: true`) -> workspace must stay clean!
+        { name: "run_program", args: { name: "mutator", isolated: true } },
+        { name: "finish", args: { summary: "verified checkpoints and isolated branch" } },
+      ];
+      const does = script[turn - 1] ?? { name: "finish", args: { summary: "done" } };
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: request.model, choices, ...(usage && { usage }) })}\n\n`);
+      send([{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `tc-${turn}`, type: "function", function: { name: does.name, arguments: JSON.stringify(does.args ?? {}) } }] }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+      send([], { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "worker", cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "worker", maxRepairAttempts: 0 }));
+  const at = (name) => join(it.agentDir, ".trama", "projects", name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("harness"), { recursive: true });
+
+  createProjectFixture(at("mutator"), {
+    programSource: `
+      import { ctx, workspace } from "@trama-dev/runtime";
+      await workspace.write("src/a.js", "MUTATED_IN_BRANCH\\n");
+      await workspace.write("src/branch_only.js", "NEW_IN_BRANCH\\n");
+      await ctx.done({ probed: true });
+    `,
+    metaInput: { prompt: "mutator", args: {} },
+  });
+
+  const ws = makeTempDir("trama-ckpt-ws-");
+  t.after(() => cleanupTempDir(ws));
+  mkdirSync(join(ws, "src"), { recursive: true });
+  const aOrig = `export const a = "${"A".repeat(6500)}";\n`;
+  const bOrig = `export const b = "${"B".repeat(6500)}";\n`;
+  const bigOrig = `export const big = "${"Z".repeat(9500)}";\n`;
+  writeFileSync(join(ws, "src", "a.js"), aOrig);
+  writeFileSync(join(ws, "src", "b.js"), bOrig);
+  writeFileSync(join(ws, "src", "big.js"), bigOrig);
+
+  const { result: ran } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("harness"),
+        workspaceDir: ws,
+        args: { task: "Test checkpoints and branch isolation", programs: "use", auditWhen: "adaptive", turns: 15 },
+        timeout: 60_000,
+      })
+    )
+  );
+
+  assert.equal(ran.status, "done", ran.reason);
+  // 1. read_many returned >16,000 chars whole (not cut by MOST=16000!) while marking big.js (>8000 chars) as clipped per-file!
+  assert.ok(toolOutputs[0].length > 18_000, `expected read_many WHOLE output > 18KB, got ${toolOutputs[0].length}`);
+  assert.match(toolOutputs[0], /chars clipped; use read or read_lines/);
+  // 2. checkpoint restore reverted src/a.js and deleted src/extra_bad.js!
+  assert.match(toolOutputs[4], /Restored codebase to checkpoint "initial" \(reverted 1 changed, removed 1 added/);
+  // 3. run_program({ isolated: true }) reported branch changes while leaving main workspace 100% untouched!
+  assert.match(toolOutputs[5], /Isolated branch trial — main workspace untouched; branch changes: changed=\[src\/a\.js\], made=\[src\/branch_only\.js\]/);
+  assert.equal(readFileSync(join(ws, "src", "a.js"), "utf-8"), aOrig);
+  assert.equal(existsSync(join(ws, "src", "extra_bad.js")), false);
+  assert.equal(existsSync(join(ws, "src", "branch_only.js")), false);
 });

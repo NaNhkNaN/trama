@@ -53,6 +53,7 @@ const given = ctx.input.args as {
   auditModel?: string;
   auditBudget?: { calls?: number; cost?: number; tokens?: number };
   auditWhen?: string;
+  dryRun?: boolean | string;
 };
 /**
  * Which of the user's program tools the model is given:
@@ -83,6 +84,18 @@ const AUDIT_WHEN: "always" | "adaptive" = await (async () => {
   return ctx.fail(`Invalid "auditWhen" argument ${JSON.stringify(w)}: expected "always" or "adaptive".`);
 })();
 const ADAPTIVE = AUDIT_WHEN === "adaptive";
+const DRY_RUN = given.dryRun === true || given.dryRun === "true";
+if (DRY_RUN) {
+  if (AUDIT_WITH !== undefined) {
+    const runner = await import("@trama-dev/runtime/runner");
+    try {
+      runner.resolveProject(AUDIT_WITH);
+    } catch {
+      await ctx.fail(`The auditWith project is not among your projects: ${JSON.stringify(AUDIT_WITH)}.`);
+    }
+  }
+  await ctx.done({ summary: "dry-run", asked: 0, forgotten: 0, summed: 0, files: { changed: [], made: [], gone: [] } });
+} else {
 let asked = 0, totalToolCalls = 0;
 /**
  * Dynamic parent call reserve based on observed tool-call batching:
@@ -110,7 +123,7 @@ const system = `You work on the codebase in the current directory, with the tool
 
 Look before you change anything: read what matters, run what tells you something. Make changes with edit where a file is long — it replaces one passage and leaves the rest — and with write where a file is new or short. Check your work by running it. When the task is done, call finish and say in a few words what you did. That ends your work.${ADAPTIVE ? `
 
-Prefer batching: use search to locate definitions and callers across modules, and read_many to read several source files in one call rather than reading one file per turn. Before finishing, inspect sibling modules that interact with what you changed and run targeted boundary probes.` : ""}
+Prefer batching: use search to locate definitions and callers across modules, and read_many to read several source files in one call rather than reading one file per turn. Before risky multi-file edits, use checkpoint to save a restore point so dead-end hypotheses can be reverted cleanly without manual undo turns. Before finishing, inspect sibling modules that interact with what you changed and run targeted boundary probes.` : ""}
 
 What tools said long ago is cut short as the conversation grows, and marked so; and where it outgrows that too, what came before its latest steps is summed up. Either way you are told which of the codebase's files are by then not as they were when you began: go by that, and not by memory, for what you have changed.${PROGRAMS_MODE === "use" ? `
 
@@ -122,7 +135,9 @@ When you call finish with codebase changes, an independent clean-context reviewe
 
 type Tool = Pick<AgentTool, "name" | "description" | "parameters"> & { run(given: any): unknown };
 /** The tools whose answer is handed over whole, however long. (By name: a tool has no field for it that a model's request takes.) */
-const WHOLE = new Set<string>();
+const WHOLE = new Set<string>(ADAPTIVE ? ["read_many"] : []);
+const READ_MANY_FILE_CAP = 8_000;
+const SOURCE_COVERAGE_LIMIT = 40;
 
 let finished: string | undefined;
 let beforeFinish: ((summary: string) => Promise<string | undefined>) | undefined;
@@ -149,15 +164,34 @@ const FILES = `find . -type f -not -path '*/node_modules/*' -not -path '*/.git/*
  * within it. Where git is not to be had, nothing is left out.)
  */
 const LEFT_OUT = `g=$(mktemp -d) && git init -q --bare "$g" >/dev/null 2>&1 && ${FILES} -print0 | git --git-dir="$g" --work-tree=. check-ignore --no-index -z --stdin 2>/dev/null | tr '\\0' '\\n'; rm -rf "$g"`;
-async function sums(): Promise<Map<string, string>> {
-  const { stdout } = await codebase.shell(`${FILES} -exec cksum {} +`, { timeout: 300_000 });
-  const leftOut = new Set((await codebase.shell(LEFT_OUT, { timeout: 300_000 })).stdout.split("\n"));
+const qShell = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+async function sumsIn(dir?: string): Promise<Map<string, string>> {
+  const prefix = dir ? `cd ${qShell(dir)} && ` : "";
+  const { stdout } = await codebase.shell(`${prefix}${FILES} -exec cksum {} +`, { timeout: 300_000 });
+  const leftOut = new Set((await codebase.shell(`${prefix}${LEFT_OUT}`, { timeout: 300_000 })).stdout.split("\n"));
   return new Map(stdout.split("\n").filter(Boolean).map((line): [string, string] => {
     const [sum, size, ...path] = line.split(" ");
     return [path.join(" "), `${sum} ${size}`];
   }).filter(([path]) => !leftOut.has(path)).map(([path, sum]) => [path.replace(/^\.\//, ""), sum]));
 }
+const sums = () => sumsIn();
 const began = await sums();
+const seenSrc = new Set<string>();
+let opSeq = 0, lastEditSeq = 0, lastPassVerifySeq = 0, childCallsUsed = 0;
+const normPath = (p: string) => p.replace(/^\.\//, "").replace(/\/+/g, "/").trim();
+const snapRoot = ADAPTIVE ? (await codebase.shell("mktemp -d /tmp/trama-ckpt.XXXXXX")).stdout.trim() : undefined;
+const snapSums = new Map<string, Map<string, string>>();
+const saveSnapshot = async (name: string): Promise<number> => {
+  if (!snapRoot) return 0;
+  const cur = await sums();
+  snapSums.set(name, cur);
+  await codebase.shell(
+    `tar --exclude=node_modules --exclude=.git --exclude=logs --exclude=history --exclude=state.json -cf ${qShell(`${snapRoot}/${name}.tar`)} . 2>/dev/null; true`,
+    { timeout: 300_000 },
+  );
+  return cur.size;
+};
+if (ADAPTIVE) await saveSnapshot("initial");
 async function done(): Promise<{ changed: string[]; made: string[]; gone: string[] }> {
   const now = await sums();
   return {
@@ -198,18 +232,23 @@ const mine: Tool[] = [
   ...(ADAPTIVE ? [
     {
       name: "read_many",
-      description: "Read several files whole in one call (up to 12 paths): much faster than reading one file per turn.",
+      description: `Read several files in one call (up to 12 paths, up to ${READ_MANY_FILE_CAP} chars per file; use read or read_lines for larger files): much faster than reading one file per turn.`,
       parameters: { paths: ["string: relative to the codebase"] },
       run: async ({ paths }: { paths: string[] }) => {
         if (!Array.isArray(paths) || paths.length === 0) throw new Error("paths must be a non-empty list of file paths.");
-        const out: string[] = [];
-        for (const p of paths.slice(0, 12)) {
+        const selected = paths.slice(0, 12);
+        const out = await Promise.all(selected.map(async (p) => {
           try {
-            out.push(`===== ${p}\n${await codebase.read(p)}`);
+            const text = await codebase.read(p);
+            if (text.length <= READ_MANY_FILE_CAP) {
+              seenSrc.add(normPath(p));
+              return `===== ${p}\n${text}`;
+            }
+            return `===== ${p}\n${text.slice(0, READ_MANY_FILE_CAP)}\n[… ${text.length - READ_MANY_FILE_CAP} chars clipped; use read or read_lines for the full file]`;
           } catch (err) {
-            out.push(`===== ${p}\n[error: ${(err as Error).message}]`);
+            return `===== ${p}\n[error: ${(err as Error).message}]`;
           }
-        }
+        }));
         return out.join("\n\n");
       },
     } satisfies Tool,
@@ -218,9 +257,43 @@ const mine: Tool[] = [
       description: "Search the codebase for an extended regular expression (grep -rnE), skipping node_modules and .git.",
       parameters: { pattern: "string: extended regular expression", "path?": "string: directory or file to search (default .)" },
       run: async ({ pattern, path }: { pattern: string; path?: string }) => {
-        const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-        const ran = await codebase.shell(`grep -rnE --exclude-dir=node_modules --exclude-dir=.git -e ${q(pattern)} -- ${q(path || ".")} | head -200`, { timeout: 60_000 });
+        const ran = await codebase.shell(`grep -rnE --exclude-dir=node_modules --exclude-dir=.git -e ${qShell(pattern)} -- ${qShell(path || ".")} | head -200`, { timeout: 60_000 });
         return ran.stdout || "(no matches)";
+      },
+    } satisfies Tool,
+    {
+      name: "checkpoint",
+      description: "Save, restore, diff, or list named codebase checkpoints (\"initial\" is always saved automatically before any edits) to test competing hypotheses and roll back dead-end refactors cleanly.",
+      parameters: {
+        action: "string: \"save\", \"restore\", \"diff\", or \"list\"",
+        "name?": "string: checkpoint name (letters/digits/_/-, default \"initial\" for restore/diff)",
+      },
+      run: async ({ action, name }: { action: string; name?: string }) => {
+        if (!snapRoot) throw new Error("checkpoints require adaptive mode.");
+        if (action === "list") return `Checkpoints: ${[...snapSums.keys()].join(", ")}`;
+        const target = (name ?? (action === "save" ? "" : "initial")).trim();
+        if (!/^[a-zA-Z0-9_-]{1,40}$/.test(target)) throw new Error("checkpoint name must be 1..40 characters of letters, digits, _ or -.");
+        if (action === "save") {
+          if (target === "initial") throw new Error("\"initial\" is reserved for the starting codebase state; choose another checkpoint name.");
+          const count = await saveSnapshot(target);
+          return `Saved checkpoint "${target}" (${count} files).`;
+        }
+        const saved = snapSums.get(target);
+        if (!saved) throw new Error(`Unknown checkpoint "${target}". Available: ${[...snapSums.keys()].join(", ")}.`);
+        const cur = await sums();
+        const changed = [...cur].filter(([p, s]) => saved.has(p) && saved.get(p) !== s).map(([p]) => p).sort();
+        const added = [...cur.keys()].filter((p) => !saved.has(p)).sort();
+        const deleted = [...saved.keys()].filter((p) => !cur.has(p)).sort();
+        if (action === "diff") {
+          return `Against checkpoint "${target}" — changed: [${changed.join(", ") || "none"}], added: [${added.join(", ") || "none"}], deleted: [${deleted.length > 0 ? deleted.join(", ") : "none"}].`;
+        }
+        if (action === "restore") {
+          for (const p of added) await codebase.shell(`rm -f -- ${qShell(p)}`);
+          await codebase.shell(`tar -xf ${qShell(`${snapRoot}/${target}.tar`)} 2>/dev/null; true`, { timeout: 300_000 });
+          lastEditSeq = ++opSeq;
+          return `Restored codebase to checkpoint "${target}" (reverted ${changed.length} changed, removed ${added.length} added, restored ${deleted.length} deleted).`;
+        }
+        throw new Error(`Invalid checkpoint action ${JSON.stringify(action)}: expected "save", "restore", "diff", or "list".`);
       },
     } satisfies Tool,
   ] : []),
@@ -346,26 +419,57 @@ async function programsAsTools(): Promise<Tool[]> {
         "model?": "string: the model to serve the run, as provider/model — where omitted, the program's own",
         "budget?": "object: { calls?, cost?, tokens? } cap for this sub-run",
         "check?": "string: a program that judges the run once it is done; its verdict comes with what the run gave",
+        "isolated?": "boolean: run in a throwaway branch copy of the codebase so speculative trials or adversarial probes leave your workspace untouched",
         "seconds?": "number: how long its program may take, where that is more than a few minutes",
       },
-      run: async ({ name, args, version, model, budget, check, seconds }) => {
+      run: async ({ name, args, version, model, budget, check, isolated, seconds }) => {
         if (AUDIT_WITH !== undefined && name === AUDIT_WITH) {
           throw new Error(`${name} runs automatically when you call finish: do not invoke it manually with run_program; finish your changes and tests, then call finish.`);
         }
         const dir = runner.resolveProject(name), { parameters } = await runner.describeProject(name);
         const takes = parameters === undefined ? undefined : Object.keys(parameters).map((key) => key.replace(/\?$/, ""));
         const leftOut = takes === undefined || args === undefined ? [] : Object.keys(args).filter((key) => !takes.includes(key));
-        const ran = await runner.runProgram({
-          projectDir: dir,
-          maxRepairAttempts: 0,
-          reserve: dynamicReserve(),
-          ...said({ args, version, model, budget, checkWith: check, workspaceDir: where, timeout: seconds === undefined ? undefined : seconds * 1000 }),
-        });
-        if (ran.status === "failed") throw new Error(`The run failed: ${ran.reason}`);
-        const { check: verdict } = ran;
-        return (ran.status === "yielded" ? `The run yielded, to be run again: ${ran.reason}` : `The run is done. It gave: ${JSON.stringify(ran.result ?? null)}`)
-          + (verdict === undefined ? "" : `\nIts check: ${verdict.error !== undefined ? `could not be made — ${verdict.error}` : `${verdict.ok ? "found good" : "found wanting"}${verdict.score !== undefined ? `, score ${verdict.score}` : ""}${verdict.notes ? ` — ${verdict.notes}` : ""}`}`)
-          + (leftOut.length > 0 ? `\n(Left out of what it was given, since ${name} does not take it: ${leftOut.join(", ")}. It takes: ${takes!.join(", ") || "nothing"}.)` : "");
+        const useBranch = Boolean(isolated) && where !== undefined;
+        const branchRoot = useBranch ? (await codebase.shell("mktemp -d /tmp/trama-branch.XXXXXX")).stdout.trim() : undefined;
+        let targetWhere = where;
+        let branchNote = "";
+        try {
+          let beforeBranch: Map<string, string> | undefined;
+          if (useBranch && branchRoot && where !== undefined) {
+            const branchWork = `${branchRoot}/work`;
+            targetWhere = branchWork;
+            await codebase.shell(
+              `mkdir -p ${qShell(branchWork)} && tar --exclude=node_modules --exclude=.git -cf - -C ${qShell(where)} . | tar -xf - -C ${qShell(branchWork)} && ( [ -e ${qShell(`${where}/node_modules`)} ] && ln -s ${qShell(`${where}/node_modules`)} ${qShell(`${branchWork}/node_modules`)} || true )`,
+              { timeout: 300_000 },
+            );
+            beforeBranch = await sumsIn(branchWork);
+          }
+          const ran = await runner.runProgram({
+            projectDir: dir,
+            maxRepairAttempts: 0,
+            reserve: dynamicReserve(),
+            ...said({ args, version, model, budget, checkWith: check, workspaceDir: targetWhere, timeout: seconds === undefined ? undefined : seconds * 1000 }),
+          });
+          const subDig = await runner.summarizeJournal(dir).catch(() => undefined);
+          if (subDig?.models) {
+            for (const m of Object.values(subDig.models)) childCallsUsed += m.calls;
+          }
+          if (useBranch && targetWhere !== undefined && beforeBranch) {
+            const afterBranch = await sumsIn(targetWhere);
+            const bChanged = [...afterBranch].filter(([p, s]) => beforeBranch!.has(p) && beforeBranch!.get(p) !== s).map(([p]) => p).sort();
+            const bMade = [...afterBranch.keys()].filter((p) => !beforeBranch!.has(p)).sort();
+            const bGone = [...beforeBranch.keys()].filter((p) => !afterBranch.has(p)).sort();
+            branchNote = `\n(Isolated branch trial — main workspace untouched; branch changes: changed=[${bChanged.join(", ") || "none"}], made=[${bMade.join(", ") || "none"}], gone=[${bGone.join(", ") || "none"}].)`;
+          }
+          if (ran.status === "failed") throw new Error(`The run failed: ${ran.reason}${branchNote}`);
+          const { check: verdict } = ran;
+          return (ran.status === "yielded" ? `The run yielded, to be run again: ${ran.reason}` : `The run is done. It gave: ${JSON.stringify(ran.result ?? null)}`)
+            + (verdict === undefined ? "" : `\nIts check: ${verdict.error !== undefined ? `could not be made — ${verdict.error}` : `${verdict.ok ? "found good" : "found wanting"}${verdict.score !== undefined ? `, score ${verdict.score}` : ""}${verdict.notes ? ` — ${verdict.notes}` : ""}`}`)
+            + branchNote
+            + (leftOut.length > 0 ? `\n(Left out of what it was given, since ${name} does not take it: ${leftOut.join(", ")}. It takes: ${takes!.join(", ") || "nothing"}.)` : "");
+        } finally {
+          if (branchRoot) await codebase.shell(`rm -rf -- ${qShell(branchRoot)}`).catch(() => {});
+        }
       },
     },
   ];
@@ -410,14 +514,11 @@ async function programsAsTools(): Promise<Tool[]> {
 if (PROGRAMS) mine.splice(mine.length - 1, 0, ...(await programsAsTools()));
 
 // --- Adaptive telemetry & two-tier pre-finish verification (active when ADAPTIVE or AUDIT_WITH is set) ---
-const normPath = (p: string) => p.replace(/^\.\//, "").replace(/\/+/g, "/").trim();
-const srcFiles = [...began.keys()].filter((p) => /^src\/.*\.(m?js|cjs|ts|mts)$/.test(p)).sort();
-const seenSrc = new Set<string>();
+const srcFiles = [...began.keys()].filter((p) => /^src\/.*\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/.test(p)).sort();
 const srcMarks = new Map<string, string[]>();
 const srcNeighbors = new Map<string, Set<string>>();
-let opSeq = 0, lastEditSeq = 0, lastPassVerifySeq = 0;
 
-if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= 40) {
+if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT) {
   const lineOwners = new Map<string, string | null>();
   const contents = new Map<string, string>();
   for (const path of srcFiles) {
@@ -475,8 +576,6 @@ function observeToolForAdaptive(call: ToolCallPart, output: string, failed: bool
   const args = (call.arguments && typeof call.arguments === "object" ? call.arguments : {}) as Record<string, unknown>;
   if (!failed && (call.name === "read" || call.name === "read_lines") && typeof args.path === "string") {
     seenSrc.add(normPath(args.path));
-  } else if (!failed && call.name === "read_many" && Array.isArray(args.paths)) {
-    for (const p of args.paths) if (typeof p === "string") seenSrc.add(normPath(p));
   } else if (!failed && (call.name === "write" || call.name === "edit") && typeof args.path === "string") {
     const p = normPath(args.path);
     seenSrc.add(p);
@@ -533,7 +632,7 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
         tier1Count += 1;
         return `Not finished yet (local pre-check): you modified files since your last passing test/verification command. Run the test suite via shell to verify your latest edits, then call finish again.`;
       }
-      if (!coverageWarned && srcFiles.length > 0 && srcFiles.length <= 24) {
+      if (!coverageWarned && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT) {
         const coupled = new Set<string>();
         for (const c of changed) {
           for (const nb of srcNeighbors.get(c) ?? []) if (!seenSrc.has(nb)) coupled.add(nb);
@@ -543,8 +642,7 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
         if (toInspect.length > 0) {
           coverageWarned = true;
           tier1Count += 1;
-          const shownList = toInspect.slice(0, 10);
-          return `Not finished yet (local coverage pre-check — 0 auditor calls spent): ${toInspect.length} source module(s) have not been inspected yet (${shownList.join(", ")}${toInspect.length > 10 ? ", …" : ""}). Silent cross-module defects often live in uninspected sibling modules or callers. Read them in one batch with read_many, check cross-module invariants, run tests if you make fixes, and call finish again.`;
+          return `Not finished yet (local coverage pre-check — 0 auditor calls spent): ${toInspect.length} source module(s) have not been inspected yet (${toInspect.join(", ")}). Silent cross-module defects often live in uninspected sibling modules or callers. Read them with batched read_many calls, check cross-module invariants, run tests if you make fixes, and call finish again.`;
         }
       }
     }
@@ -562,7 +660,7 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
     // share the worker's own blind spots and cannot replace an independent clean-context audit. For Audit #2
     // (rejections >= 1), skip when remaining turns are too tight for a second post-audit fix cycle, and reserve
     // +3 extra closing calls so Audit #2 never starves the parent worker under tight run budgets.
-    if (ADAPTIVE && rejections >= 1 && TURNS - asked < (reserveNow.calls ?? 3) + 4) return undefined;
+    if (ADAPTIVE && rejections >= 1 && TURNS - (asked + childCallsUsed) < (reserveNow.calls ?? 3) + 4) return undefined;
     const auditReserve = ADAPTIVE && rejections >= 1
       ? { ...reserveNow, calls: (reserveNow.calls ?? 3) + 3 }
       : reserveNow;
@@ -580,6 +678,10 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
       reserve: auditReserve,
       args: { focus, dryRun: false },
     });
+    const auditDig = await runner.summarizeJournal(auditDir).catch(() => undefined);
+    if (auditDig?.models) {
+      for (const m of Object.values(auditDig.models)) childCallsUsed += m.calls;
+    }
     if (ran.status !== "done") {
       // Degrade gracefully when the child audit runs out of its isolated budget or time: never deadlock finish.
       return undefined;
@@ -746,12 +848,47 @@ const messages: ModelMessage[] = [{ role: "user", content: task }];
 // tools; `sent`: how many a request was in all when the model was last asked; `perToken`: how many of them a token
 // of the model's came to then — four, until it has said.)
 const FIXED = system.length + JSON.stringify(mine).length;
+const isBudgetSpentError = (err: unknown): boolean =>
+  /The budget is spent:/i.test(err instanceof Error ? err.message : String(err));
+
+const settleOrFailOnBudgetSpent = async (err: unknown): Promise<boolean> => {
+  const msg = (err instanceof Error ? err.message : String(err)).replace(/^trama runtime error:\s*Error:\s*/i, "");
+  if (ADAPTIVE) {
+    const cur = await done();
+    if (cur.changed.length + cur.made.length + cur.gone.length > 0) {
+      finished = `Model budget reached (${msg}); settling current workspace modifications.`;
+      return true;
+    }
+  }
+  await ctx.fail(msg);
+  return true;
+};
+
 let failures = 0, forgotten = 0, summed = 0, sent = 0, perToken = 4;
+try {
 while (finished === undefined) {
-  if (asked >= TURNS) await ctx.fail(`The model was asked ${TURNS} times and did not say it was done.`);
+  if (asked >= TURNS) {
+    if (ADAPTIVE) {
+      const cur = await done();
+      if (cur.changed.length + cur.made.length + cur.gone.length > 0) {
+        finished = `Turn limit (${TURNS}) reached after workspace modifications; settling current workspace changes.`;
+        break;
+      }
+    }
+    await ctx.fail(`The model was asked ${TURNS} times and did not say it was done.`);
+  }
   asked += 1;
   sent = FIXED + JSON.stringify(messages).length;
-  const reply = await agent.complete({ system, messages, tools: mine, ...MODEL });
+  let reply: Awaited<ReturnType<typeof agent.complete>>;
+  try {
+    reply = await agent.complete({ system, messages, tools: mine, ...MODEL });
+  } catch (err) {
+    if (isBudgetSpentError(err)) {
+      await settleOrFailOnBudgetSpent(err);
+      break;
+    }
+    throw err;
+  }
 
   // The provider failed: asked again, a little later each time — and given up on where it goes on failing.
   if (reply.stopReason === "error") {
@@ -831,18 +968,33 @@ while (finished === undefined) {
       : await use(call);
     messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: said, isError: failed });
   }
-  const turnsLeft = TURNS - asked;
-  if (ADAPTIVE && finished === undefined && turnsLeft > 0 && turnsLeft <= 4) {
+  const turnsLeft = Math.min(TURNS - asked, Math.max(0, TURNS - (asked + childCallsUsed)));
+  if (ADAPTIVE && finished === undefined && turnsLeft >= 0 && turnsLeft <= 4) {
     const last = messages.at(-1);
-    const notice = `\n\n[Harness notice: ${turnsLeft} turn${turnsLeft === 1 ? "" : "s"} remaining of ${TURNS}. Wrap up edits, run one final test check if needed, and call finish before turns run out.]`;
+    const childNote = childCallsUsed > 0 ? ` (${childCallsUsed} child subprogram call${childCallsUsed === 1 ? "" : "s"} also consumed from shared budget)` : "";
+    const notice = `\n\n[Harness notice: ${Math.max(1, turnsLeft)} turn${Math.max(1, turnsLeft) === 1 ? "" : "s"} remaining of ${TURNS}${childNote}. Wrap up edits, run one final test check if needed, and call finish now.]`;
     if (last && last.role === "toolResult" && typeof last.content === "string") last.content += notice;
   }
   // The conversation has grown long: before the next request it is made shorter — by as much as brings what was
   // read back to ROOM of what it may be, going by the tokens that so many characters came to.
   const read = reply.usage.input + reply.usage.cacheRead + reply.usage.cacheWrite;
   if (read > 0) perToken = sent / read;
-  if (finished === undefined && read > FORGET_AT) await shorten((1 - (ROOM * FORGET_AT) / read) * sent);
+  if (finished === undefined && read > FORGET_AT) {
+    try {
+      await shorten((1 - (ROOM * FORGET_AT) / read) * sent);
+    } catch (err) {
+      if (isBudgetSpentError(err)) {
+        await settleOrFailOnBudgetSpent(err);
+        break;
+      }
+      throw err;
+    }
+  }
 }
 
 // What the model says it did — and what was done.
 await ctx.done({ summary: finished, asked, forgotten, summed, files: await done() });
+} finally {
+  if (snapRoot) await codebase.shell(`rm -rf -- ${qShell(snapRoot)}`).catch(() => {});
+}
+}
