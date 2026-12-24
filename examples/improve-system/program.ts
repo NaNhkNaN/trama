@@ -633,10 +633,33 @@ if (given.project === undefined && given.check === undefined) {
           }
           const bdir = join(baseNs, name);
           if (!existsSync(bdir)) {
+            if (lockEntryModel && baseEntryMeta.model !== undefined && cmeta.model !== undefined && cmeta.model !== baseEntryMeta.model) {
+              return {
+                valid: false,
+                error: `Created companion project "${name}" set model=${JSON.stringify(cmeta.model)} instead of locked worker model ${JSON.stringify(baseEntryMeta.model)} while lockEntryModel=true.`,
+                created,
+                updated,
+                deleted,
+              };
+            }
             created.push(name);
           } else {
             const progChanged = readFileSync(join(cdir, "program.ts"), "utf-8") !== readFileSync(join(bdir, "program.ts"), "utf-8");
             const bmeta = JSON.parse(readFileSync(join(bdir, "meta.json"), "utf-8"));
+            if (
+              lockEntryModel &&
+              name !== project &&
+              bmeta.model === baseEntryMeta.model &&
+              ((cmeta.provider ?? undefined) !== (bmeta.provider ?? undefined) || (cmeta.model ?? undefined) !== (bmeta.model ?? undefined))
+            ) {
+              return {
+                valid: false,
+                error: `Companion project "${name}" changed provider/model in meta.json (${JSON.stringify(cmeta.provider)}/${JSON.stringify(cmeta.model)} vs locked ${JSON.stringify(bmeta.provider)}/${JSON.stringify(bmeta.model)}) while lockEntryModel=true.`,
+                created,
+                updated,
+                deleted,
+              };
+            }
             const metaChanged = !isDeepStrictEqual(
               { provider: cmeta.provider, model: cmeta.model, budget: cmeta.budget, args: cmeta.input?.args ?? {}, parameters: cmeta.parameters },
               { provider: bmeta.provider, model: bmeta.model, budget: bmeta.budget, args: bmeta.input?.args ?? {}, parameters: bmeta.parameters },

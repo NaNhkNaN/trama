@@ -1686,3 +1686,192 @@ if (program === undefined || error === undefined) {
   assert.equal(liveRun.status, "done", liveRun.reason);
   assert.deepEqual(liveRun.result, { answer: 77 });
 });
+
+test("branch-harness post-patch forking replays full trunk turns and writes at zero cost, promotes pure-additive supersets, and arbitrates overlapping conflicts", async (t) => {
+  let mode = "additive";
+  const requests = [];
+
+  const provider = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const body = JSON.parse(raw);
+      requests.push(body);
+      const msgs = body.messages ?? [];
+      const flatText = `${body.system ?? ""}\n` + msgs.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+      const assistantCount = msgs.filter((m) => m.role === "assistant").length;
+
+      const sendText = (txt) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (choices, usage) =>
+          res.write(`data: ${JSON.stringify({ id: `pp-${requests.length}`, object: "chat.completion.chunk", created: 1, model: "fake-small", choices, ...(usage && { usage }) })}\n\n`);
+        chunk([{ index: 0, delta: { role: "assistant", content: txt }, finish_reason: null }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "stop" }]);
+        chunk([], { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 });
+        res.end("data: [DONE]\n\n");
+      };
+      const sendTool = (name, argsObj) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (choices, usage) =>
+          res.write(`data: ${JSON.stringify({ id: `pp-${requests.length}`, object: "chat.completion.chunk", created: 1, model: "fake-small", choices, ...(usage && { usage }) })}\n\n`);
+        chunk([{
+          index: 0,
+          delta: {
+            role: "assistant",
+            tool_calls: [{ index: 0, id: `tc-${requests.length}`, type: "function", function: { name, arguments: JSON.stringify(argsObj) } }],
+          },
+          finish_reason: null,
+        }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+        chunk([], { prompt_tokens: 180, completion_tokens: 40, total_tokens: 220 });
+        res.end("data: [DONE]\n\n");
+      };
+
+      // Clean-context pairwise diff arbiter call from branch-harness
+      if (flatText.includes("clean-context software patch arbiter")) {
+        return sendText("Candidate B replaces generalized addition with a hardcoded constant 15.\nVERDICT: A");
+      }
+
+      const isPostPatchFork = flatText.includes("[Forked trajectory directive]:");
+      if (!isPostPatchFork) {
+        if (assistantCount === 0) {
+          return sendTool("read_many", { paths: ["src/api/active_route.js", "src/core/scorer.js"] });
+        }
+        if (assistantCount === 1) {
+          if (mode === "additive") {
+            return sendTool("edit", {
+              path: "src/api/active_route.js",
+              find: "return `v1:${computeScore(x, bonus)}`;",
+              replace: "return `v2:${computeScore(x, bonus)}`;",
+            });
+          }
+          return sendTool("edit", {
+            path: "src/core/scorer.js",
+            find: "return x - bonus;",
+            replace: "return x + bonus;",
+          });
+        }
+        return sendTool("finish", { summary: "Completed trunk repair." });
+      }
+
+      // Post-patch forked trajectory (replayed all 3 trunk turns + trunk edits, intercepted Turn-3 finish, now at assistantCount === 3+)
+      if (assistantCount === 3) {
+        if (mode === "additive") {
+          return sendTool("edit", {
+            path: "src/core/scorer.js",
+            find: "return x - bonus;",
+            replace: "return x + bonus;",
+          });
+        }
+        return sendTool("edit", {
+          path: "src/core/scorer.js",
+          find: "return x + bonus;",
+          replace: "return 15;",
+        });
+      }
+      return sendTool("finish", { summary: "Completed post-patch sweep." });
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "fake-small", cost: { input: 0.2, output: 0.4, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fake-small", maxRepairAttempts: 0 }));
+
+  const projectsRoot = join(it.agentDir, ".trama", "projects");
+  const at = (name) => join(projectsRoot, name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("coding-harness"), { recursive: true });
+  cpSync(join(REPO_ROOT, "examples", "branch-harness"), at("branch-harness"), { recursive: true });
+
+  const makeRepo = (visibleChecksBoth) => {
+    const repo = makeTempDir("trama-postpatch-repo-");
+    t.after(() => cleanupTempDir(repo));
+    mkdirSync(join(repo, "src", "api"), { recursive: true });
+    mkdirSync(join(repo, "src", "core"), { recursive: true });
+    mkdirSync(join(repo, "test"), { recursive: true });
+    writeJson(join(repo, "package.json"), { name: "postpatch-demo", type: "module", scripts: { test: "node test/run.mjs" } });
+    writeFileSync(join(repo, "ARCHITECTURE.md"), "# Invariants\n- handleRoute(x, bonus) returns `v2:${x + bonus}` for all x, bonus.\n");
+    writeFileSync(join(repo, "src", "core", "index.js"), `export * from "./scorer.js";\n`);
+    writeFileSync(join(repo, "src", "core", "scorer.js"), `export function computeScore(x, bonus = 0) {\n  return x - bonus;\n}\n`);
+    writeFileSync(join(repo, "src", "api", "index.js"), `export { handleRoute } from "./active_route.js";\n`);
+    writeFileSync(
+      join(repo, "src", "api", "active_route.js"),
+      `import { computeScore } from "../core/index.js";\nexport function handleRoute(x, bonus = 0) {\n  return \`v1:\${computeScore(x, bonus)}\`;\n}\n`
+    );
+    writeFileSync(
+      join(repo, "test", "run.mjs"),
+      visibleChecksBoth
+        ? `import assert from "node:assert/strict";\nimport { computeScore } from "../src/core/index.js";\nassert.equal(computeScore(10, 5), 15);\n`
+        : `import assert from "node:assert/strict";\nimport { handleRoute } from "../src/api/index.js";\nassert.equal(handleRoute(10, 0), "v2:10");\n`
+    );
+    return repo;
+  };
+
+  // --- Scenario A: Post-Patch Forking with Pure-Additive Superset Promotion ($0 arbitration) ---
+  const repoA = makeRepo(false);
+  const { result: outA } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repoA,
+        budget: { calls: 7 },
+        args: {
+          task: "Fix handleRoute v2 formatting and computeScore bonus addition.",
+          worker: "coding-harness",
+          branches: 2,
+          testCommand: "node test/run.mjs",
+        },
+        timeout: 90_000,
+      })
+    )
+  );
+  assert.equal(outA.status, "done", outA.reason);
+  assert.equal(outA.result.forkMode, "post-patch");
+  assert.equal(outA.result.replayedModelCalls, 3, "all 3 trunk turns must be replayed at $0 in post-patch mode");
+  assert.equal(requests.length, 5, "3 trunk live calls + 2 post-patch live calls = 5 total live calls");
+  assert.equal(outA.result.winner, "branch-2", "pure additive post-patch superset preserving trunk edits must be promoted");
+  assert.equal(outA.result.arbitrated, false);
+  assert.deepEqual(outA.result.filesChanged, ["src/api/active_route.js", "src/core/scorer.js"]);
+  assert.match(readFileSync(join(repoA, "src", "api", "active_route.js"), "utf-8"), /v2:\$\{computeScore/);
+  assert.match(readFileSync(join(repoA, "src", "core", "scorer.js"), "utf-8"), /return x \+ bonus;/);
+
+  // Verify post-patch forked journal replays deterministically (`same === true`)!
+  const chRunsA = (await readHistory(at("coding-harness"))).runs;
+  const forkedReplayA = await withEnv(it.env, () => replayProgram({ projectDir: at("coding-harness"), run: chRunsA.at(-1).run }));
+  assert.equal(forkedReplayA.same, true, JSON.stringify(forkedReplayA));
+
+  // --- Scenario B: Overlapping Conflicting Edit Arbitrated by 1-Call Clean-Context Pairwise Diff Judge ---
+  mode = "conflict";
+  requests.length = 0;
+  const repoB = makeRepo(true);
+  const { result: outB } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repoB,
+        budget: { calls: 7 },
+        args: {
+          task: "Fix computeScore(x, bonus) so it adds bonus for all inputs.",
+          worker: "coding-harness",
+          branches: 2,
+          testCommand: "node test/run.mjs",
+        },
+        timeout: 90_000,
+      })
+    )
+  );
+  assert.equal(outB.status, "done", outB.reason);
+  assert.equal(outB.result.arbitrated, true, "overlapping edit conflict must invoke clean-context pairwise diff arbiter");
+  assert.equal(outB.result.winner, "branch-1", "arbiter must protect generalized trunk fix over hardcoded post-patch overwrite");
+  assert.match(readFileSync(join(repoB, "src", "core", "scorer.js"), "utf-8"), /return x \+ bonus;/);
+});

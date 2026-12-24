@@ -366,6 +366,9 @@ const mine: Tool[] = [
     name: "finish", description: "Say that the task is done, and in a few words what was done. This ends your work.",
     parameters: { summary: "string" },
     run: async ({ summary }) => {
+      if (BRANCH_NOTE !== undefined && !branchNoteSent && asked < BRANCH_AT_TURN) {
+        return `Draft settlement noted (${summary}); continuing into post-patch verification branch.`;
+      }
       const objection = beforeFinish === undefined ? undefined : await beforeFinish(summary);
       if (objection !== undefined) throw new Error(objection);
       finished = summary;

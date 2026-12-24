@@ -1,14 +1,24 @@
-// Prefix-replayed parallel trajectory forking harness (`examples/branch-harness`).
+// Prefix-replayed trajectory forking harness (`examples/branch-harness`).
 //
-// Runs a primary trunk trajectory of `worker` (default: `coding-harness`) on an
-// isolated copy of the workspace, then uses Runtime Stage 3 (`forkFrom`) to
-// replay the trunk's initial orientation & exploration prefix (`modelCalls: 1`)
-// at $0.00 and 0 model calls across divergent hypothesis branches (`branchNote`),
-// evaluates every finished branch with $0 local test & protected-file checks
-// (plus a $0 non-conflicting per-file patch union candidate when branches repair
-// complementary modules across subsystems), and commits the winning workspace.
+// Supports two trajectory-forking geometries over Runtime Stage 3 (`forkFrom`):
+//   1. "post-patch" (default): allocates deep sequential budget to the trunk
+//      (`branch-1`) so incremental models complete multi-fault repairs first,
+//      then replays the trunk's entire prefix + workspace writes at $0.00
+//      (`reapplyWrites: true`) to fork an adversarial post-patch sweep (`branch-2`)
+//      that hunts residual cross-layer silent invariants on top of the trunk patch.
+//   2. "early": forks after Turn 1 (`forkAfterModelCalls = 1`) to explore divergent
+//      hypotheses in parallel from the shared orientation prefix.
+//
+// Settles candidates via a three-stage arbiter:
+//   (a) $0 test & protected-file gate + $0 non-conflicting disjoint-file patch union;
+//   (b) pure additive post-patch superset promotion when branch-2 preserves 100% of
+//       branch-1's edited files byte-for-byte and patches additional coupled modules;
+//   (c) 1-call clean-context pairwise diff arbitration (`judgeWith` subprogram or
+//       direct clean-context `agent.complete` diff review) when two passing branches
+//       modify overlapping files and >= 1 model call remains (falling back safely to
+//       the deeper trunk when 0 calls remain so shallow forks cannot regress trunk fixes).
 
-import { ctx, tools, workspace } from "@trama-dev/runtime";
+import { agent, ctx, tools, workspace } from "@trama-dev/runtime";
 
 const given = ctx.input.args as {
   task?: string;
@@ -17,9 +27,13 @@ const given = ctx.input.args as {
   model?: string;
   turns?: number | string;
   branches?: number | string;
+  forkMode?: string;
   forkAfterModelCalls?: number | string;
   trunkCalls?: number | string;
   branchCalls?: number | string;
+  judgeWith?: string;
+  judgeModel?: string;
+  arbiter?: boolean | string;
   testCommand?: string;
   directives?: string[];
   protectedPaths?: string[];
@@ -37,14 +51,26 @@ try {
   workerDir = await ctx.fail(`Worker project not found among your projects: ${JSON.stringify(WORKER_NAME)}.`);
 }
 
+const JUDGE_NAME = typeof given.judgeWith === "string" && given.judgeWith.trim() !== "" ? given.judgeWith.trim() : undefined;
+let judgeDir: string | undefined;
+if (JUDGE_NAME !== undefined) {
+  try {
+    judgeDir = runner.resolveProject(JUDGE_NAME);
+  } catch {
+    judgeDir = await ctx.fail(`Judge project not found among your projects: ${JSON.stringify(JUDGE_NAME)}.`);
+  }
+}
+
 const hasWs = await workspace.shell("true").then(() => true, () => false);
 
 if (DRY_RUN || (!hasWs && given.task === undefined)) {
   await ctx.done({
     winner: "dry-run",
+    forkMode: "post-patch",
     branchesRun: 0,
     replayedModelCalls: 0,
     merged: false,
+    arbitrated: false,
     filesChanged: [],
   });
 } else {
@@ -52,9 +78,21 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
 
   const task = typeof given.task === "string" && given.task.trim() !== "" ? given.task : ctx.input.prompt;
   const branchCount = Math.min(4, Math.max(1, Math.floor(Number(given.branches ?? 2) || 2)));
-  const forkAfter = Math.max(1, Math.floor(Number(given.forkAfterModelCalls ?? 1) || 1));
+  const explicitForkAfter = given.forkAfterModelCalls !== undefined && given.forkAfterModelCalls !== ""
+    ? Math.max(1, Math.floor(Number(given.forkAfterModelCalls) || 1))
+    : undefined;
+  const rawMode = typeof given.forkMode === "string" ? given.forkMode.trim().toLowerCase() : "";
+  const forkMode: "post-patch" | "early" = rawMode === "early"
+    ? "early"
+    : rawMode === "post-patch"
+      ? "post-patch"
+      : explicitForkAfter !== undefined
+        ? "early"
+        : "post-patch";
+  const useArbiter = !(given.arbiter === false || given.arbiter === "false");
   const modelOpt = typeof given.model === "string" && given.model.trim() !== "" ? given.model.trim() : undefined;
-  const baseTurns = given.turns !== undefined ? Math.max(2, Math.floor(Number(given.turns) || 8)) : undefined;
+  const judgeModelOpt = typeof given.judgeModel === "string" && given.judgeModel.trim() !== "" ? given.judgeModel.trim() : modelOpt;
+  const baseTurns = given.turns !== undefined ? Math.max(2, Math.floor(Number(given.turns) || 10)) : undefined;
   const baseWorkerArgs: Record<string, unknown> = {
     auditWhen: "adaptive",
     ...(given.workerArgs && typeof given.workerArgs === "object" && !Array.isArray(given.workerArgs) ? given.workerArgs : {}),
@@ -62,14 +100,19 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     task,
   };
 
-  const DEFAULT_DIRECTIVES = [
+  const POST_PATCH_DIRECTIVES = [
+    "Post-Patch Adversarial Verification & Residual Invariant Sweep: Your draft patch from the trunk turns is already applied in this workspace and passes visible tests, BUT passing visible tests often masks 1-3 silent cross-layer defects in unedited barrel-linked neighbors. Do NOT undo working fixes unless a concrete probe proves them faulty. Instead: (1) inspect unread active barrel-linked caller/callee/storage/index modules adjacent to your edited files, (2) run a decisive multi-invariant `node --input-type=module -e` probe testing ARCHITECTURE.md guarantees (rollback/savepoint restoring all derived indexes & counters, epoch/schema fences, signed negative deltas, tie-breaks, empty/boundary inputs, and large-N O(1)/O(log N) hot paths), (3) patch ONLY concrete verified residual defects, re-run `npm test`, and call `finish`.",
+    "Post-Patch State-Machine & Complexity Stress Branch: Starting from your current working patch, stress-test multi-step state interleaves (20+ mixed apply/update/savepoint/mutate/rollback/compact operations) and N=5,000+ complexity bounds via a `/tmp` or `node -e` probe. Fix any concrete invariant or complexity violation uncovered, verify `npm test` passes, and call `finish`.",
+  ];
+  const EARLY_DIRECTIVES = [
     "Branch 2 (Cross-Layer Invariant & Edge-Case Sweep): A passing visible test typically covers only the surface symptom while 2-4 silent defects remain across coupled barrel-linked modules. Systematically read the remaining active barrel-linked modules not yet edited, audit every invariant in ARCHITECTURE.md (state/index sync on update & delete, nested rollback/restore cloning, tie-break & negative-number ordering, boundary conditions, and O(1)/O(log N) complexity bounds without full rescans), write a quick multi-invariant `node --input-type=module -e` verification probe alongside `npm test`, fix all silent deviations, and call finish.",
     "Branch 3 (Adversarial State-Transition & Complexity Audit): Focus on multi-step state machine interleaves (apply -> update group -> savepoint -> mutate -> rollback -> compact) and large-N asymptotic hot paths. Inspect storage, index, and maintenance layers for shallow reference aliasing, un-restored counters/epochs, or hidden O(N^2) loops, verify with `npm test`, and call finish.",
     "Branch 4 (Minimal Root-Cause & Regression Guard): Verify every caller/callee edge of the modified functions, ensure zero unintended side effects or partial-batch mutations on thrown errors, re-run `npm test`, and call finish.",
   ];
+  const defaultDirectives = forkMode === "post-patch" ? POST_PATCH_DIRECTIVES : EARLY_DIRECTIVES;
   const directives = Array.isArray(given.directives) && given.directives.length > 0
     ? given.directives.map((d) => String(d))
-    : DEFAULT_DIRECTIVES;
+    : defaultDirectives;
   const protectedPrefixes = Array.isArray(given.protectedPaths) && given.protectedPaths.length > 0
     ? given.protectedPaths.map((p) => String(p))
     : ["test/", "tests/", "ARCHITECTURE.md", "package.json"];
@@ -93,7 +136,6 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       `mkdir -p -- ${qShell(dst)} && tar --exclude=.git -cf - -C ${qShell(targetDir)} . | tar -xf - -C ${qShell(dst)}`,
       { timeout: 180_000 },
     );
-    // Symlink node_modules if present in targetDir or its parent so `npm test` works instantly without copying heavy node_modules.
     await tools.shell(
       `if [ ! -e ${qShell(`${dst}/node_modules`)} ] && [ -e ${qShell(`${targetDir}/node_modules`)} ]; then ln -s ${qShell(`${targetDir}/node_modules`)} ${qShell(`${dst}/node_modules`)}; fi`,
       { timeout: 15_000 },
@@ -117,19 +159,28 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     status: string;
     testOk: boolean;
     protectedTouched: boolean;
+    scratchLeft: boolean;
+    sums: Map<string, string>;
     changed: string[];
     made: string[];
     gone: string[];
-    srcLayersEdited: number;
     replayedModelCalls: number;
-    score: number;
+    isTrunk: boolean;
+    pureAdditiveOverTrunk: boolean;
   }
 
   try {
     const initialSums = await sumsAt(targetDir);
     const verifyCmd = await resolveTestCmd(targetDir);
 
-    const evaluateCandidateDir = async (name: string, dir: string, status: string, replayedModelCalls: number): Promise<CandidateEval> => {
+    const evaluateCandidateDir = async (
+      name: string,
+      dir: string,
+      status: string,
+      replayedModelCalls: number,
+      trunkSums?: Map<string, string>,
+      trunkChanged?: string[],
+    ): Promise<CandidateEval> => {
       const now = await sumsAt(dir);
       const changed = [...now].filter(([p, s]) => initialSums.has(p) && initialSums.get(p) !== s).map(([p]) => p).sort();
       const made = [...now.keys()].filter((p) => !initialSums.has(p)).sort();
@@ -144,34 +195,139 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       } else if (allTouched.length === 0) {
         testOk = false;
       }
-      const srcChanged = changed.filter((p) => p.startsWith("src/"));
-      const layers = new Set(srcChanged.map((p) => p.split("/").slice(0, 2).join("/")));
-      // Score: valid passing test without protected/scratch violations dominates (+1000),
-      // followed by clean sub-subsystem layer repair breadth (+25/layer, +8/src file) and clean `done` status (+10).
-      const score =
-        (protectedTouched ? -2000 : 0) +
-        (scratchLeft ? -200 : 0) +
-        (testOk ? 1000 : 0) +
-        (allTouched.length > 0 ? 50 : 0) +
-        layers.size * 25 +
-        Math.min(10, srcChanged.length) * 8 +
-        (status === "done" ? 10 : 0);
+      let pureAdditiveOverTrunk = false;
+      if (trunkSums && trunkChanged && trunkChanged.length > 0 && gone.length === 0 && !scratchLeft) {
+        const keepsAllTrunkEdits = trunkChanged.every((p) => now.get(p) === trunkSums.get(p));
+        const extraSrc = changed.filter((p) => p.startsWith("src/") && !trunkChanged.includes(p));
+        pureAdditiveOverTrunk = keepsAllTrunkEdits && extraSrc.length > 0;
+      }
       return {
         name,
         dir,
         status,
         testOk,
         protectedTouched,
+        scratchLeft,
+        sums: now,
         changed,
         made,
         gone,
-        srcLayersEdited: layers.size,
         replayedModelCalls,
-        score,
+        isTrunk: name === "branch-1",
+        pureAdditiveOverTrunk,
       };
     };
 
-    // Compute per-branch call budgets from explicit args or current remaining budget via ctx.usage().
+    const sameEdits = (a: CandidateEval, b: CandidateEval): boolean => {
+      const aPaths = [...a.changed, ...a.made, ...a.gone];
+      const bPaths = [...b.changed, ...b.made, ...b.gone];
+      if (aPaths.length !== bPaths.length) return false;
+      return aPaths.every((p, i) => p === bPaths[i] && a.sums.get(p) === b.sums.get(p));
+    };
+
+    const diffAgainstInitial = async (cand: CandidateEval, maxChars = 14_000): Promise<string> => {
+      const touched = [...cand.changed, ...cand.made].slice(0, 14);
+      if (touched.length === 0 && cand.gone.length === 0) return "(no file changes)";
+      const parts: string[] = [];
+      let total = 0;
+      for (const rel of touched) {
+        const r = await tools.shell(
+          `diff -u ${qShell(`${targetDir}/${rel}`)} ${qShell(`${cand.dir}/${rel}`)} 2>/dev/null || diff -u /dev/null ${qShell(`${cand.dir}/${rel}`)} 2>/dev/null || true`,
+          { timeout: 15_000 },
+        );
+        const chunk = r.stdout.trim();
+        if (!chunk) continue;
+        const clipped = chunk.length > 3_200 ? `${chunk.slice(0, 3_200)}\n...[diff clipped]` : chunk;
+        if (total + clipped.length > maxChars) break;
+        parts.push(clipped);
+        total += clipped.length;
+      }
+      if (cand.gone.length > 0) parts.push(`Deleted files: ${cand.gone.join(", ")}`);
+      return parts.join("\n\n") || "(binary or empty diff)";
+    };
+
+    /**
+     * Clean-context pairwise diff arbitration when two passing candidates have conflicting edits:
+     * 1. If `judgeWith` is configured and >= 2 calls remain (or 1 call/cand), run `judgeWith` on each candidate;
+     * 2. Otherwise, if `useArbiter` and >= 1 model call + >= 12,000 tokens remain, ask a single clean-context
+     *    `agent.complete({ tools: [] })` arbiter to compare `diff(A)` vs `diff(B)` against ARCHITECTURE.md & task.
+     */
+    const arbitrateConflict = async (candA: CandidateEval, candB: CandidateEval): Promise<{ chosen: CandidateEval; usedArbiter: boolean }> => {
+      const u = await ctx.usage();
+      const callsLeft = u.remaining.calls;
+      const tokensLeft = u.remaining.tokens;
+
+      if (judgeDir !== undefined && (callsLeft === undefined || callsLeft >= 2)) {
+        const runJudgeOn = async (c: CandidateEval) => {
+          const perJudgeCalls = callsLeft !== undefined ? Math.max(1, Math.floor(callsLeft / 2)) : 2;
+          const res = await runner.runProgram({
+            projectDir: judgeDir!,
+            workspaceDir: c.dir,
+            making: false,
+            maxRepairAttempts: 0,
+            ...(judgeModelOpt !== undefined && { model: judgeModelOpt }),
+            budget: { calls: perJudgeCalls },
+            args: {
+              focus: `Task: ${task}\nFiles changed: ${[...c.changed, ...c.made].join(", ") || "none"}`,
+              maxChars: 24_000,
+            },
+          });
+          const rObj = (res.result && typeof res.result === "object" ? res.result : {}) as { approved?: boolean; ok?: boolean; findings?: unknown[]; score?: number };
+          const approved = rObj.approved !== undefined ? Boolean(rObj.approved) : rObj.ok !== undefined ? Boolean(rObj.ok) : res.status === "done";
+          const findingsCount = Array.isArray(rObj.findings) ? rObj.findings.length : 0;
+          const numericScore = typeof rObj.score === "number" ? rObj.score : (approved ? 1 : 0) - findingsCount * 0.25;
+          return { approved, findingsCount, numericScore };
+        };
+        const jA = await runJudgeOn(candA);
+        const jB = await runJudgeOn(candB);
+        if (jA.approved !== jB.approved) return { chosen: jB.approved ? candB : candA, usedArbiter: true };
+        if (jA.numericScore !== jB.numericScore) return { chosen: jB.numericScore > jA.numericScore ? candB : candA, usedArbiter: true };
+        return { chosen: candA, usedArbiter: true };
+      }
+
+      if (useArbiter && (callsLeft === undefined || callsLeft >= 1) && (tokensLeft === undefined || tokensLeft >= 12_000)) {
+        let archDoc = "";
+        for (const doc of ["ARCHITECTURE.md", "README.md"]) {
+          if (initialSums.has(doc)) {
+            const rd = await workspace.read(doc).catch(() => "");
+            if (rd) { archDoc = rd.slice(0, 6_000); break; }
+          }
+        }
+        const [diffA, diffB] = await Promise.all([diffAgainstInitial(candA), diffAgainstInitial(candB)]);
+        const sys = "You are a clean-context software patch arbiter. Both Candidate A and Candidate B pass the visible test suite, so you must judge silent cross-module invariants, state-machine/rollback completeness, schema/epoch & negative-number edge cases, asymptotic complexity, and absence of regressions. End your response with `VERDICT: A` or `VERDICT: B`.";
+        const ask = [
+          `[Task]\n${task}`,
+          ...(archDoc ? [`[Architecture & Invariants]\n${archDoc}`] : []),
+          `[Candidate A (${candA.name}: ${candA.changed.length} files changed)]\n${diffA}`,
+          `[Candidate B (${candB.name}: ${candB.changed.length} files changed)]\n${diffB}`,
+          `Compare Candidate A and Candidate B strictly on correctness across silent invariants and edge cases (prefer the candidate that fixes genuine cross-module defects without introducing regressions or partial hacks; if Candidate B's extra changes look speculative or break an invariant Candidate A preserved, choose A). Reply briefly (<= 6 lines) and end with \`VERDICT: A\` or \`VERDICT: B\`.`,
+        ].join("\n\n");
+        try {
+          const reply = await agent.complete({
+            system: sys,
+            messages: [{ role: "user", content: ask }],
+            tools: [],
+            maxTokens: 600,
+            ...(judgeModelOpt !== undefined && { model: judgeModelOpt }),
+          });
+          const text = reply.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+          const m = /VERDICT:\s*([AB])\b/i.exec(text);
+          if (m) {
+            return { chosen: m[1].toUpperCase() === "B" ? candB : candA, usedArbiter: true };
+          }
+        } catch {
+          // Budget spent or provider error: fall through to conservative trunk preference.
+        }
+      }
+
+      // Conservative 0-call fallback: when conflicting edits cannot be arbitrated, prefer pure-additive/clean `done` or the deeper trunk (`candA`) so unverified shallow edits never clobber a completed trunk patch.
+      if (candB.status === "done" && candA.status !== "done" && !candB.scratchLeft) {
+        return { chosen: candB, usedArbiter: false };
+      }
+      return { chosen: candA, usedArbiter: false };
+    };
+
+    // --- Budget Allocation ---
     const usage0 = await ctx.usage();
     const remTotal = usage0.remaining.calls;
     const explicitTrunkCalls = given.trunkCalls !== undefined ? Math.max(1, Math.floor(Number(given.trunkCalls))) : undefined;
@@ -179,11 +335,15 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     let trunkCalls = explicitTrunkCalls;
     let perBranchCalls = explicitBranchCalls;
     if (trunkCalls === undefined && remTotal !== undefined && Number.isFinite(remTotal)) {
-      if (branchCount === 1) {
+      if (branchCount === 1 || remTotal <= 3) {
         trunkCalls = remTotal;
+      } else if (forkMode === "post-patch") {
+        // Post-patch geometry: give the trunk deep sequential headroom (e.g. 5 of 7 calls) to complete multi-fault edits;
+        // Branch 2 inherits all K<=5 trunk turns at $0.00 via `forkFrom` and uses the remaining 2+ calls for post-patch verification/sweeps.
+        const postPatchReserve = Math.min(2 * (branchCount - 1), Math.max(1, Math.floor(remTotal * 0.32)));
+        trunkCalls = Math.max(2, remTotal - postPatchReserve);
       } else {
-        // Allocate trunk ~ceil((remTotal + branchCount - 1) / branchCount) so trunk + (B-1)*fork fits cleanly inside remTotal.
-        // Example: remTotal=7, B=2 -> trunkCalls=4, perBranchCalls=3 (giving Branch 2 1 replayed + 3 live = 4 effective turns!).
+        // Early-fork geometry: split trunk ~ceil((remTotal + 1) / branchCount) (e.g. 4 + 3 at remTotal=7, B=2).
         trunkCalls = Math.max(2, Math.ceil((remTotal + 1) / branchCount));
         if (perBranchCalls === undefined) {
           perBranchCalls = Math.max(1, Math.floor((remTotal - trunkCalls) / (branchCount - 1)));
@@ -191,7 +351,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       }
     }
 
-    // --- Branch 1: Trunk Trajectory (records the shared orientation & Turn-1 tool exploration journal) ---
+    // --- Branch 1: Trunk Trajectory ---
     const branch1Dir = `${scratchRoot}/branch-1`;
     await copyCleanWorkspace(branch1Dir);
     const trunkRes = await runner.runProgram({
@@ -208,24 +368,32 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     const trunkDigest = trunkRunId ? await runner.summarizeJournal(workerDir, { run: trunkRunId }).catch(() => null) : null;
     const trunkModelTurns = trunkDigest ? Object.values(trunkDigest.models).reduce((s, v) => s + v.calls, 0) : 0;
 
-    const candidates: CandidateEval[] = [
-      await evaluateCandidateDir("branch-1", branch1Dir, trunkRes.status, 0),
-    ];
+    const trunkEval = await evaluateCandidateDir("branch-1", branch1Dir, trunkRes.status, 0);
+    const candidates: CandidateEval[] = [trunkEval];
     let totalReplayedModelCalls = 0;
 
-    // --- Branches 2..B: Stage 3 Zero-Cost Prefix-Replayed Forked Trajectories (`forkFrom`) ---
-    const canFork = branchCount > 1 && trunkRunId !== undefined && trunkModelTurns > forkAfter;
+    // Determine fork cut point:
+    // - "post-patch": replay ALL `trunkModelTurns` (`K`) at $0.00 (including all trunk writes, intercepting any Turn-K `finish` inside `coding-harness` so Turn K+1 continues live on top of the trunk patch!).
+    // - "early": replay `explicitForkAfter ?? 1` turns (`modelCalls: 1`) and diverge from Turn 2.
+    const forkCut = forkMode === "post-patch"
+      ? (explicitForkAfter !== undefined ? Math.min(explicitForkAfter, Math.max(1, trunkModelTurns)) : trunkModelTurns)
+      : (explicitForkAfter ?? 1);
+    const canFork = branchCount > 1 && trunkRunId !== undefined && (forkMode === "post-patch" ? trunkModelTurns >= 1 : trunkModelTurns > forkCut);
+
     if (canFork) {
       for (let b = 2; b <= branchCount; b++) {
         const uNow = await ctx.usage();
         const remNow = uNow.remaining.calls;
         if (remNow !== undefined && remNow < 1) break;
+        const remainingBranches = branchCount - b + 1;
+        const autoBranchCap = remNow !== undefined ? Math.max(1, Math.floor(remNow / remainingBranches)) : undefined;
         const bCalls = perBranchCalls !== undefined
           ? (remNow !== undefined ? Math.min(perBranchCalls, remNow) : perBranchCalls)
-          : remNow;
+          : autoBranchCap;
         const bDir = `${scratchRoot}/branch-${b}`;
         await copyCleanWorkspace(bDir);
         const directive = directives[(b - 2) % directives.length];
+        const forkTurnsArg = baseTurns !== undefined ? Math.max(baseTurns, forkCut + (bCalls ?? 4) + 2) : forkCut + (bCalls ?? 4) + 2;
         const forkRes = await runner.runProgram({
           projectDir: workerDir,
           workspaceDir: bDir,
@@ -235,13 +403,14 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
           ...(bCalls !== undefined && { budget: { calls: bCalls } }),
           forkFrom: {
             run: trunkRunId,
-            modelCalls: forkAfter,
+            modelCalls: forkCut,
             reapplyWrites: true,
           },
           args: {
             ...baseWorkerArgs,
+            turns: forkTurnsArg,
             branchNote: directive,
-            branchAtTurn: forkAfter + 1,
+            branchAtTurn: forkCut + 1,
           },
         });
         const forkHist = await runner.readHistory(workerDir, { runs: 1 });
@@ -249,7 +418,9 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         const forkDig = forkRunId ? await runner.summarizeJournal(workerDir, { run: forkRunId }).catch(() => null) : null;
         const repModels = forkDig?.forkedFrom?.modelCallsReplayed ?? 0;
         totalReplayedModelCalls += repModels;
-        candidates.push(await evaluateCandidateDir(`branch-${b}`, bDir, forkRes.status, repModels));
+        candidates.push(
+          await evaluateCandidateDir(`branch-${b}`, bDir, forkRes.status, repModels, trunkEval.sums, trunkEval.changed),
+        );
       }
     }
 
@@ -257,35 +428,73 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       await ctx.fail(trunkRes.reason ?? "All trajectory branches failed without producing workspace edits.");
     }
 
-    // --- $0 Non-Conflicting Disjoint-File Patch Union Candidate (`merged`) ---
-    const cleanEdited = candidates.filter((c) => !c.protectedTouched && (c.changed.length + c.made.length) > 0);
-    let mergedAdded = false;
+    // --- Stage A: $0 Non-Conflicting Disjoint-File Patch Union Candidate (`merged`) ---
+    // Note: form `cleanEdited` WITHOUT requiring single-branch `testOk`, because two branches may each fix
+    // complementary halves of a multi-fault test suite such that ONLY their disjoint union passes `npm test`!
+    const cleanEdited = candidates
+      .filter((c) => !c.protectedTouched && !c.scratchLeft && (c.changed.length + c.made.length + c.gone.length) > 0)
+      .sort((a, b) => Number(b.testOk) - Number(a.testOk));
+    const validPassing = candidates.filter((c) => c.testOk && !c.protectedTouched && !c.scratchLeft && (c.changed.length + c.made.length + c.gone.length) > 0);
+    let mergedCand: CandidateEval | undefined;
     if (cleanEdited.length >= 2) {
-      const sortedClean = [...cleanEdited].sort((a, b) => b.score - a.score);
-      const primary = sortedClean[0];
-      const secondary = sortedClean[1];
-      const primarySet = new Set([...primary.changed, ...primary.made, ...primary.gone]);
-      const extraCleanFiles = secondary.changed.filter((p) => p.startsWith("src/") && !primarySet.has(p));
-      if (extraCleanFiles.length > 0) {
-        const mergeDir = `${scratchRoot}/branch-merged`;
-        await tools.shell(
-          `mkdir -p -- ${qShell(mergeDir)} && tar -cf - -C ${qShell(primary.dir)} . | tar -xf - -C ${qShell(mergeDir)}`,
-          { timeout: 120_000 },
-        );
-        for (const rel of extraCleanFiles) {
-          await tools.shell(`cp -f -- ${qShell(`${secondary.dir}/${rel}`)} ${qShell(`${mergeDir}/${rel}`)}`, { timeout: 15_000 });
-        }
-        const mergedEval = await evaluateCandidateDir(`${primary.name}+${secondary.name}`, mergeDir, "done", 0);
-        if (mergedEval.testOk && !mergedEval.protectedTouched) {
-          candidates.push(mergedEval);
-          mergedAdded = true;
+      const primary = cleanEdited[0];
+      const secondary = cleanEdited[1];
+      if (!sameEdits(primary, secondary) && !(secondary.testOk && secondary.pureAdditiveOverTrunk)) {
+        const primarySet = new Set([...primary.changed, ...primary.made, ...primary.gone]);
+        const conflicting = [...secondary.changed, ...secondary.made, ...secondary.gone].some((p) => primarySet.has(p) && primary.sums.get(p) !== secondary.sums.get(p));
+        const extraCleanFiles = secondary.changed.filter((p) => p.startsWith("src/") && !primarySet.has(p));
+        if (!conflicting && extraCleanFiles.length > 0) {
+          const mergeDir = `${scratchRoot}/branch-merged`;
+          await tools.shell(
+            `mkdir -p -- ${qShell(mergeDir)} && tar -cf - -C ${qShell(primary.dir)} . | tar -xf - -C ${qShell(mergeDir)}`,
+            { timeout: 120_000 },
+          );
+          for (const rel of extraCleanFiles) {
+            await tools.shell(`cp -f -- ${qShell(`${secondary.dir}/${rel}`)} ${qShell(`${mergeDir}/${rel}`)}`, { timeout: 15_000 });
+          }
+          const mEval = await evaluateCandidateDir(
+            [primary.name, secondary.name].sort().join("+"),
+            mergeDir,
+            "done",
+            0,
+            trunkEval.sums,
+            trunkEval.changed,
+          );
+          if (mEval.testOk && !mEval.protectedTouched && !mEval.scratchLeft) {
+            mergedCand = mEval;
+          }
         }
       }
     }
 
-    // Pick highest-scoring candidate and commit its workspace modifications cleanly to `targetDir`.
-    candidates.sort((a, b) => b.score - a.score);
-    const best = candidates[0];
+    // --- Stage B: Select Winner (Disjoint Union -> Pure Additive Post-Patch Superset -> Clean-Context Conflict Arbitration -> Safe Trunk Fallback) ---
+    let best: CandidateEval | undefined;
+    let arbitrated = false;
+
+    if (mergedCand !== undefined) {
+      best = mergedCand;
+    } else if (validPassing.length === 0) {
+      const fallbackPool = candidates.filter((c) => !c.protectedTouched && (c.changed.length + c.made.length + c.gone.length) > 0);
+      best = fallbackPool[0] ?? trunkEval;
+    } else if (validPassing.length === 1) {
+      best = validPassing[0];
+    } else {
+      let current = validPassing[0];
+      for (let i = 1; i < validPassing.length; i++) {
+        const challenger = validPassing[i];
+        if (sameEdits(current, challenger)) continue;
+        if (current.isTrunk && challenger.pureAdditiveOverTrunk) {
+          // Challenger preserved 100% of trunk's edited files byte-for-byte and cleanly patched extra coupled src/ module(s) while passing tests.
+          current = challenger;
+          continue;
+        }
+        const arb = await arbitrateConflict(current, challenger);
+        if (arb.usedArbiter) arbitrated = true;
+        current = arb.chosen;
+      }
+      best = current;
+    }
+
     if (best && (best.changed.length + best.made.length + best.gone.length > 0) && !best.protectedTouched) {
       for (const rel of best.gone) {
         await tools.shell(`rm -f -- ${qShell(`${targetDir}/${rel}`)}`, { timeout: 15_000 });
@@ -301,9 +510,11 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
 
     await ctx.done({
       winner: best?.name ?? "branch-1",
-      branchesRun: candidates.filter((c) => !c.name.includes("+")).length,
+      forkMode,
+      branchesRun: candidates.length,
       replayedModelCalls: totalReplayedModelCalls,
-      merged: Boolean(mergedAdded && best?.name.includes("+")),
+      merged: Boolean(mergedCand !== undefined && best?.name === mergedCand.name),
+      arbitrated,
       filesChanged: best ? [...best.changed, ...best.made].sort() : [],
     });
   } finally {

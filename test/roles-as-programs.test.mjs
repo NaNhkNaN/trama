@@ -708,3 +708,103 @@ test("a writer and a fixer that are not handed the API a program has have it the
   assert.ok(asked[2].includes("\n\nRuntime API:\nTHE API AS HANDED\n\nExamples:\n") && !asked[2].includes(RUNTIME_TYPES));
   assert.ok(asked[3].includes("\nRuntime types:\nTHE API AS HANDED\n\nBroken program:\n") && !asked[3].includes(RUNTIME_TYPES));
 });
+
+test("under tight token budgets and multi-file projects, built-in writer and fixer switch to compact typings, inline sibling module digests, and self-heal via zero-call preflight", async (t) => {
+  const it = scene(t, { maxRepairAttempts: 1 });
+  cpSync(WRITER, it.at("a-writer"), { recursive: true });
+  cpSync(FIXER, it.at("a-fixer"), { recursive: true });
+
+  const work = makeTempDir("trama-roles-tight-");
+  t.after(() => cleanupTempDir(work));
+  createProjectFixture(work, {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nimport { computeOld } from "./lib/index.js";\nawait ctx.done({ val: computeOld(4) });\n`,
+    metaInput: { prompt: "Scale input using lib and policy.", args: { n: 4 } },
+  });
+  writeJson(join(work, "meta.json"), {
+    ...readJson(join(work, "meta.json")),
+    description: "Scales n by policy factor.",
+    parameters: { n: "number" },
+    returns: { total: "number", tag: "string" },
+  });
+  mkdirSync(join(work, "lib"), { recursive: true });
+  mkdirSync(join(work, "data"), { recursive: true });
+  writeText(join(work, "lib", "index.ts"), `export * from "./scale.js";\n`);
+  writeText(join(work, "lib", "scale.ts"), `export function applyScale(n: number, mult: number): number { return n * mult; }\n`);
+  writeText(join(work, "data", "policy.json"), JSON.stringify({ mult: 3, tag: "scaled" }));
+
+  // 1. Test `program-writer` under `{ calls: 2, tokens: 25_000 }`:
+  //    Draft 1 omits `tag` from `ctx.done(...)` (failing $0 preflight against meta.json `returns`), triggering self-healing Draft 2!
+  const writerCalls = [];
+  llm.ask = async (prompt, call) => {
+    writerCalls.push({ prompt, system: call.system, tools: call.tools });
+    call.used?.({ model: "fake/plain", input: 900, output: 120, cacheRead: 0, cacheWrite: 0, cost: 0.001 });
+    if (writerCalls.length === 1) {
+      return `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ total: 12 });\n`;
+    }
+    return [
+      `import { ctx, tools } from "@trama-dev/runtime";`,
+      `import { applyScale } from "./lib/index.js";`,
+      `const { n } = ctx.input.args as { n: number };`,
+      `const pol = JSON.parse(await tools.read("data/policy.json")) as { mult: number; tag: string };`,
+      `await ctx.done({ total: applyScale(n, pol.mult), tag: pol.tag });`,
+    ].join("\n");
+  };
+
+  const wrote = await it.inHome(() =>
+    runProgram({
+      projectDir: it.at("a-writer"),
+      workspaceDir: work,
+      budget: { calls: 2, tokens: 25_000 },
+      args: { prompt: "Compute total and tag using lib/index.js and data/policy.json.", program: readFileSync(join(work, "program.ts"), "utf-8"), kept: true, types: RUNTIME_TYPES },
+      timeout: 30_000,
+    })
+  );
+  assert.equal(wrote.status, "done", wrote.reason);
+  assert.equal(writerCalls.length, 2, "zero-call preflight must catch missing `tag` return field and retry once");
+  assert.equal(writerCalls[0].system.includes(RUNTIME_TYPES), false, "tight token budget must substitute compact runtime cheat-sheet");
+  assert.match(writerCalls[0].system, /applyScale/);
+  assert.match(writerCalls[0].system, /data\/policy\.json/);
+  assert.deepEqual(writerCalls[0].tools, []);
+  assert.match(writerCalls[1].prompt, /Preflight validation on your first draft failed/);
+
+  // 2. Test `program-fixer` under `{ calls: 2, tokens: 25_000 }`:
+  //    Draft 1 throws at runtime on default args, $0 preflight catches it, Draft 2 returns valid multi-file repair!
+  const fixerCalls = [];
+  llm.repair = async (prompt, call) => {
+    fixerCalls.push({ prompt, tools: call.tools });
+    call.used?.({ model: "fake/plain", input: 850, output: 110, cacheRead: 0, cacheWrite: 0, cost: 0.001 });
+    if (fixerCalls.length === 1) {
+      return `import { ctx } from "@trama-dev/runtime";\nthrow new Error("draft 1 still broken");\n`;
+    }
+    return [
+      `import { ctx, tools } from "@trama-dev/runtime";`,
+      `import { applyScale } from "./lib/index.js";`,
+      `const { n } = ctx.input.args as { n: number };`,
+      `const pol = JSON.parse(await tools.read("data/policy.json")) as { mult: number; tag: string };`,
+      `await ctx.done({ total: applyScale(n, pol.mult), tag: pol.tag });`,
+    ].join("\n");
+  };
+
+  const fixed = await it.inHome(() =>
+    runProgram({
+      projectDir: it.at("a-fixer"),
+      workspaceDir: work,
+      budget: { calls: 2, tokens: 25_000 },
+      args: {
+        program: readFileSync(join(work, "program.ts"), "utf-8"),
+        error: "SyntaxError: The requested module './lib/index.js' does not provide an export named 'computeOld'",
+        kept: true,
+        types: RUNTIME_TYPES,
+      },
+      timeout: 30_000,
+    })
+  );
+  assert.equal(fixed.status, "done", fixed.reason);
+  assert.equal(fixerCalls.length, 2, "zero-call preflight must catch broken repair draft 1 and mend on draft 2");
+  assert.equal(fixerCalls[0].prompt.includes(RUNTIME_TYPES), false, "tight token budget must omit 20k RUNTIME_TYPES");
+  assert.match(fixerCalls[0].prompt, /applyScale/);
+  assert.match(fixerCalls[0].prompt, /data\/policy\.json/);
+  assert.deepEqual(fixerCalls[0].tools, []);
+  assert.match(fixerCalls[1].prompt, /Preflight check on your first repair draft failed/);
+  assert.match(fixed.result.program, /applyScale/);
+});

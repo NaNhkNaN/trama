@@ -1,29 +1,35 @@
 {
-  "description": "Prefix-replayed parallel trajectory forking harness: runs a primary worker trunk trajectory, forks divergent hypothesis branches at $0 prefix cost via Runtime Stage 3 forkFrom, verifies all branches with $0 test & non-conflicting patch union arbitration, and commits the winning workspace.",
+  "description": "Prefix-replayed trajectory forking harness: runs a deep primary trunk trajectory, replays its prefix + workspace edits at $0.00 via Runtime Stage 3 (`forkFrom`) for post-patch adversarial verification or early parallel exploration, and settles via $0 disjoint patch union or clean-context pairwise diff arbitration.",
   "parameters": {
-    "task?": "string: task prompt passed to the underlying coding worker",
-    "worker?": "string: worker project name to run and fork (default: coding-harness)",
-    "workerArgs?": "object: base arguments passed to the worker project",
+    "task?": "string: task instructions for the codebase in workspace",
+    "worker?": "string: worker harness project name (default: coding-harness)",
+    "workerArgs?": "object: optional extra arguments forwarded to the worker harness",
     "model?": "string: optional provider/model override",
-    "turns?": "number: max turns per worker trajectory",
-    "branches?": "number: total parallel trajectories including the trunk (1..4, default: 2)",
-    "forkAfterModelCalls?": "number: number of initial model turns replayed from the trunk journal at $0 before diverging live (default: 1)",
-    "trunkCalls?": "number: optional model-call budget for the trunk branch",
-    "branchCalls?": "number: optional live model-call budget for each forked branch",
-    "testCommand?": "string: optional verification command overriding npm test",
-    "directives?": ["string"],
-    "protectedPaths?": ["string"],
-    "dryRun?": "boolean: validate worker resolution without running models"
+    "turns?": "number: max turns per branch",
+    "branches?": "number: total trajectory branches including the trunk (2..4, default: 2)",
+    "forkMode?": "string: \"post-patch\" (default: replay full trunk + edits at $0 for post-patch residual invariant sweep) or \"early\" (fork after Turn 1)",
+    "forkAfterModelCalls?": "number: explicit number of initial model turns replayed at $0 across forked branches",
+    "trunkCalls?": "number: optional model-call budget cap for branch 1 (trunk)",
+    "branchCalls?": "number: optional live model-call budget cap for each forked branch",
+    "judgeWith?": "string: optional clean-context auditor/verifier project used to arbitrate conflicting passing branches",
+    "judgeModel?": "string: optional provider/model override for clean-context diff arbitration",
+    "arbiter?": "boolean: enable 1-call clean-context pairwise diff arbitration on conflicting edits when calls remain (default: true)",
+    "testCommand?": "string: optional shell command to score finished branches (defaults to `npm test` when package.json defines a real test script)",
+    "directives?": ["string: branch-specific hypothesis / verification directives for branches 2..N"],
+    "protectedPaths?": ["string: path prefixes branches must not modify (default: test/, tests/, ARCHITECTURE.md, package.json)"],
+    "dryRun?": "boolean: return immediately without model calls for $0 validation"
   },
   "returns": {
-    "winner": "string: winning branch identifier (or merged union)",
-    "branchesRun": "number: number of distinct trajectories executed",
-    "replayedModelCalls": "number: total model turns answered from journal prefix replay at $0",
-    "merged": "boolean: whether a non-conflicting cross-branch patch union won verification",
+    "winner": "string",
+    "forkMode": "string",
+    "branchesRun": "number",
+    "replayedModelCalls": "number",
+    "merged": "boolean",
+    "arbitrated": "boolean",
     "filesChanged": ["string"]
   },
   "input": {
-    "prompt": "Say what is to be done: trama run <this project> --workspace <dir> --arg task=\"…\"",
+    "prompt": "Solve the workspace task using prefix-replayed trajectory forking and clean-context arbitration.",
     "args": {}
   },
   "createdAt": "2026-12-24T00:00:00.000Z"

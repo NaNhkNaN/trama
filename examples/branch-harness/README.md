@@ -1,7 +1,17 @@
 # branch-harness
 
-An official Runtime Stage 3 (`RunOptions.forkFrom`) coordinator that eliminates single-trajectory lock-in under tight model budgets:
+Prefix-replayed trajectory forking harness built on Runtime Stage 3 (`RunOptions.forkFrom`), supporting two geometries:
 
-1. **Trunk Run (`branch-1`)**: Runs `worker` (default `coding-harness`) on an isolated copy of the workspace, recording the initial repository orientation, barrel-resolved module slice, and Turn-1 tool exploration in its journal.
-2. **Zero-Cost Prefix-Replayed Forks (`branch-2..B`)**: Forks additional branches via `runProgram({ ..., forkFrom: { projectDir: workerDir, run: trunkRunId, modelCalls: 1, reapplyWrites: true } })`. Turn 1 is replayed from the trunk's journal in milliseconds at **$0.00 and 0 model calls**, and Turn 2 diverges live under an orthogonal verification directive (`branchNote`).
-3. **`$0` Tournament & Disjoint-Patch Union Arbitration**: Verifies all completed branch workspaces against `npm test` and protected-path invariants, checks whether complementary passing branches merge cleanly across disjoint `src/` modules, and syncs the winning workspace back to the target directory.
+1. **`forkMode: "post-patch"` (default)** — Allocates deep sequential headroom to the trunk (`branch-1`, e.g. `5` of `7` calls) so incremental models complete multi-fault repairs without depth starvation, then replays **all `K` trunk turns + workspace edits at `$0.00` and `0` metered calls** (`reapplyWrites: true`) to fork an adversarial post-patch sweep (`branch-2`) that hunts residual cross-layer invariants on top of the trunk patch.
+2. **`forkMode: "early"`** — Replays the trunk's Turn-1 orientation & exploration prefix (`forkAfterModelCalls: 1`) at `$0.00` across parallel hypothesis branches (`branch-2..N`).
+
+Settlement uses a three-stage arbiter:
+- `$0` test & protected-file gate + `$0` non-conflicting disjoint-file patch union (`branch-1+branch-2`);
+- Pure additive post-patch superset promotion when `branch-2` preserves 100% of `branch-1`'s edited files byte-for-byte and cleanly patches additional coupled `src/` modules;
+- Clean-context pairwise diff arbitration (`judgeWith` subprogram or `1`-call `agent.complete` diff review) when two passing branches have conflicting edits and `>= 1` call remains (falling back safely to the deeper trunk when `0` calls remain).
+
+```bash
+trama examples coding-harness
+trama examples branch-harness
+trama run branch-harness --workspace /path/to/repo --arg task="Fix all cross-module defects"
+```
