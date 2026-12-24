@@ -168,11 +168,11 @@ export interface RunOptions {
   checkWith?: string;
   /**
    * `false`: the run is given no way to make projects, or change them —
-   * `createProject`, `updateProject`, `addVersion` and `rollbackProject`
-   * are refused in its program, and in every run it starts, whatever that
-   * is started with: a run is not given what its asker does not have. (A
-   * run that checks, fixes or writes is started so by the runner.) For a
-   * run whose work is to be judged beside others': what it is judged
+   * `createProject`, `updateProject`, `addVersion`, `rollbackProject` and
+   * `deleteProject` are refused in its program, and in every run it starts,
+   * whatever that is started with: a run is not given what its asker does not
+   * have. (A run that checks, fixes or writes is started so by the runner.)
+   * For a run whose work is to be judged beside others': what it is judged
    * among is then as it was when it began.
    *
    * Whatever is said here, a run's makings never reach the project that
@@ -361,7 +361,9 @@ export type MakeRequest =
   /** A project made as a copy of a directory that is a project (see `copyProject`): nothing is run for it. */
   | { kind: "copy"; name: string; from: string }
   /** One thing that stands for a project set, or taken out where there is no `text` (see `setForProject`): by a key, as a command line says it. */
-  | { kind: "set"; name: string; key: string; text?: string };
+  | { kind: "set"; name: string; key: string; text?: string }
+  /** Remove a project from the active projects directory (see `deleteProject`). */
+  | { kind: "delete"; name: string };
 
 /** A version that was made: its number in the project's history. */
 export interface VersionMade { version: number }

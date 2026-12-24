@@ -20,7 +20,7 @@ import { describeProject as describeHere, describeProjects as describeAllHere } 
 import type { ProjectDescription } from "./contract.js";
 import type { ProgramResult, RunOptions, ReplayAllResult, ReplayOptions, ReplayResult, TramaConfig } from "./runner-types.js";
 import type { Workspace } from "./types.js";
-import { making, saidOfRollback as formatRollback, createHere, updateHere, addVersionHere, setHere, rollbackHere, copyHere } from "./project-mutations.js";
+import { making, saidOfRollback as formatRollback, createHere, updateHere, addVersionHere, setHere, rollbackHere, copyHere, deleteHere } from "./project-mutations.js";
 
 export { projectsDir, resolveProject, setConfig, validateProjectName, withProjectsDir } from "./project.js";
 export { checkedBudget, tighterBudget } from "./budget.js";
@@ -357,9 +357,9 @@ export function programGuide(): string {
     `It is the project's, and not its program's: an update of the program does not change it — unless whoever asks for the update says what it is to be from then on (trama update --contract). A version is a program and what the project took and gave when it was made: trama rollback goes back to both, and a version is run by its number (--at-version) under its own.\n\n` +
     `A program you wrote yourself is made a project by trama create <name> "<what it is for>" --program <file> (with --contract and --arg, as it needs them): it is validated as it is, and is the project's first version — and one that is there is given a version more by trama add-version <name> <file>. A program does the same of its runner: createProject(name, prompt, { program }), addVersion(name, source).\n\n` +
     `Whole programs to start from — a harness, the loop that improves a project, a judge of a run — come with the command line: trama examples.\n\n` +
-    `A project is made as a copy of another — one of yours by its name, or a directory that is a project by its path — by trama copy <project> <name>: all that is in it, but the record of its runs. A program does the same of its runner: copyProject(from, name).\n\n` +
+    `A project is made as a copy of another — one of yours by its name, or a directory that is a project by its path — by trama copy <project> <name>: all that is in it, but the record of its runs. A program does the same of its runner: copyProject(from, name). A project that is no longer wanted is removed by trama delete <name>, or deleteProject(name).\n\n` +
     `What stands for a project beside its program — who checks its runs ("checkWith"), who validates its versions ("validateWith"), its model, and its own arguments — is set by trama config --project <name> <key> <value> (an argument of its own by args.<name>). A program does the same of its runner: setForProject(name, key, text). In a run it is the runner that sets it: nothing of what judges the run, and not who checks or validates the run's own project.\n\n` +
-    `Import runProgram, readHistory, createProject, updateProject, addVersion, rollbackProject, copyProject and setForProject from "@trama-dev/runtime/runner". Nested runs and project changes go through the parent runner.\n\n` +
+    `Import runProgram, readHistory, createProject, updateProject, addVersion, rollbackProject, copyProject, deleteProject and setForProject from "@trama-dev/runtime/runner". Nested runs and project changes go through the parent runner.\n\n` +
     `The runtime's API:\n${RUNTIME_TYPES}\n\n` +
     `Programs, for what one looks like:\n${examples}`
   );
@@ -535,6 +535,21 @@ export async function copyProject(from: string, name: string, options?: { signal
     () => ({ body: { name, from: resolvedNamed(from) }, signal: options?.signal }));
 }
 
+/**
+ * Remove a project by its name in the active `projectsDir()` (unlinking a
+ * symlinked project entry without touching its target, or removing a real
+ * project directory and its history).
+ *
+ * Called from inside a running program it is carried out by that program's
+ * runner, as a making is: on the run's record, refused when `making` is false,
+ * and never reaching what judges or fixes the run (`Beyond`) or any project
+ * currently running in the asking run's call stack (`Line`).
+ */
+export async function deleteProject(name: string, options?: { signal?: AbortSignal }): Promise<void> {
+  await dispatch("/project/delete", () => deleteHere(name, { signal: options?.signal }),
+    () => ({ body: { name }, signal: options?.signal }));
+}
+
 export async function listProjects(): Promise<void> {
   const dir = projectsDir();
   if (!existsSync(dir)) {
@@ -544,7 +559,7 @@ export async function listProjects(): Promise<void> {
 
   // (What can be run by its name is listed by it: a project reached through a link among them.)
   const entries = readdirSync(dir, { withFileTypes: true })
-    .filter(e => isDirectory(join(dir, e.name)));
+    .filter(e => !e.name.startsWith(".trama-") && isDirectory(join(dir, e.name)));
 
   if (entries.length === 0) {
     console.log("No projects found.");

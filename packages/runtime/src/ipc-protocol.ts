@@ -13,7 +13,7 @@ export type Endpoint = keyof Routes;
 const runnerCalls = {
   "/run/program": "lasting", "/run/stop": "stop",
   "/project/create": "lasting", "/project/update": "lasting", "/project/version": "lasting",
-  "/project/rollback": "lasting", "/project/copy": "lasting", "/project/set": "lasting",
+  "/project/rollback": "lasting", "/project/copy": "lasting", "/project/set": "lasting", "/project/delete": "lasting",
   "/project/replay": "lasting",
   "/project/history": "read", "/project/digest": "read", "/project/mark": "read", "/project/describe": "read",
 } as const satisfies Record<Extract<Endpoint, `/run/${string}` | `/project/${string}`>, "lasting" | "read" | "stop">;
@@ -33,6 +33,7 @@ interface SpecificReplies {
   "/project/rollback": RolledBack;
   "/project/copy": ProjectCopied;
   "/project/set": void;
+  "/project/delete": void;
   "/agent/complete": ModelReply;
 }
 

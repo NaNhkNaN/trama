@@ -239,7 +239,7 @@ export function describeProjects(): ProjectDescription[] {
   const dir = projectsDir();
   if (!existsSync(dir)) return [];
   return readdirSync(dir).sort()
-    .filter((name) => isDirectory(join(dir, name)) && hasProjectMeta(join(dir, name)))
+    .filter((name) => !name.startsWith(".trama-") && isDirectory(join(dir, name)) && hasProjectMeta(join(dir, name)))
     .map((name) => {
       try {
         return described(join(dir, name));

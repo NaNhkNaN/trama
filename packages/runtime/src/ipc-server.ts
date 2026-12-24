@@ -476,6 +476,10 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
       { name: "string", key: "string", text: "optional string", id: "optional string" },
       ({ id, ...asked }, connectionClosed, { seq }) => lasting(id, connectionClosed, stop => make({ kind: "set", ...asked }, stop, seq)),
     ),
+    "/project/delete": route(
+      { name: "string", id: "optional string" },
+      ({ id, ...asked }, connectionClosed, { seq }) => lasting(id, connectionClosed, stop => make({ kind: "delete", ...asked }, stop, seq)),
+    ),
     // What a program reads of a project's history, it reads by its runner — files though they are, which it
     // could read itself: so it is on the run's record, and a replay is told what the run was told, and not
     // what the history has come to since. The same of the mark by which runs on record are found.

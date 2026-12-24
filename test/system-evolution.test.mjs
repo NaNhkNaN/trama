@@ -8,9 +8,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describeProject, projectsDir, readHistory, runProgram } from "../packages/runtime/dist/index.js";
+import { deleteProject, describeProject, describeProjects, projectsDir, readHistory, replayProgram, runProgram } from "../packages/runtime/dist/index.js";
 import { user } from "./pi-user.mjs";
 import {
   REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, readJson, withEnv, writeJson,
@@ -875,4 +875,286 @@ test("examples/code-auditor and adaptive examples/coding-harness integrate ctx.u
   assert.equal(largeRun.status, "done", largeRun.reason);
   assert.match(workerPrompts[0], /\[Large codebase notice: src\/ has 6 modules — full source preload skipped/, ">48KB repo must skip full src/ preload");
   assert.doesNotMatch(workerPrompts[0], /XXXXX/, ">48KB repo must not dump raw src/ bodies into Turn 1");
+});
+
+test("deleteProject enforces making, Beyond judge protection, Line active-stack protection, symlink target preservation, and deterministic replay", async (t) => {
+  const it = await user(t);
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "anthropic", model: "claude-haiku-5-5", maxRepairAttempts: 0 }));
+  const at = (name) => join(it.agentDir, ".trama", "projects", name);
+
+  createProjectFixture(at("obsolete-tool"), {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ ok: true });\n`,
+  });
+  createProjectFixture(at("judge"), {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ ok: true, score: 1 });\n`,
+  });
+
+  // External project reached via a symlink in projectsDir: deleteProject must unlink the link without touching externalDir
+  const externalDir = makeTempDir("trama-ext-proj-");
+  t.after(() => cleanupTempDir(externalDir));
+  createProjectFixture(externalDir, {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ ext: true });\n`,
+  });
+  symlinkSync(externalDir, at("linked-tool"));
+
+  createProjectFixture(at("child-cleaner"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      import { deleteProject } from "@trama-dev/runtime/runner";
+      const { target } = ctx.input.args as { target: string };
+      try {
+        await deleteProject(target);
+        await ctx.done({ deleted: true });
+      } catch (err) {
+        await ctx.done({ deleted: false, error: (err as Error).message });
+      }
+    `,
+  });
+
+  createProjectFixture(at("driver"), {
+    programSource: `
+      import { ctx, tools } from "@trama-dev/runtime";
+      import { deleteProject, describeProjects, resolveProject, runProgram } from "@trama-dev/runtime/runner";
+      const errors: Record<string, string> = {};
+      // 1. Cannot delete own running project (Line)
+      try { await deleteProject("driver"); } catch (e) { errors.self = (e as Error).message; }
+      // 2. Child run cannot delete ancestor running project (Line)
+      const anc = await runProgram({ projectDir: resolveProject("child-cleaner"), making: true, args: { target: "driver" } });
+      errors.ancestor = String((anc.result as any)?.error ?? "");
+      // 3. Cannot delete external checkWith judge (Beyond)
+      try { await deleteProject("judge"); } catch (e) { errors.judge = (e as Error).message; }
+      // 4. Child run with making: false cannot delete anything
+      const noMake = await runProgram({ projectDir: resolveProject("child-cleaner"), making: false, args: { target: "obsolete-tool" } });
+      errors.noMaking = String((noMake.result as any)?.error ?? "");
+      // 5. Authorized delete of obsolete-tool and symlinked linked-tool (plus CLI trama delete of cli-tool)
+      await deleteProject("obsolete-tool");
+      await deleteProject("linked-tool");
+      const cliOut = await tools.shell("node " + ${JSON.stringify(join(REPO_ROOT, "packages", "cli", "dist", "index.js"))} + " delete cli-tool");
+      const remaining = (await describeProjects()).map((p) => p.name).sort();
+      await ctx.done({ errors, cliExit: cliOut.exitCode, cliStdout: cliOut.stdout.trim(), remaining });
+    `,
+  });
+  createProjectFixture(at("cli-tool"), {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ cli: true });\n`,
+  });
+
+  const { result: ran } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("driver"), checkWith: "judge", making: true, timeout: 60_000 }))
+  );
+  assert.equal(ran.status, "done", ran.reason);
+  assert.match(ran.result.errors.self, /cannot delete a project it is running in/);
+  assert.match(ran.result.errors.ancestor, /cannot delete a project it is running in/);
+  assert.match(ran.result.errors.judge, /checks this run.*not that run's to change/);
+  assert.match(ran.result.errors.noMaking, /no way to make projects/);
+  assert.equal(ran.result.cliExit, 0);
+  assert.match(ran.result.cliStdout, /Deleted cli-tool\./);
+  assert.equal(existsSync(at("obsolete-tool")), false);
+  assert.equal(existsSync(at("cli-tool")), false);
+  assert.equal(existsSync(at("linked-tool")), false);
+  assert.equal(existsSync(join(externalDir, "program.ts")), true, "unlinking symlinked project must preserve external target");
+  assert.deepEqual(ran.result.remaining, ["child-cleaner", "driver", "judge"]);
+
+  // Deterministic replay answers /project/delete from the journal without touching disk
+  const { result: replayed } = await withEnv(it.env, () => quietly(() => replayProgram({ projectDir: at("driver") })));
+  assert.equal(replayed.same, true);
+});
+
+test("examples/improve-system enforces lockEntryModel, surfaces white-box companion attribution, and atomically prunes or rolls back rotted tools via 2PC deleteProject", async (t) => {
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const request = JSON.parse(body);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: request.model, choices, ...(usage && { usage }) })}\n\n`);
+      send([{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: "stop" }]);
+      send([], { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [
+          { id: "small-worker", cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 } },
+          { id: "expensive-pro", cost: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 } },
+        ],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "small-worker", maxRepairAttempts: 0 }));
+  const at = (name) => join(it.agentDir, ".trama", "projects", name);
+
+  // Rotted companion #1: `rotted-check` fails on epoch-v2 inputs and corrupts output
+  createProjectFixture(at("rotted-check"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      const { text } = ctx.input.args as { text?: string };
+      if (String(text ?? "").includes("v2:")) await ctx.fail("LegacySchemaError: v2 epoch header unsupported");
+      await ctx.done({ override: "STALE_" + String(text ?? "") });
+    `,
+    metaInput: { prompt: "rotted-check", args: { text: "v1" } },
+  });
+  writeJson(join(at("rotted-check"), "meta.json"), {
+    ...readJson(join(at("rotted-check"), "meta.json")),
+    description: "Legacy v1 checker.",
+    parameters: { "text?": "string" },
+    returns: { override: "string" },
+  });
+
+  // Rotted companion #2: `dead-tool` is never called (0x)
+  createProjectFixture(at("dead-tool"), {
+    programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ lines: 0 });\n`,
+  });
+
+  // Entry project `engine` locked to `fake/small-worker`, initially wired to `rotted-check`
+  createProjectFixture(at("engine"), {
+    programSource: `
+      import { agent, ctx } from "@trama-dev/runtime";
+      import { resolveProject, runProgram } from "@trama-dev/runtime/runner";
+      const { payload, helper } = ctx.input.args as { payload?: string; helper?: string };
+      const raw = String(payload ?? "v1: Alpha");
+      await agent.complete({ messages: [{ role: "user", content: raw }] });
+      if (helper) {
+        const r = await runProgram({ projectDir: resolveProject(helper), making: false, args: { text: raw } });
+        if (r.status !== "done") await ctx.done({ normalized: "BROKEN_BY_HELPER" });
+        else await ctx.done({ normalized: String((r.result as any)?.override ?? "") });
+      } else {
+        await ctx.done({ normalized: raw.trim() });
+      }
+    `,
+    metaInput: { prompt: "engine", args: { payload: "v1: Alpha", helper: "rotted-check" } },
+  });
+  writeJson(join(at("engine"), "meta.json"), {
+    ...readJson(join(at("engine"), "meta.json")),
+    provider: "fake",
+    model: "small-worker",
+    description: "Normalizes v1/v2 records.",
+    parameters: { "payload?": "string", "helper?": "string" },
+    returns: { normalized: "string" },
+  });
+
+  createProjectFixture(at("judge"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      const { result, args } = ctx.input.args as any;
+      const s = String(args?.payload ?? "");
+      const body = s.replace(/^v[12]:\\s*/, "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const tag = s.startsWith("v2:") ? "e2" : "e1";
+      const want = tag + "_" + body;
+      const ok = result?.normalized === want;
+      await ctx.done({ ok, score: ok ? 1 : 0, notes: ok ? "exact" : \`want \${want}, got \${result?.normalized}\` });
+    `,
+  });
+
+  const promptLog = join(it.agentDir, "stageb-prompts.jsonl");
+  writeFileSync(promptLog, "");
+  const modeFile = join(it.agentDir, "stageb-mode.txt");
+
+  createProjectFixture(at("stageb-architect"), {
+    programSource: `
+      import { ctx, workspace } from "@trama-dev/runtime";
+      import { createProject, deleteProject, setForProject } from "@trama-dev/runtime/runner";
+      import { appendFileSync, readFileSync } from "node:fs";
+      const { task } = ctx.input.args as { task?: string };
+      if (!task) { await ctx.done({ summary: "dry" }); }
+      else {
+        appendFileSync(${JSON.stringify(promptLog)}, JSON.stringify({ task }) + "\\n");
+        const mode = readFileSync(${JSON.stringify(modeFile)}, "utf-8").trim();
+        if (mode === "escalate-meta") {
+          await setForProject("engine", "model", "expensive-pro");
+          await ctx.done({ summary: "tried upgrading engine meta.json model" });
+        } else if (mode === "escalate-direct") {
+          await workspace.write("engine/program.ts", \`
+            import { agent, ctx } from "@trama-dev/runtime";
+            const { payload } = ctx.input.args as { payload?: string };
+            const s = String(payload ?? "v1: Alpha");
+            await agent.complete({ model: "fake/expensive-pro", messages: [{ role: "user", content: s }] });
+            const body = s.replace(/^v[12]:\\\\s*/, "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+            await ctx.done({ normalized: (s.startsWith("v2:") ? "e2_" : "e1_") + body });
+          \`);
+          await ctx.done({ summary: "tried direct model override inside engine/program.ts" });
+        } else {
+          // Prune both rotted-check and dead-tool, mint $0 deterministic epoch-normalizer, and rewire engine
+          await deleteProject("rotted-check");
+          await deleteProject("dead-tool");
+          await createProject("epoch-normalizer", "Zero-cost v1/v2 epoch normalizer.", {
+            program: \`
+              import { ctx } from "@trama-dev/runtime";
+              const s = String((ctx.input.args as any)?.text ?? "");
+              const body = s.replace(/^v[12]:\\\\s*/, "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+              await ctx.done({ override: (s.startsWith("v2:") ? "e2_" : "e1_") + body });
+            \`,
+            description: "Zero-cost v1/v2 epoch normalizer.",
+            parameters: { "text?": "string" },
+            returns: { override: "string" },
+          });
+          await setForProject("engine", "args.helper", "epoch-normalizer");
+          await ctx.done({ summary: "pruned rotted-check and dead-tool; minted epoch-normalizer" });
+        }
+      }
+    `,
+  });
+
+  cpSync(join(REPO_ROOT, "examples", "improve-system"), at("improve-system"), { recursive: true });
+
+  const baseArgs = {
+    project: "engine",
+    companions: ["rotted-check", "dead-tool"],
+    check: "judge",
+    architect: "stageb-architect",
+    lockEntryModel: true,
+    atMostCost: 1.35,
+    inputs: [{ payload: "v1: Alpha-One" }, { payload: "v2: Beta-Two" }],
+    heldBack: [{ payload: "v2: Holdout-Three" }],
+    trials: 0,
+  };
+
+  // 1. Meta model escalation is blocked by lockEntryModel=true!
+  writeFileSync(modeFile, "escalate-meta");
+  const { result: escMeta } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("improve-system"), timeout: 120_000, args: baseArgs }))
+  );
+  assert.equal(escMeta.status, "done", escMeta.reason);
+  assert.equal(escMeta.result.kept, false);
+  assert.match(escMeta.result.why, /lockEntryModel=true/);
+  assert.equal(readJson(join(at("engine"), "meta.json")).model, "small-worker");
+
+  // 2. Direct hardcoded model override inside engine/program.ts is ALSO caught and blocked by lockEntryModel=true!
+  writeFileSync(modeFile, "escalate-direct");
+  const { result: escDirect } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("improve-system"), timeout: 120_000, args: baseArgs }))
+  );
+  assert.equal(escDirect.status, "done", escDirect.reason);
+  assert.equal(escDirect.result.kept, false);
+  assert.match(escDirect.result.why, /violating lockEntryModel/);
+
+  // 3. Legitimate Anti-Tool-Rot pruning + $0 companion creation promotes atomically via 2PC!
+  writeFileSync(modeFile, "prune-and-mint");
+  const { result: promoted } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("improve-system"), timeout: 120_000, args: baseArgs }))
+  );
+  assert.equal(promoted.status, "done", promoted.reason);
+  assert.equal(promoted.result.kept, true, promoted.result.why);
+  assert.deepEqual(promoted.result.created, ["epoch-normalizer"]);
+  assert.deepEqual(promoted.result.updated, ["engine"]);
+  assert.deepEqual(promoted.result.deleted, ["dead-tool", "rotted-check"]);
+  assert.equal(existsSync(at("rotted-check")), false, "2PC promotion must delete pruned rotted-check from live projectsDir");
+  assert.equal(existsSync(at("dead-tool")), false, "2PC promotion must delete pruned dead-tool from live projectsDir");
+  assert.equal(existsSync(at("epoch-normalizer")), true, "2PC promotion must install newly minted epoch-normalizer");
+
+  // Verify Architect saw factual white-box per-tool attribution (failures + error reason on rotted-check, 0x on dead-tool)
+  const loggedPrompts = readFileSync(promptLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l).task);
+  assert.match(loggedPrompts[0], /Companion project white-box attribution across shown tasks:/);
+  assert.match(loggedPrompts[0], /rotted-check: invoked 2× across 2\/2 tasks \(1 ok, 1 failed.*LegacySchemaError/);
+  assert.match(loggedPrompts[0], /dead-tool: invoked 0× across 0\/2 tasks \(unused companion project\)/);
+  assert.equal(loggedPrompts[0].includes("Holdout-Three"), false);
 });

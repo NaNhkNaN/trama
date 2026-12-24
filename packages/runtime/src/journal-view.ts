@@ -13,6 +13,8 @@ export interface ChildRunDigest {
   project: string;
   purpose?: string;
   status: string;
+  reason?: string;
+  resultChars?: number;
   model?: string;
   calls: number;
   tokens: number;
@@ -381,6 +383,7 @@ export function summarizeJournalRecords(
   const commandsRun: string[] = [];
   const seenFailedToolCallIds = new Set<string>();
   const callBySeq = new Map<number, { endpoint: string; request?: Record<string, unknown> }>();
+  const resultBySeq = new Map<number, JournalRecord>();
   const toolNameBySeqTool = new Map<string, string>();
   let assistantTurns = 0;
   let totalToolCalls = 0;
@@ -403,7 +406,7 @@ export function summarizeJournalRecords(
   };
 
   const models: Record<string, { calls: number; tokens: number; cost: number }> = {};
-  const childRecords: Array<{ run: string; journal: string; purpose?: string }> = [];
+  const childRecords: Array<{ seq?: number; run: string; journal: string; purpose?: string }> = [];
 
   for (const rec of records) {
     if (rec.kind === "call" || rec.kind === "asked") {
@@ -426,14 +429,17 @@ export function summarizeJournalRecords(
           }
         }
       }
-    } else if (rec.kind === "result" && rec.ok === true) {
-      const call = callBySeq.get(Number(rec.seq));
-      if (call?.endpoint === "/agent/complete" && isJsonObject(rec.result)) {
-        assistantTurns += 1;
-        const content = Array.isArray(rec.result.content) ? rec.result.content : [];
-        for (const part of content) {
-          if (isJsonObject(part) && part.type === "toolCall" && typeof part.name === "string") {
-            noteTool(part.name, part.arguments);
+    } else if (rec.kind === "result") {
+      resultBySeq.set(Number(rec.seq), rec);
+      if (rec.ok === true) {
+        const call = callBySeq.get(Number(rec.seq));
+        if (call?.endpoint === "/agent/complete" && isJsonObject(rec.result)) {
+          assistantTurns += 1;
+          const content = Array.isArray(rec.result.content) ? rec.result.content : [];
+          for (const part of content) {
+            if (isJsonObject(part) && part.type === "toolCall" && typeof part.name === "string") {
+              noteTool(part.name, part.arguments);
+            }
           }
         }
       }
@@ -451,6 +457,7 @@ export function summarizeJournalRecords(
       cur.cost = Number((cur.cost + (Number(rec.cost) || 0)).toFixed(6));
     } else if (rec.kind === "child" && typeof rec.journal === "string" && rec.journal !== "") {
       childRecords.push({
+        ...(typeof rec.seq === "number" && { seq: rec.seq }),
         run: typeof rec.run === "string" ? rec.run : "",
         journal: rec.journal,
         ...(typeof rec.purpose === "string" && { purpose: rec.purpose }),
@@ -462,8 +469,36 @@ export function summarizeJournalRecords(
   if (resolveChild && depth < 2) {
     for (const c of childRecords) {
       const sub = resolveChild(c.journal);
-      if (sub.length === 0) continue;
+      const seqCall = c.seq !== undefined ? callBySeq.get(c.seq) : undefined;
+      const seqRes = c.seq !== undefined ? resultBySeq.get(c.seq) : undefined;
+      const seqOutcome = seqRes?.ok === true && isJsonObject(seqRes.result) ? seqRes.result : undefined;
+      const fallbackResultChars = seqOutcome?.result !== undefined ? (JSON.stringify(seqOutcome.result) ?? "").length : undefined;
+      if (sub.length === 0) {
+        if (seqCall?.endpoint === "/run/program" && typeof seqCall.request?.projectDir === "string") {
+          const st = typeof seqOutcome?.status === "string" ? seqOutcome.status : seqRes?.ok === false ? "failed" : "unknown";
+          const rsnRaw = seqOutcome?.reason ?? (seqRes?.ok === false ? seqRes.error : undefined);
+          const rsn = typeof rsnRaw === "string" && rsnRaw.trim() !== "" ? oneLine(rsnRaw, 180) : undefined;
+          children.push({
+            run: c.run,
+            project: basename(seqCall.request.projectDir),
+            ...(c.purpose !== undefined && { purpose: c.purpose }),
+            status: st,
+            ...(rsn !== undefined && { reason: rsn }),
+            ...(fallbackResultChars !== undefined && { resultChars: fallbackResultChars }),
+            calls: 0,
+            tokens: 0,
+            cost: 0,
+            reserveStopped: false,
+          });
+        }
+        continue;
+      }
       const d = summarizeJournalRecords(sub, resolveChild, depth + 1);
+      const subEnd = sub.find((r) => r.kind === "end");
+      const subResultVal = subEnd?.result?.result;
+      const resultChars = subResultVal !== undefined
+        ? (JSON.stringify(subResultVal) ?? "").length
+        : fallbackResultChars;
       const modelKeys = Object.keys(d.models);
       const calls = Object.values(d.models).reduce((s, v) => s + v.calls, 0);
       const tokens = Object.values(d.models).reduce((s, v) => s + v.tokens, 0);
@@ -473,6 +508,8 @@ export function summarizeJournalRecords(
         project: d.project,
         ...(c.purpose !== undefined ? { purpose: c.purpose } : d.purpose !== "run" ? { purpose: d.purpose } : {}),
         status: d.status,
+        ...(d.reason !== undefined && { reason: d.reason }),
+        ...(resultChars !== undefined && { resultChars }),
         ...(modelKeys.length > 0 && { model: modelKeys.join(",") }),
         calls,
         tokens,
@@ -527,7 +564,7 @@ export function formatRunDigest(digest: RunDigest): string {
   const modelParts = Object.entries(digest.models).map(([m, u]) => `${m}:${u.calls}c/$${u.cost.toFixed(4)}`);
   const childParts = digest.children
     .filter((c) => c.purpose !== "check")
-    .map((c) => `${c.project}${c.model ? `(${c.model})` : ""}:${c.calls}c/$${c.cost.toFixed(4)}${c.reserveStopped ? "[reserve-stop]" : ""}`);
+    .map((c) => `${c.project}${c.model ? `(${c.model})` : ""}:${c.status !== "done" ? `${c.status}/` : ""}${c.calls}c/$${c.cost.toFixed(4)}${c.resultChars !== undefined ? `/${c.resultChars}ch` : ""}${c.reserveStopped ? "[reserve-stop]" : ""}`);
   const listed = (arr: string[], limit = 10) => (arr.length <= limit ? arr.join(", ") : `${arr.slice(0, limit).join(", ")}, +${arr.length - limit} more`);
   return [
     `trace[${digest.outcomeKind}]: turns=${digest.assistantTurns}, tools=${digest.totalToolCalls} (${digest.toolsPerTurn}/turn${toolsList ? `: ${toolsList}` : ""})` +

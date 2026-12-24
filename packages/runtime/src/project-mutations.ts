@@ -1,5 +1,6 @@
 // Local project changes. The CLI and in-run requests share these operations.
-import { cpSync, readFileSync, writeFileSync, mkdirSync, statSync, rmSync } from "fs";
+import { cpSync, lstatSync, readFileSync, renameSync, writeFileSync, mkdirSync, statSync, rmSync, unlinkSync } from "fs";
+import { randomBytes } from "crypto";
 import { join, relative, sep } from "path";
 import { piVersion } from "./pi-adapter.js";
 import { throwIfAborted } from "./abort.js";
@@ -12,6 +13,7 @@ import { validateProgram, writtenBy, shownPaths, standingChecker, validatorOf, t
 import { installValidatedProgram, keepBeside, META_PUT_BACK, prepareProject, rollbackTo, whyNotReplaceable, withProjectChange, withTempDir, writtenFrom, type Prepared } from "./staging.js";
 import { guardPath, identityOf, realRootOf, sameProjectAs } from "./path-guard.js";
 import { openJournal } from "./journal.js";
+import { removeTempDir } from "./stopping.js";
 import { messageOf } from "./errors.js";
 import type { TramaConfig, MakeRequest, ProjectCopied, RolledBack, VersionMade } from "./runner-types.js";
 import { heldNow, textIsOf, textOfVersion } from "./history.js";
@@ -42,6 +44,7 @@ export const making: Making = async (request, asked) => {
     case "rollback": return rollbackHere(request.name, request.version, request.ifCurrent, asked);
     case "copy": return copyHere(request.from, request.name, { signal });
     case "set": return setHere(request.name, request.key, request.text, asked);
+    case "delete": return deleteHere(request.name, asked);
     case "version": {
       const { kind: _kind, name, source, ...options } = request;
       return addVersionHere(name, source, { ...options, signal }, asked);
@@ -68,6 +71,30 @@ export function rollbackHere(name: string, version: number, ifCurrent?: number, 
   const went = rollbackTo(resolveProject(name), version, ifCurrent);
   shownUnder(asked.label).log(saidOfRollback(name, went));
   return went;
+}
+
+export function deleteHere(name: string, asked: Asked = {}): void {
+  throwIfAborted(asked.signal);
+  const projectDir = resolveProject(name);
+  if (!hasProjectMeta(projectDir)) {
+    throw new Error(`There is no project at ${projectDir}: a project has what it says of itself (meta.json).`);
+  }
+  if (asked.line?.size) {
+    const id = identityOf(realRootOf(projectDir));
+    if (id !== undefined && asked.line.has(id)) {
+      throw new Error(`Project ${JSON.stringify(name)} is the one this run is a run of, or a run it is part of: a run cannot delete a project it is running in.`);
+    }
+  }
+  const entry = lstatSync(projectDir, { throwIfNoEntry: false });
+  if (!entry) throw new Error(`Project "${name}" not found. Run \`trama list\` to see available projects.`);
+  if (entry.isSymbolicLink()) {
+    unlinkSync(projectDir);
+  } else {
+    const aside = join(projectsDir(), `.trama-removing-${randomBytes(6).toString("hex")}`);
+    renameSync(projectDir, aside);
+    removeTempDir(aside);
+  }
+  shownUnder(asked.label).log(`Deleted ${name}.`);
 }
 
 export function setHere(name: string, key: string, text?: string, asked?: Pick<AskedToMake, "line">): void {

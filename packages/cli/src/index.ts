@@ -27,6 +27,7 @@ import {
   setForProject,
   withinARun,
   copyProject,
+  deleteProject,
   saidOfCheck,
   saidOfRollback,
   withProjectsDir,
@@ -362,6 +363,14 @@ cli
   .action(command(async (project: string, name: string) => {
     const { dir } = await copyProject(project, name);
     console.log(`${name} is among your projects, a copy of ${project}: ${dir}`);
+  }));
+
+cli
+  .command("delete <name>")
+  .description("Remove a project and its history")
+  .action(command(async (name: string) => {
+    await stoppable((signal) => deleteProject(name, { signal }));
+    if (withinARun()) console.log(`Deleted ${name}.`);
   }));
 
 cli

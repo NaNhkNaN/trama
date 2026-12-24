@@ -129,7 +129,7 @@ What tools said long ago is cut short as the conversation grows, and marked so; 
 
 You also have existing programs: trama projects — each a program that is kept, with a name, what it is for, and what a run of it takes and gives. programs lists them, program shows one, and run_program runs one where you work. Use one only when it directly helps your task; this run cannot create or modify projects.` : CAN_MAKE_TOOLS ? `
 
-You also have programs: trama projects — each a program that is kept, with a name, what it is for, and what a run of it takes and gives. programs lists them, program shows one, run_program runs one, where you work. Use one where it does what you need. And make one: where you work out something that will be wanted again, write it as a program (program_guide says how), try it, and make it a project with make_program — it is there from then on, for the next piece of work, yours or anybody's. A program that is there is changed by a version more: add_version puts one on record beside the program, validated; it is run by its number; and use_version makes it the program — as it makes any earlier version the program again. One of them is the harness you are at work in: it is changed in the same way, and a change of it is in force from the next run.` : ""}${AUDIT_WITH ? `
+You also have programs: trama projects — each a program that is kept, with a name, what it is for, and what a run of it takes and gives. programs lists them, program shows one, run_program runs one, where you work. Use one where it does what you need. And make one: where you work out something that will be wanted again, write it as a program (program_guide says how), try it, and make it a project with make_program — it is there from then on, for the next piece of work, yours or anybody's. A program that is there is changed by a version more: add_version puts one on record beside the program, validated; it is run by its number; and use_version makes it the program — as it makes any earlier version the program again; remove_program removes a program that is obsolete or no longer wanted. One of them is the harness you are at work in: it is changed in the same way, and a change of it is in force from the next run.` : ""}${AUDIT_WITH ? `
 
 When you call finish with codebase changes, an independent clean-context reviewer (${AUDIT_WITH}) audits your changes automatically. If it reports defects, finish returns them so you can verify, fix the root cause, re-run tests, and call finish again.` : ""}`;
 
@@ -504,6 +504,18 @@ async function programsAsTools(): Promise<Tool[]> {
         return `${name} is at version ${version} again, as its version ${went.version}: that is its program from here on.${itself(name) ? " (It is the harness you are at work in: this run goes on as it began, and the next is of the new program.)" : ""}`;
       },
     },
+    {
+      name: "remove_program", description: "Remove an obsolete, broken, or unused program project from the active projects directory.",
+      parameters: { name: "string" },
+      run: async ({ name }) => {
+        if (itself(name)) throw new Error(`Cannot remove ${name}: it is the harness you are at work in.`);
+        if (AUDIT_WITH !== undefined && name === AUDIT_WITH) {
+          throw new Error(`Cannot remove ${name} while it is configured as auditWith for this run.`);
+        }
+        await runner.deleteProject(name);
+        return `${name} is removed from the programs.`;
+      },
+    },
   ];
   return CAN_MAKE_TOOLS ? [...useTools, ...makeTools] : useTools;
 }
@@ -643,10 +655,15 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
     // Query exact effective budget headroom (own budget + parent budget + reserves) via ctx.usage().
     const reserveNow = dynamicReserve();
     const headroom = ADAPTIVE ? await adaptiveHeadroom() : undefined;
-    if (ADAPTIVE && headroom !== undefined && headroom.callsLeft < reserveNow.calls) return undefined;
+    // Free local checks ($0 tests, scratch cleanup) run whenever at least 1 request remains to react;
+    // coverage prompts require >= 2 requests; paid clean-context subprogram audits require the full reserve.
+    const canReact = !ADAPTIVE || headroom === undefined || headroom.callsLeft >= 1;
+    const canAudit = !ADAPTIVE || headroom === undefined || headroom.callsLeft >= reserveNow.calls;
+    if (!canReact) return undefined;
 
     // Tier-1 ($0.00 pure TypeScript structural, test, & module-coverage pre-check in adaptive mode; never consumes AUDITS):
     if (ADAPTIVE && tier1Count < 2) {
+      const roomForCoverage = headroom === undefined || headroom.callsLeft >= 2;
       const scratch = made.filter((p) => TEMP_SCRATCH.test(p));
       if (scratch.length > 0) {
         tier1Count += 1;
@@ -668,7 +685,7 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
           return `Not finished yet (local pre-check): you modified files since your last passing test/verification command. Run the test suite via shell to verify your latest edits, then call finish again.`;
         }
       }
-      if (!coverageWarned && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT) {
+      if (!coverageWarned && roomForCoverage && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT) {
         const coupled = new Set<string>();
         for (const c of changed) {
           for (const nb of srcNeighbors.get(c) ?? []) if (!seenSrc.has(nb)) coupled.add(nb);
@@ -683,7 +700,7 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
       }
     }
 
-    if (AUDIT_WITH === undefined || runner === undefined || auditDir === undefined) return undefined;
+    if (AUDIT_WITH === undefined || runner === undefined || auditDir === undefined || !canAudit) return undefined;
     if (rejections >= AUDITS) return undefined;
     const mark = await markNow();
     if (mark === approvedAt) return undefined;
