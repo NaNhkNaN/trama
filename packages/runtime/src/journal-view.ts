@@ -34,6 +34,14 @@ export type RunOutcomeKind =
   | "failed"
   | "unfinished";
 
+export interface ForkDigest {
+  run: string;
+  attempt: number;
+  replayedCalls: number;
+  modelCallsReplayed: number;
+  diverged?: boolean;
+}
+
 export interface RunDigest {
   run: string;
   project: string;
@@ -41,6 +49,7 @@ export interface RunDigest {
   status: string;
   reason?: string;
   outcomeKind: RunOutcomeKind;
+  forkedFrom?: ForkDigest;
   assistantTurns: number;
   totalToolCalls: number;
   toolsPerTurn: number;
@@ -407,6 +416,7 @@ export function summarizeJournalRecords(
 
   const models: Record<string, { calls: number; tokens: number; cost: number }> = {};
   const childRecords: Array<{ seq?: number; run: string; journal: string; purpose?: string }> = [];
+  let forkLiveRec: JournalRecord | undefined;
 
   for (const rec of records) {
     if (rec.kind === "call" || rec.kind === "asked") {
@@ -455,6 +465,8 @@ export function summarizeJournalRecords(
       cur.calls += 1;
       cur.tokens += (Number(rec.input) || 0) + (Number(rec.output) || 0) + (Number(rec.cacheRead) || 0) + (Number(rec.cacheWrite) || 0);
       cur.cost = Number((cur.cost + (Number(rec.cost) || 0)).toFixed(6));
+    } else if (rec.kind === "fork-live") {
+      forkLiveRec = rec;
     } else if (rec.kind === "child" && typeof rec.journal === "string" && rec.journal !== "") {
       childRecords.push({
         ...(typeof rec.seq === "number" && { seq: rec.seq }),
@@ -520,6 +532,17 @@ export function summarizeJournalRecords(
     }
   }
 
+  const forkedHead = isJsonObject(head?.forkedFrom) ? head.forkedFrom : undefined;
+  const forkedFrom: ForkDigest | undefined = forkedHead && typeof forkedHead.run === "string"
+    ? {
+        run: forkedHead.run,
+        attempt: Number(forkedHead.attempt) || 0,
+        replayedCalls: Number(forkLiveRec?.replayedCalls ?? 0),
+        modelCallsReplayed: Number(forkLiveRec?.modelCallsReplayed ?? 0),
+        ...(forkLiveRec?.divergedAt !== undefined && { diverged: true }),
+      }
+    : undefined;
+
   const toolsPerTurn = assistantTurns > 0 ? Number((totalToolCalls / assistantTurns).toFixed(2)) : 0;
   return {
     run,
@@ -528,6 +551,7 @@ export function summarizeJournalRecords(
     status,
     ...(reason !== undefined && { reason }),
     outcomeKind: classifyOutcome(status, reason, timedOut, budgetSpent),
+    ...(forkedFrom !== undefined && { forkedFrom }),
     assistantTurns,
     totalToolCalls,
     toolsPerTurn,
@@ -566,8 +590,11 @@ export function formatRunDigest(digest: RunDigest): string {
     .filter((c) => c.purpose !== "check")
     .map((c) => `${c.project}${c.model ? `(${c.model})` : ""}:${c.status !== "done" ? `${c.status}/` : ""}${c.calls}c/$${c.cost.toFixed(4)}${c.resultChars !== undefined ? `/${c.resultChars}ch` : ""}${c.reserveStopped ? "[reserve-stop]" : ""}`);
   const listed = (arr: string[], limit = 10) => (arr.length <= limit ? arr.join(", ") : `${arr.slice(0, limit).join(", ")}, +${arr.length - limit} more`);
+  const forkNote = digest.forkedFrom
+    ? `, fork=${digest.forkedFrom.run.slice(-6)}(replayed=${digest.forkedFrom.replayedCalls}c/${digest.forkedFrom.modelCallsReplayed}m${digest.forkedFrom.diverged ? "/diverged" : ""})`
+    : "";
   return [
-    `trace[${digest.outcomeKind}]: turns=${digest.assistantTurns}, tools=${digest.totalToolCalls} (${digest.toolsPerTurn}/turn${toolsList ? `: ${toolsList}` : ""})` +
+    `trace[${digest.outcomeKind}]: turns=${digest.assistantTurns}, tools=${digest.totalToolCalls} (${digest.toolsPerTurn}/turn${toolsList ? `: ${toolsList}` : ""})${forkNote}` +
       (modelParts.length > 0 ? `, models=[${modelParts.join("; ")}]` : "") +
       (childParts.length > 0 ? `, subruns=[${childParts.join("; ")}]` : ""),
     `coverage: read(${digest.filesRead.length})=[${listed(digest.filesRead) || "none"}], edited(${digest.filesWritten.length})=[${listed(digest.filesWritten) || "none"}]` +

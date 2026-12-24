@@ -14,6 +14,8 @@
       "tokens?": "number: max tokens per audit run"
     },
     "auditWhen?": "string: when to run auditWith — \"always\" (default) or \"adaptive\" (enables batch read_many/search, workspace checkpoint rollback, zero-cost Tier-1 coverage & test gate, clean-context auditing, and tool-batch-aware dynamic reserve)",
+    "branchNote?": "string: optional hypothesis or verification directive injected at branchAtTurn after a prefix-replayed trajectory fork",
+    "branchAtTurn?": "number: 1-based model request turn at which branchNote is injected (default 2, preserving byte-exact Turn-1 prefix replay)",
     "dryRun?": "boolean: validate arguments and auditWith target without asking a model"
   },
   "returns": {

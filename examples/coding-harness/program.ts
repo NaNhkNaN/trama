@@ -53,6 +53,8 @@ const given = ctx.input.args as {
   auditModel?: string;
   auditBudget?: { calls?: number; cost?: number; tokens?: number };
   auditWhen?: string;
+  branchNote?: string;
+  branchAtTurn?: string | number;
   dryRun?: boolean | string;
 };
 /**
@@ -77,6 +79,8 @@ const PROGRAMS = PROGRAMS_MODE !== "off";
 const CAN_MAKE_TOOLS = PROGRAMS_MODE === "make" || PROGRAMS_MODE === "all";
 const AUDIT_WITH = typeof given.auditWith === "string" && given.auditWith.trim() !== "" ? given.auditWith.trim() : undefined;
 const AUDIT_MODEL = typeof given.auditModel === "string" && given.auditModel.trim() !== "" ? given.auditModel.trim() : undefined;
+const BRANCH_NOTE = typeof given.branchNote === "string" && given.branchNote.trim() !== "" ? given.branchNote.trim() : undefined;
+const BRANCH_AT_TURN = Math.max(1, Math.floor(Number(given.branchAtTurn ?? 2) || 2));
 const AUDIT_WHEN: "always" | "adaptive" = await (async () => {
   const w = given.auditWhen;
   if (w === undefined || w === "" || w === "always") return "always";
@@ -137,8 +141,10 @@ type Tool = Pick<AgentTool, "name" | "description" | "parameters"> & { run(given
 /** The tools whose answer is handed over whole, however long. (By name: a tool has no field for it that a model's request takes.) */
 const WHOLE = new Set<string>(ADAPTIVE ? ["read_many"] : []);
 const READ_MANY_FILE_CAP = 8_000;
+const READ_MANY_TOTAL_CAP = 42_000;
 const SOURCE_COVERAGE_LIMIT = 40;
 const PRELOAD_SRC_CHAR_CAP = 48_000;
+const BARREL_GRAPH_LIMIT = 240;
 
 let finished: string | undefined;
 let beforeFinish: ((summary: string) => Promise<string | undefined>) | undefined;
@@ -180,19 +186,39 @@ const began = await sums();
 const seenSrc = new Set<string>();
 let opSeq = 0, lastEditSeq = 0, lastPassVerifySeq = 0, lastTurnTokens = 0;
 const normPath = (p: string) => p.replace(/^\.\//, "").replace(/\/+/g, "/").trim();
-const snapRoot = ADAPTIVE ? (await codebase.shell("mktemp -d /tmp/trama-ckpt.XXXXXX")).stdout.trim() : undefined;
+let snapRoot: string | undefined;
+let initialTarSaved = false;
 const snapSums = new Map<string, Map<string, string>>();
+if (ADAPTIVE) snapSums.set("initial", new Map(began));
+const ensureSnapRoot = async (): Promise<string> => {
+  if (!snapRoot) {
+    snapRoot = (await codebase.shell("mktemp -d /tmp/trama-ckpt.XXXXXX")).stdout.trim();
+  } else {
+    await codebase.shell(`mkdir -p -- ${qShell(snapRoot)}`);
+  }
+  return snapRoot;
+};
+const ensureInitialTar = async (): Promise<void> => {
+  if (!ADAPTIVE || initialTarSaved) return;
+  const root = await ensureSnapRoot();
+  await codebase.shell(
+    `tar --exclude=node_modules --exclude=.git --exclude=logs --exclude=history --exclude=state.json -cf ${qShell(`${root}/initial.tar`)} . 2>/dev/null; true`,
+    { timeout: 300_000 },
+  );
+  initialTarSaved = true;
+};
 const saveSnapshot = async (name: string): Promise<number> => {
-  if (!snapRoot) return 0;
+  if (!ADAPTIVE) return 0;
+  const root = await ensureSnapRoot();
   const cur = await sums();
   snapSums.set(name, cur);
   await codebase.shell(
-    `tar --exclude=node_modules --exclude=.git --exclude=logs --exclude=history --exclude=state.json -cf ${qShell(`${snapRoot}/${name}.tar`)} . 2>/dev/null; true`,
+    `tar --exclude=node_modules --exclude=.git --exclude=logs --exclude=history --exclude=state.json -cf ${qShell(`${root}/${name}.tar`)} . 2>/dev/null; true`,
     { timeout: 300_000 },
   );
+  if (name === "initial") initialTarSaved = true;
   return cur.size;
 };
-if (ADAPTIVE) await saveSnapshot("initial");
 async function done(): Promise<{ changed: string[]; made: string[]; gone: string[] }> {
   const now = await sums();
   return {
@@ -233,23 +259,26 @@ const mine: Tool[] = [
   ...(ADAPTIVE ? [
     {
       name: "read_many",
-      description: `Read several files in one call (up to 12 paths, up to ${READ_MANY_FILE_CAP} chars per file; use read or read_lines for larger files): much faster than reading one file per turn.`,
+      description: `Read multiple files in priority order (up to 16 paths, up to ${READ_MANY_FILE_CAP} chars per file and ${READ_MANY_TOTAL_CAP} chars total; use read or read_lines for clipped files): much faster than reading one file per turn.`,
       parameters: { paths: ["string: relative to the codebase"] },
       run: async ({ paths }: { paths: string[] }) => {
         if (!Array.isArray(paths) || paths.length === 0) throw new Error("paths must be a non-empty list of file paths.");
-        const selected = paths.slice(0, 12);
-        const out = await Promise.all(selected.map(async (p) => {
-          try {
-            const text = await codebase.read(p);
-            if (text.length <= READ_MANY_FILE_CAP) {
-              seenSrc.add(normPath(p));
-              return `===== ${p}\n${text}`;
-            }
-            return `===== ${p}\n${text.slice(0, READ_MANY_FILE_CAP)}\n[… ${text.length - READ_MANY_FILE_CAP} chars clipped; use read or read_lines for the full file]`;
-          } catch (err) {
-            return `===== ${p}\n[error: ${(err as Error).message}]`;
-          }
+        const unique = [...new Set(paths)];
+        const selected = unique.slice(0, 16);
+        const texts = await Promise.all(selected.map(async (p) => {
+          try { return { text: await codebase.read(p) }; }
+          catch (err) { return { error: (err as Error).message }; }
         }));
+        let remaining = READ_MANY_TOTAL_CAP;
+        const out = texts.map(({ text, error }, idx) => {
+          const p = selected[idx];
+          if (text === undefined) return `===== ${p}\n[error: ${error}]`;
+          const n = Math.min(remaining, READ_MANY_FILE_CAP, text.length);
+          remaining -= n;
+          if (n === text.length) seenSrc.add(normPath(p));
+          return `===== ${p}\n${text.slice(0, n)}${n < text.length ? `\n[… ${text.length - n} chars clipped; use read or read_lines for the full file]` : ""}`;
+        });
+        if (unique.length > selected.length) out.push(`[… ${unique.length - selected.length} additional path(s) omitted; call read_many again if needed]`);
         return out.join("\n\n");
       },
     } satisfies Tool,
@@ -270,12 +299,13 @@ const mine: Tool[] = [
         "name?": "string: checkpoint name (letters/digits/_/-, default \"initial\" for restore/diff)",
       },
       run: async ({ action, name }: { action: string; name?: string }) => {
-        if (!snapRoot) throw new Error("checkpoints require adaptive mode.");
+        if (!ADAPTIVE) throw new Error("checkpoints require adaptive mode.");
         if (action === "list") return `Checkpoints: ${[...snapSums.keys()].join(", ")}`;
         const target = (name ?? (action === "save" ? "" : "initial")).trim();
         if (!/^[a-zA-Z0-9_-]{1,40}$/.test(target)) throw new Error("checkpoint name must be 1..40 characters of letters, digits, _ or -.");
         if (action === "save") {
           if (target === "initial") throw new Error("\"initial\" is reserved for the starting codebase state; choose another checkpoint name.");
+          await ensureInitialTar();
           const count = await saveSnapshot(target);
           return `Saved checkpoint "${target}" (${count} files).`;
         }
@@ -289,6 +319,9 @@ const mine: Tool[] = [
           return `Against checkpoint "${target}" — changed: [${changed.join(", ") || "none"}], added: [${added.join(", ") || "none"}], deleted: [${deleted.length > 0 ? deleted.join(", ") : "none"}].`;
         }
         if (action === "restore") {
+          if (!snapRoot || (target === "initial" && !initialTarSaved)) {
+            return `Codebase is already at checkpoint "${target}" (0 changes to revert).`;
+          }
           for (const p of added) await codebase.shell(`rm -f -- ${qShell(p)}`);
           await codebase.shell(`tar -xf ${qShell(`${snapRoot}/${target}.tar`)} 2>/dev/null; true`, { timeout: 300_000 });
           lastEditSeq = ++opSeq;
@@ -301,7 +334,7 @@ const mine: Tool[] = [
   {
     name: "write", description: "Write a file: the whole of it. For a new file, or a short one.",
     parameters: { path: "string: relative to the codebase", content: "string" },
-    run: async ({ path, content }) => { await codebase.write(path, content); return "written"; },
+    run: async ({ path, content }) => { await ensureInitialTar(); await codebase.write(path, content); return "written"; },
   },
   {
     name: "edit", description: "Replace one passage of a file by another. The passage is to be in the file exactly once, as it is written there.",
@@ -309,6 +342,7 @@ const mine: Tool[] = [
     run: async ({ path, find, replace }) => {
       const text = await codebase.read(path), times = find === "" ? 0 : text.split(find).length - 1;
       if (times !== 1) throw new Error(times === 0 ? "The passage is not in the file as you wrote it: read the file again, and copy it exactly." : `The passage is in the file ${times} times: give more of what is round it, so that it is there once.`);
+      await ensureInitialTar();
       await codebase.write(path, text.replace(find, () => replace));
       return "edited";
     },
@@ -522,41 +556,105 @@ async function programsAsTools(): Promise<Tool[]> {
 // (Before `finish`, which stays the last of the tools.)
 if (PROGRAMS) mine.splice(mine.length - 1, 0, ...(await programsAsTools()));
 
-// --- Adaptive telemetry & two-tier pre-finish verification (active when ADAPTIVE or AUDIT_WITH is set) ---
+// --- Adaptive telemetry, $0 barrel-resolving module graph, & two-tier pre-finish verification ---
 const srcFiles = [...began.keys()].filter((p) => /^src\/.*\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/.test(p)).sort();
+const testGraphFiles = [...began.keys()].filter((p) => /^(?:test|tests)\/.*\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/.test(p)).sort().slice(0, 8);
 const srcMarks = new Map<string, string[]>();
 const srcNeighbors = new Map<string, Set<string>>();
 const compactSrcContents = new Map<string, string>();
 let totalCompactSrcChars = 0;
 
-if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT) {
-  const lineOwners = new Map<string, string | null>();
-  for (const path of srcFiles) {
-    try {
-      const text = await codebase.read(path);
-      compactSrcContents.set(path, text);
-      totalCompactSrcChars += text.length;
-      for (const raw of text.split("\n")) {
-        const line = raw.trim();
-        if (line.length < 22 || line.startsWith("//") || line.startsWith("*") || line.startsWith("import ")) continue;
-        lineOwners.set(line, lineOwners.has(line) ? null : path);
-      }
-    } catch { /* unreadable src file */ }
+interface ParsedMod {
+  text: string;
+  exports: Set<string>;
+  stars: string[];
+  aliases: Map<string, { target: string; name: string }>;
+  imports: Array<{ target: string; names: string[] }>;
+}
+const parsedMods = new Map<string, ParsedMod>();
+
+const resolveRel = (fromFile: string, spec: string): string | undefined => {
+  if (!spec.startsWith(".")) return undefined;
+  const parts = fromFile.split("/").slice(0, -1);
+  for (const seg of spec.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
   }
-  const resolveRel = (fromFile: string, spec: string): string | undefined => {
-    if (!spec.startsWith(".")) return undefined;
-    const parts = fromFile.split("/").slice(0, -1);
-    for (const seg of spec.split("/")) {
-      if (!seg || seg === ".") continue;
-      if (seg === "..") parts.pop();
-      else parts.push(seg);
+  const base = parts.join("/");
+  const typed = /\.[cm]?js$/.test(base) ? base.replace(/\.([cm]?)js$/, ".$1ts") : undefined;
+  for (const cand of [base, ...(typed ? [typed] : []), `${base}.js`, `${base}.mjs`, `${base}.ts`, `${base}.tsx`, `${base}/index.js`, `${base}/index.mjs`, `${base}/index.ts`]) {
+    if (began.has(cand)) return cand;
+  }
+  return undefined;
+};
+
+const parseNamePairs = (clause: string): Array<[string, string]> =>
+  clause.split(",")
+    .map((s) => s.trim().replace(/^type\s+/, ""))
+    .filter(Boolean)
+    .map((s) => {
+      const segs = s.split(/\s+as\s+/);
+      return [segs[0].trim(), (segs[1] ?? segs[0]).trim()] as [string, string];
+    })
+    .filter(([n]) => /^[\w$]+$/.test(n));
+
+if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= BARREL_GRAPH_LIMIT) {
+  const isCompactCount = srcFiles.length <= SOURCE_COVERAGE_LIMIT;
+  const lineOwners = new Map<string, string | null>();
+  const toScan = [...srcFiles, ...testGraphFiles];
+  for (let i = 0; i < toScan.length; i += 16) {
+    const batch = toScan.slice(i, i + 16);
+    const loaded = await Promise.all(batch.map(async (p) => {
+      try { return { path: p, text: await codebase.read(p) }; }
+      catch { return undefined; }
+    }));
+    for (const item of loaded) {
+      if (!item) continue;
+      const { path, text } = item;
+      const isSrc = path.startsWith("src/");
+      if (isSrc && isCompactCount) {
+        compactSrcContents.set(path, text);
+        totalCompactSrcChars += text.length;
+        for (const raw of text.split("\n")) {
+          const line = raw.trim();
+          if (line.length < 22 || line.startsWith("//") || line.startsWith("*") || line.startsWith("import ")) continue;
+          lineOwners.set(line, lineOwners.has(line) ? null : path);
+        }
+      }
+      const mod: ParsedMod = { text, exports: new Set(), stars: [], aliases: new Map(), imports: [] };
+      for (const m of text.matchAll(/^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:function\s*\*?|class|const|let|var|interface|type|enum)\s+([\w$]+)/gm)) {
+        mod.exports.add(m[1]);
+      }
+      if (/^\s*export\s+default\b/m.test(text)) mod.exports.add("default");
+      for (const m of text.matchAll(/^\s*export\s+(?:type\s+)?(\{[^}]*\}|\*(?:\s+as\s+[\w$]+)?)(?:\s*from\s*["']([^"']+)["'])?/gm)) {
+        const target = m[2] ? resolveRel(path, m[2]) : undefined;
+        if (m[1] === "*" && target) mod.stars.push(target);
+        else if (m[1].startsWith("* as ")) mod.exports.add(m[1].replace(/^\*\s+as\s+/, "").trim());
+        else if (m[1].startsWith("{")) {
+          for (const [origName, alias] of parseNamePairs(m[1].slice(1, -1))) {
+            if (target) mod.aliases.set(alias, { target, name: origName });
+            else mod.exports.add(alias);
+          }
+        }
+      }
+      for (const m of text.matchAll(/^\s*import\s+(?:type\s+)?((?:[\w$]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[\w$]+)?)\s*from\s*["']([^"']+)["']/gm)) {
+        const target = resolveRel(path, m[2]);
+        if (!target) continue;
+        const clause = m[1].trim();
+        const braces = clause.match(/\{([^}]*)\}/);
+        const names = braces ? parseNamePairs(braces[1]).map(([n]) => n) : [];
+        if (/^[\w$]/.test(clause)) names.unshift("default");
+        mod.imports.push({ target, names });
+      }
+      for (const m of text.matchAll(/\b(?:require|import)\(\s*["'](\.[^"']+)["']\s*\)|^\s*import\s*["'](\.[^"']+)["']/gm)) {
+        const target = resolveRel(path, m[1] ?? m[2]);
+        if (target) mod.imports.push({ target, names: [] });
+      }
+      parsedMods.set(path, mod);
     }
-    const base = parts.join("/");
-    for (const cand of [base, `${base}.js`, `${base}.mjs`, `${base}.ts`, `${base}/index.js`, `${base}/index.ts`]) {
-      if (began.has(cand)) return cand;
-    }
-    return undefined;
-  };
+  }
+
   for (const [path, text] of compactSrcContents) {
     const uniq: string[] = [];
     for (const raw of text.split("\n")) {
@@ -567,18 +665,110 @@ if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT)
       }
     }
     if (uniq.length > 0) srcMarks.set(path, uniq);
-    const re = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](\.[^"']+)["']/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(text)) !== null) {
-      const target = resolveRel(path, m[1]);
-      if (target && target !== path) {
+  }
+}
+
+/** Resolve a named symbol recursively through `export *` and aliased barrel files without pulling in unimported barrel siblings. */
+function barrelOrigins(file: string, sym: string, seen = new Set<string>(), depth = 0): string[] {
+  const mod = parsedMods.get(file);
+  const key = `${file}\0${sym}`;
+  if (!mod || depth >= 14 || seen.has(key)) return [];
+  if (mod.exports.has(sym)) return [file];
+  seen.add(key);
+  const alias = mod.aliases.get(sym);
+  if (alias) return barrelOrigins(alias.target, alias.name, seen, depth + 1);
+  if (sym === "default") return [];
+  const out: string[] = [];
+  for (const starTarget of mod.stars) {
+    for (const hit of barrelOrigins(starTarget, sym, seen, depth + 1)) {
+      if (!out.includes(hit)) out.push(hit);
+    }
+  }
+  return out;
+}
+
+const isPureBarrel = (file: string): boolean => {
+  const mod = parsedMods.get(file);
+  return Boolean(mod && mod.exports.size === 0 && (mod.stars.length > 0 || mod.aliases.size > 0) && mod.imports.length === 0);
+};
+
+// Connect `srcNeighbors` across barrel-resolved edges so sibling/caller coupling sees actual defining modules.
+for (const [path, mod] of parsedMods) {
+  if (!path.startsWith("src/")) continue;
+  for (const { target, names } of mod.imports) {
+    const resolvedTargets: string[] = [];
+    if (names.length > 0 && isPureBarrel(target)) {
+      for (const n of names) {
+        for (const orig of barrelOrigins(target, n)) resolvedTargets.push(orig);
+      }
+    }
+    if (resolvedTargets.length === 0 && target.startsWith("src/") && !isPureBarrel(target)) {
+      resolvedTargets.push(target);
+    }
+    for (const dest of resolvedTargets) {
+      if (dest !== path && dest.startsWith("src/")) {
         if (!srcNeighbors.has(path)) srcNeighbors.set(path, new Set());
-        if (!srcNeighbors.has(target)) srcNeighbors.set(target, new Set());
-        srcNeighbors.get(path)!.add(target);
-        srcNeighbors.get(target)!.add(path);
+        if (!srcNeighbors.has(dest)) srcNeighbors.set(dest, new Set());
+        srcNeighbors.get(path)!.add(dest);
+        srcNeighbors.get(dest)!.add(path);
       }
     }
   }
+}
+
+let linkedSrcFiles: string[] = [];
+function rankActiveBarrelSlice(hintText: string, docText: string): string[] {
+  if (parsedMods.size === 0) return [];
+  const hintWords = new Set(hintText.match(/[\w$]{4,}/g) ?? []);
+  const docWords = new Set(docText.match(/[\w$]{5,}/g) ?? []);
+  const priority = new Map<string, number>();
+  const put = (f: string, w: number) => {
+    if (f.startsWith("src/") && !isPureBarrel(f)) {
+      priority.set(f, Math.max(w, priority.get(f) ?? 0));
+    }
+  };
+  for (const [file, mod] of parsedMods) {
+    if (!file.startsWith("src/") || isPureBarrel(file)) continue;
+    if (hintText.includes(file)) put(file, 120);
+    else if (docText.includes(file)) put(file, 76);
+    else if ([...mod.exports].some((n) => n !== "default" && n.length >= 4 && hintWords.has(n))) put(file, 68);
+    else if ([...mod.exports].some((n) => n !== "default" && n.length >= 5 && docWords.has(n))) put(file, 54);
+  }
+  const queue = new Set<string>([...priority.keys(), ...testGraphFiles.filter((t) => parsedMods.has(t))]);
+  const visited = new Set<string>();
+  const weightOf = (f: string) => (f.startsWith("src/") ? (priority.get(f) ?? 0) : 105);
+  while (queue.size > 0 && visited.size < 64) {
+    let best = "";
+    let bestW = -1;
+    for (const cand of queue) {
+      const w = weightOf(cand);
+      if (w > bestW) { bestW = w; best = cand; }
+    }
+    if (!best) break;
+    queue.delete(best);
+    visited.add(best);
+    const nextW = bestW - 9;
+    if (nextW < 34) break;
+    const mod = parsedMods.get(best);
+    if (!mod) continue;
+    for (const { target, names } of mod.imports) {
+      if (names.length > 0) {
+        for (const n of names.slice(0, 24)) {
+          for (const orig of barrelOrigins(target, n)) {
+            put(orig, nextW);
+            if (!visited.has(orig)) queue.add(orig);
+          }
+        }
+      }
+      if (!isPureBarrel(target) && target.startsWith("src/")) {
+        put(target, nextW - 3);
+        if (!visited.has(target)) queue.add(target);
+      }
+    }
+  }
+  return [...priority.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([f]) => f);
 }
 
 function observeToolForAdaptive(call: ToolCallPart, output: string, failed: boolean): void {
@@ -657,8 +847,9 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
     const headroom = ADAPTIVE ? await adaptiveHeadroom() : undefined;
     // Free local checks ($0 tests, scratch cleanup) run whenever at least 1 request remains to react;
     // coverage prompts require >= 2 requests; paid clean-context subprogram audits require the full reserve.
+    const zeroCallAudit = (auditCap.calls ?? 10) === 0;
     const canReact = !ADAPTIVE || headroom === undefined || headroom.callsLeft >= 1;
-    const canAudit = !ADAPTIVE || headroom === undefined || headroom.callsLeft >= reserveNow.calls;
+    const canAudit = zeroCallAudit ? canReact : (!ADAPTIVE || headroom === undefined || headroom.callsLeft >= reserveNow.calls);
     if (!canReact) return undefined;
 
     // Tier-1 ($0.00 pure TypeScript structural, test, & module-coverage pre-check in adaptive mode; never consumes AUDITS):
@@ -685,17 +876,18 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
           return `Not finished yet (local pre-check): you modified files since your last passing test/verification command. Run the test suite via shell to verify your latest edits, then call finish again.`;
         }
       }
-      if (!coverageWarned && roomForCoverage && srcFiles.length > 0 && srcFiles.length <= SOURCE_COVERAGE_LIMIT) {
+      if (!coverageWarned && roomForCoverage && srcFiles.length > 0) {
         const coupled = new Set<string>();
         for (const c of changed) {
           for (const nb of srcNeighbors.get(c) ?? []) if (!seenSrc.has(nb)) coupled.add(nb);
         }
-        const unseen = srcFiles.filter((p) => !seenSrc.has(p));
-        const toInspect = [...coupled, ...unseen.filter((p) => !coupled.has(p))];
+        const candidatePool = srcFiles.length <= SOURCE_COVERAGE_LIMIT ? srcFiles : linkedSrcFiles;
+        const unseen = candidatePool.filter((p) => !seenSrc.has(p) && !coupled.has(p));
+        const toInspect = [...coupled, ...unseen].slice(0, 12);
         if (toInspect.length > 0) {
           coverageWarned = true;
           tier1Count += 1;
-          return `Not finished yet (local coverage pre-check — 0 auditor calls spent): ${toInspect.length} source module(s) have not been inspected yet (${toInspect.join(", ")}). Silent cross-module defects often live in uninspected sibling modules or callers. Read them with batched read_many calls, check cross-module invariants, run tests if you make fixes, and call finish again.`;
+          return `Not finished yet (local coverage pre-check — 0 auditor calls spent): ${toInspect.length} coupled/active source module(s) have not been inspected yet (${toInspect.join(", ")}). Silent cross-module defects often live in uninspected barrel-linked modules or callers. Read them with batched read_many calls, check cross-module invariants against ARCHITECTURE.md, run tests if you make fixes, and call finish again.`;
         }
       }
     }
@@ -713,10 +905,12 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
     // share the worker's own blind spots and cannot replace an independent clean-context audit. For Audit #2
     // (rejections >= 1), skip when effective remaining calls/token-turns (from ctx.usage()) are too tight for a
     // second post-audit fix cycle, and reserve +3 extra closing calls so Audit #2 never starves the parent worker.
-    if (ADAPTIVE && rejections >= 1 && headroom !== undefined && headroom.callsLeft < (reserveNow.calls ?? 3) + 4) return undefined;
-    const auditReserve = ADAPTIVE && rejections >= 1
-      ? { ...reserveNow, calls: (reserveNow.calls ?? 3) + 3 }
-      : reserveNow;
+    if (!zeroCallAudit && ADAPTIVE && rejections >= 1 && headroom !== undefined && headroom.callsLeft < (reserveNow.calls ?? 3) + 4) return undefined;
+    const auditReserve = zeroCallAudit
+      ? { calls: 0 }
+      : ADAPTIVE && rejections >= 1
+        ? { ...reserveNow, calls: (reserveNow.calls ?? 3) + 3 }
+        : reserveNow;
 
     const focus = `${summaryText}\n\nFiles changed: ${changed.join(", ") || "none"}; made: ${made.join(", ") || "none"}; gone: ${gone.join(", ") || "none"}.`;
     // Pass dryRun: false so an auditor validated via make_program (whose own meta.json input.args has dryRun: true)
@@ -907,21 +1101,26 @@ async function buildInitialTurnContent(): Promise<string> {
     const summaryLines = [...dirCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([d, n]) => `  ${d}: ${n} file(s)`);
     sections.push(`[Workspace overview (${allPaths.length} files, ${srcFiles.length} src/ modules)]\n${summaryLines.join("\n")}`);
   }
+  let archDocText = "";
   for (const docName of ["ARCHITECTURE.md", "README.md"]) {
     if (began.has(docName)) {
       try {
         const docText = await codebase.read(docName);
+        archDocText = docText;
         seenSrc.add(docName);
-        sections.push(`[${docName}]\n${cutTo(docText, 4_500)}`);
+        sections.push(`[${docName}]\n${cutTo(docText, 6_500)}`);
         break;
       } catch { /* unreadable doc */ }
     }
   }
+  let initialTestOutput = "";
   const testScript = await readRealNpmTestScript();
   if (testScript !== undefined) {
     const ran = await codebase.shell("npm test", { timeout: 30_000 });
-    sections.push(`[Initial \`npm test\` ($0 pre-check)]\n${cutTo(shown(ran), 3_500)}`);
+    initialTestOutput = shown(ran);
+    sections.push(`[Initial \`npm test\` ($0 pre-check)]\n${cutTo(initialTestOutput, 3_500)}`);
   }
+  let visibleTestText = "";
   const testFiles = allPaths.filter((p) => /^(?:test|tests)\/.*\.(?:test|spec)\.(?:[cm]?js|[cm]?ts)$/.test(p)).slice(0, 3);
   if (testFiles.length > 0) {
     const testChunks: string[] = [];
@@ -935,10 +1134,16 @@ async function buildInitialTurnContent(): Promise<string> {
         testBytes += text.length;
       } catch { /* skip */ }
     }
-    if (testChunks.length > 0) sections.push(`[Visible tests]\n${testChunks.join("\n\n")}`);
+    if (testChunks.length > 0) {
+      visibleTestText = testChunks.join("\n\n");
+      sections.push(`[Visible tests]\n${visibleTestText}`);
+    }
   }
-  // Size-guarded src/ preload: ONLY preload full src/ modules when compact (<= 40 files and <= 48,000 chars total).
-  // On large repositories (> 48 KB), skip full-source dump to preserve context and token budgets.
+  if (parsedMods.size > 0) {
+    linkedSrcFiles = rankActiveBarrelSlice(`${task}\n${initialTestOutput}\n${visibleTestText}`, archDocText);
+  }
+  // Size-guarded src/ preload: preload full src/ when compact (<= 40 files and <= 48,000 chars total);
+  // on larger barrel-routed codebases, inject the $0 barrel-resolved active dependency map + top directory-diverse active modules.
   if (compactSrcContents.size > 0 && compactSrcContents.size === srcFiles.length && totalCompactSrcChars <= PRELOAD_SRC_CHAR_CAP) {
     const chunks: string[] = [];
     for (const [p, text] of compactSrcContents) {
@@ -946,6 +1151,45 @@ async function buildInitialTurnContent(): Promise<string> {
       chunks.push(`===== ${p}\n${text}`);
     }
     sections.push(`[Preloaded src/ modules (${compactSrcContents.size} files, ${totalCompactSrcChars} chars)]\n${chunks.join("\n\n")}`);
+  } else if (srcFiles.length > 0 && linkedSrcFiles.length > 0) {
+    const mapLines: string[] = [];
+    let mapChars = 0;
+    for (const f of linkedSrcFiles) {
+      const mod = parsedMods.get(f);
+      if (!mod) continue;
+      const exps = [...mod.exports, ...mod.aliases.keys()].slice(0, 10).join(", ");
+      const deps = [...(srcNeighbors.get(f) ?? [])].filter((d) => linkedSrcFiles.includes(d)).slice(0, 6);
+      const line = `  ${f}${exps ? `: ${exps}` : ""}${deps.length > 0 ? ` <-> ${deps.join(", ")}` : ""}`;
+      if (mapChars + line.length + 1 > 5_500) break;
+      mapLines.push(line);
+      mapChars += line.length + 1;
+    }
+    sections.push(`[Active barrel-resolved module slice (${linkedSrcFiles.length}/${srcFiles.length} linked src/ modules; unimported barrel siblings filtered out)]\n${mapLines.join("\n")}`);
+    const usedDirs = new Set<string>();
+    const firstPass: string[] = [];
+    const secondPass: string[] = [];
+    for (const f of linkedSrcFiles) {
+      const d = f.slice(0, Math.max(0, f.lastIndexOf("/")));
+      if (!usedDirs.has(d)) {
+        usedDirs.add(d);
+        firstPass.push(f);
+      } else {
+        secondPass.push(f);
+      }
+    }
+    const snippets: string[] = [];
+    let snippetChars = 0;
+    for (const f of [...firstPass, ...secondPass]) {
+      if (snippets.length >= 10) break;
+      const mod = parsedMods.get(f);
+      if (!mod || mod.text.length > 5_500 || snippetChars + mod.text.length + 40 > 15_000) continue;
+      seenSrc.add(f);
+      snippets.push(`===== ${f}\n${mod.text}`);
+      snippetChars += mod.text.length + 40;
+    }
+    if (snippets.length > 0) {
+      sections.push(`[Preloaded barrel-linked core modules (${snippets.length} files, ${snippetChars} chars — use batched read_many on remaining active slice modules above)]\n${snippets.join("\n\n")}`);
+    }
   } else if (srcFiles.length > 0) {
     sections.push(`[Large codebase notice: src/ has ${srcFiles.length} modules — full source preload skipped to preserve context and token budget. Use \`search\` and batched \`read_many\` (or helper programs) to inspect only the relevant call-graph slice and interacting modules.]`);
   }
@@ -973,7 +1217,7 @@ const settleOrFailOnBudgetSpent = async (err: unknown): Promise<boolean> => {
   return true;
 };
 
-let failures = 0, forgotten = 0, summed = 0, sent = 0, perToken = 4;
+let failures = 0, forgotten = 0, summed = 0, sent = 0, perToken = 4, branchNoteSent = false;
 try {
 while (finished === undefined) {
   if (asked >= TURNS) {
@@ -987,6 +1231,18 @@ while (finished === undefined) {
     await ctx.fail(`The model was asked ${TURNS} times and did not say it was done.`);
   }
   asked += 1;
+  if (BRANCH_NOTE !== undefined && !branchNoteSent && asked >= BRANCH_AT_TURN) {
+    branchNoteSent = true;
+    const noteText = `[Forked trajectory directive]: ${BRANCH_NOTE}`;
+    const lastMsg = messages.at(-1);
+    if (lastMsg && lastMsg.role === "toolResult" && typeof lastMsg.content === "string") {
+      lastMsg.content += `\n\n${noteText}`;
+    } else if (lastMsg && lastMsg.role === "user" && typeof lastMsg.content === "string") {
+      lastMsg.content += `\n\n${noteText}`;
+    } else {
+      messages.push({ role: "user", content: noteText });
+    }
+  }
   sent = FIXED + JSON.stringify(messages).length;
   let reply: Awaited<ReturnType<typeof agent.complete>>;
   try {

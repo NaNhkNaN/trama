@@ -81,6 +81,9 @@ const NOT_WHOLE = "the record does not have it whole: it was too large to keep";
 export const besideTheRecord = (endpoint: string): boolean =>
   (endpoint.startsWith("/ctx/") && endpoint !== "/ctx/usage") || endpoint === "/run/stop";
 
+export const isModelEndpoint = (endpoint: string): boolean =>
+  endpoint === "/agent/complete" || endpoint === "/agent/instruct" || endpoint === "/agent/generate";
+
 /**
  * A value with one directory's path made another's, wherever a text in it
  * has it. A program does not choose where it is run: a replay runs it in a
@@ -247,7 +250,27 @@ export class LeftTheRecord extends Error {
   constructor() { super("The program left the record it was being replayed from"); }
 }
 
+export interface ForkLiveInfo {
+  replayedCalls: number;
+  modelCallsReplayed: number;
+  divergedAt?: { call: number; endpoint: string; why: string };
+}
+
 export interface Replay {
+  /** Whether this replay is a prefix-fork that continues live once the prefix ends (`true`), rather than a pure dry-run (`false`). */
+  readonly liveAfter?: boolean;
+  /** Whether recorded `/workspace/write` and `/tools/write` calls in a `liveAfter` prefix should be mirrored onto disk. */
+  readonly reapplyWrites?: boolean;
+  /** Whether calls are still being answered from the recording (`false` once a `liveAfter` prefix has handed off to live execution). */
+  active(): boolean;
+  /**
+   * In `liveAfter` mode, returns the next matching `RecordedCall`, or flips `active()` to `false` and returns `undefined`
+   * when the prefix slice is exhausted (or on first mismatch when `liveOnMismatch` is enabled). In pure dry-run mode,
+   * delegates directly to `take`.
+   */
+  tryTake(endpoint: string, request: unknown): RecordedCall | undefined;
+  /** Translates recorded return payloads back into the live forked workspace/project coordinates in `liveAfter` mode (identity in pure dry-run replay). */
+  translateOut<T>(value: T): T;
   /**
    * The recorded call that this call of the program's is: the next the
    * record has, or one that was in flight together with it — such calls
@@ -273,10 +296,50 @@ export interface Replay {
   readonly state: {
     recorded: number;
     answered: number;
+    modelCallsAnswered: number;
     /** Calls answered though they asked otherwise than was recorded (`loose`). */
     other: Array<{ call: number; endpoint: string; difference: string }>;
     left?: { call: number; endpoint: string; why: string };
   };
+}
+
+export interface CreateReplayOptions {
+  loose?: boolean;
+  place?: { from: string; to: string };
+  workspacePlace?: { from: string; to: string };
+  untilCall?: number;
+  untilModelCall?: number;
+  liveAfter?: boolean;
+  liveOnMismatch?: boolean;
+  reapplyWrites?: boolean;
+  onLive?: (info: ForkLiveInfo) => void;
+}
+
+function sliceRecordingPrefix(calls: RecordedCall[], untilCall?: number, untilModelCall?: number): RecordedCall[] {
+  let limit = calls.length;
+  if (untilCall !== undefined) {
+    limit = Math.min(limit, Math.max(0, Math.floor(untilCall)));
+  }
+  if (untilModelCall !== undefined) {
+    const targetModels = Math.max(0, Math.floor(untilModelCall));
+    if (targetModels === 0) {
+      limit = 0;
+    } else {
+      let seenModels = 0;
+      let modelCut = calls.length;
+      for (let i = 0; i < calls.length; i++) {
+        if (isModelEndpoint(calls[i].endpoint)) {
+          seenModels += 1;
+          if (seenModels >= targetModels) {
+            modelCut = i + 1;
+            break;
+          }
+        }
+      }
+      limit = Math.min(limit, modelCut);
+    }
+  }
+  return calls.slice(0, limit);
 }
 
 /**
@@ -287,16 +350,76 @@ export interface Replay {
  * program is run for the replay, and where its project is — what it asks is
  * read as asked from there (see `placed`).
  */
-export function createReplay(recording: Recording, options: { loose?: boolean; place?: { from: string; to: string } } = {}): Replay {
-  const pending = [...recording.calls];
-  const state: Replay["state"] = { recorded: recording.calls.length, answered: 0, other: [] };
+export function createReplay(recording: Recording, options: CreateReplayOptions = {}): Replay {
+  const sliced = (options.untilCall !== undefined || options.untilModelCall !== undefined)
+    ? sliceRecordingPrefix(recording.calls, options.untilCall, options.untilModelCall)
+    : [...recording.calls];
+  const pending = [...sliced];
+  const liveAfter = options.liveAfter === true;
+  const reapplyWrites = liveAfter && options.reapplyWrites !== false;
+  const state: Replay["state"] = { recorded: sliced.length, answered: 0, modelCallsAnswered: 0, other: [] };
   let taken = 0, then = () => {};
+  let isLiveNow = liveAfter && pending.length === 0;
+  let notifiedLive = false;
 
-  const { place } = options, moved = place !== undefined && place.from !== place.to;
+  const notifyLive = (divergedAt?: ForkLiveInfo["divergedAt"]) => {
+    isLiveNow = true;
+    if (!notifiedLive) {
+      notifiedLive = true;
+      options.onLive?.({
+        replayedCalls: state.answered,
+        modelCallsReplayed: state.modelCallsAnswered,
+        ...(divergedAt !== undefined && { divergedAt }),
+      });
+    }
+  };
+  if (isLiveNow) notifyLive();
+
+  const { place, workspacePlace } = options;
+  const hasPlace = () => place !== undefined && place.from !== "" && place.to !== "" && place.from !== place.to;
+  const hasWsPlace = () =>
+    workspacePlace !== undefined && workspacePlace.from !== "" && workspacePlace.to !== "" && workspacePlace.from !== workspacePlace.to;
+  const toRecordedCoords = (v: unknown): unknown => {
+    let out = v;
+    if (hasWsPlace()) out = placed(out, workspacePlace!.from, workspacePlace!.to);
+    if (hasPlace()) out = placed(out, place!.from, place!.to);
+    return out;
+  };
+  const toCurrentCoords = (v: unknown): unknown => {
+    let out = v;
+    if (hasWsPlace()) out = placed(out, workspacePlace!.to, workspacePlace!.from);
+    if (hasPlace()) out = placed(out, place!.to, place!.from);
+    return out;
+  };
+
+  const matchInWindow = (endpoint: string, asked: unknown) => {
+    const window: RecordedCall[] = [];
+    let firstAnswered = Infinity;
+    for (const call of pending) {
+      if (call.arrived > firstAnswered) break;
+      window.push(call);
+      firstAnswered = Math.min(firstAnswered, call.answeredAt);
+    }
+    const sameAs = (call: RecordedCall) => call.endpoint === endpoint && (call.unanswerable === NOT_WHOLE || saysTheSame(asked, matched(endpoint, call.request)));
+    const found = window.find(sameAs) ?? (options.loose ? window.find((call) => call.endpoint === endpoint) : undefined);
+    return { found, sameAs };
+  };
+
+  const describeMismatch = (endpoint: string, asked: unknown): string => {
+    const [next] = pending;
+    return !next ? `the record has no more calls${recording.full ? ": it came to its size while the run was going, and what the run asked after that is not on it" : ""}`
+      : next.endpoint !== endpoint ? `another call: asked ${endpoint} | recorded ${next.endpoint}`
+      : firstDifference(asked, matched(endpoint, next.request)) ?? "it is not what was recorded";
+  };
+
   const replay: Replay = {
+    liveAfter,
+    reapplyWrites,
     state,
-    here: (value) => (moved ? placed(value, place.from, place.to) : value),
-    there: (value) => (moved ? placed(value, place.to, place.from) : value),
+    active: () => !isLiveNow && !state.left,
+    here: toRecordedCoords,
+    there: toCurrentCoords,
+    translateOut: <T>(value: T): T => (liveAfter ? (toCurrentCoords(value) as T) : value),
     whenLeft(what) { then = what; if (state.left) what(); },
 
     leave(call, why) {
@@ -307,26 +430,39 @@ export function createReplay(recording: Recording, options: { loose?: boolean; p
       throw new LeftTheRecord();
     },
 
+    tryTake(endpoint, request) {
+      if (!liveAfter) return replay.take(endpoint, request);
+      if (isLiveNow || pending.length === 0) {
+        notifyLive();
+        return undefined;
+      }
+      const asked = matched(endpoint, replay.here(request));
+      const { found, sameAs } = matchInWindow(endpoint, asked);
+      if (!found || found.unanswerable) {
+        const why = !found ? describeMismatch(endpoint, asked) : found.unanswerable!;
+        if (options.liveOnMismatch) {
+          pending.length = 0;
+          notifyLive({ call: taken + 1, endpoint, why });
+          return undefined;
+        }
+        if (!found) return replay.leave({ endpoint }, why);
+        found.number = taken += 1;
+        pending.splice(pending.indexOf(found), 1);
+        return replay.leave(found, why);
+      }
+      found.number = taken += 1;
+      pending.splice(pending.indexOf(found), 1);
+      if (!sameAs(found)) state.other.push({ call: found.number, endpoint, difference: firstDifference(asked, matched(endpoint, found.request)) ?? "" });
+      return found;
+    },
+
     take(endpoint, request) {
       // (After it has left, a program is being stopped: nothing more of it is answered.)
       if (state.left) throw new LeftTheRecord();
       const asked = matched(endpoint, replay.here(request));
-      // What may be next: the first the record still has, and those that had arrived before any before them was answered.
-      const window: RecordedCall[] = [];
-      let firstAnswered = Infinity;
-      for (const call of pending) {
-        if (call.arrived > firstAnswered) break;
-        window.push(call);
-        firstAnswered = Math.min(firstAnswered, call.answeredAt);
-      }
-      // (A call the record does not have whole is known by its endpoint alone.)
-      const sameAs = (call: RecordedCall) => call.endpoint === endpoint && (call.unanswerable === NOT_WHOLE || saysTheSame(asked, matched(endpoint, call.request)));
-      const found = window.find(sameAs) ?? (options.loose ? window.find((call) => call.endpoint === endpoint) : undefined);
+      const { found, sameAs } = matchInWindow(endpoint, asked);
       if (!found) {
-        const [next] = pending;
-        return replay.leave({ endpoint }, !next ? `the record has no more calls${recording.full ? ": it came to its size while the run was going, and what the run asked after that is not on it" : ""}`
-          : next.endpoint !== endpoint ? `another call: asked ${endpoint} | recorded ${next.endpoint}`
-          : firstDifference(asked, matched(endpoint, next.request)) ?? "it is not what was recorded");
+        return replay.leave({ endpoint }, describeMismatch(endpoint, asked));
       }
       found.number = taken += 1;
       pending.splice(pending.indexOf(found), 1);
@@ -335,7 +471,11 @@ export function createReplay(recording: Recording, options: { loose?: boolean; p
       return found;
     },
 
-    answered() { state.answered += 1; },
+    answered(call) {
+      state.answered += 1;
+      if (isModelEndpoint(call.endpoint)) state.modelCallsAnswered += 1;
+      if (liveAfter && pending.length === 0) notifyLive();
+    },
   };
   return replay;
 }

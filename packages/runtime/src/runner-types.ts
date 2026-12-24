@@ -57,6 +57,23 @@ export interface ModelConfig {
   model: string;
 }
 
+export interface ForkOptions {
+  /** Recorded run ID to replay a prefix from (defaults to the latest completed run of `projectDir`). */
+  run?: string;
+  /** Optional project directory whose journal holds the recorded run (defaults to the run's own `projectDir`). */
+  projectDir?: string;
+  /** Switch seamlessly from journal replay to live execution after replaying this many recorded IPC calls. */
+  calls?: number;
+  /** Switch seamlessly from journal replay to live execution after replaying this many recorded `/agent/*` model calls. */
+  modelCalls?: number;
+  /** Match prefix calls by endpoint even when request payloads differ (`loose` prefix matching). */
+  loose?: boolean;
+  /** Switch seamlessly to live execution at the first call that diverges from the recording instead of failing. */
+  liveOnMismatch?: boolean;
+  /** Mirror recorded `/workspace/write` and `/tools/write` calls in the replayed prefix onto the live branch workspace/project (default `true`). */
+  reapplyWrites?: boolean;
+}
+
 export interface RunOptions {
   projectDir: string;
   /**
@@ -69,6 +86,13 @@ export interface RunOptions {
    * cannot shadow its external judge.
    */
   projectsDir?: string;
+  /**
+   * Optional prefix-replay fork specification: replays an initial prefix of a
+   * recorded run from its journal at zero model cost (relocating project and
+   * workspace paths and optionally re-applying workspace writes), then switches
+   * seamlessly to live execution for all subsequent calls.
+   */
+  forkFrom?: ForkOptions;
   /**
    * Which version of the project's program the run is of, by its number in
    * the project's history: where it is not the program as it is. The

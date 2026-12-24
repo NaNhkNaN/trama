@@ -18,11 +18,14 @@
     "atMost?": "number: max mean cost/token/call multiple allowed vs baseline",
     "atMostCost?": "number: max mean dollar cost multiple allowed vs baseline",
     "lockEntryModel?": "boolean: forbid changing the entry project's provider/model or direct model overrides (default: false)",
+    "frozenProjects?": "json: optional list of project names in the staged system that must not be modified or deleted (e.g. outer driver harnesses when evolving a companion role)",
     "allowPrune?": "boolean: allow pruning/deleting obsolete or harmful companion projects via 2PC deleteProject (default: true)",
     "ask?": "string: optional architectural goal or constraints",
     "runArgs?": "object: base arguments merged under each input when running project",
     "runModel?": "string: optional provider/model override when evaluating project",
-    "runBudget?": "object: optional { calls?, cost?, tokens? } cap per evaluated run of project"
+    "runBudget?": "object: optional { calls?, cost?, tokens? } cap per evaluated run of project",
+    "runMaxRepairAttempts?": "number: max automatic repair attempts per evaluated run when co-evolving repair role projects like program-fixer (default: 0)",
+    "runMaking?": "boolean: grant evaluated runs project-making/repair permissions inside their throwaway per-run evalNs sandbox when testing role drivers like program-fixer or program-writer (default: false)"
   },
   "returns": {
     "kept": "boolean",

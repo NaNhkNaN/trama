@@ -19,7 +19,10 @@ import {
   createProject,
   deleteProject,
   describeProject,
+  ensureOwnProgram,
   formatRunDigest,
+  OWN_FIXER,
+  OWN_WRITER,
   programApi,
   projectsDir,
   readHistory,
@@ -80,11 +83,14 @@ const given = ctx.input.args as {
   atMost?: unknown;
   atMostCost?: unknown;
   lockEntryModel?: unknown;
+  frozenProjects?: unknown;
   allowPrune?: unknown;
   ask?: unknown;
   runArgs?: unknown;
   runModel?: unknown;
   runBudget?: unknown;
+  runMaxRepairAttempts?: unknown;
+  runMaking?: unknown;
 };
 
 if (given.project === undefined && given.check === undefined) {
@@ -114,6 +120,8 @@ if (given.project === undefined && given.check === undefined) {
   const inputs = await parseList<InputObj>(given.inputs, "inputs", isObj);
   const heldBack = await parseList<InputObj>(given.heldBack, "heldBack", isObj);
   const companions = await parseList<string>(given.companions, "companions", (x): x is string => typeof x === "string" && x.trim() !== "");
+  const frozenList = await parseList<string>(given.frozenProjects, "frozenProjects", (x): x is string => typeof x === "string" && x.trim() !== "");
+  const frozenSet = new Set(frozenList.map((s) => s.trim()));
   if (inputs.length + heldBack.length === 0) await ctx.fail('"inputs" (or "heldBack") must contain at least one item.');
 
   const runs = Number(given.runs ?? 1);
@@ -150,6 +158,13 @@ if (given.project === undefined && given.check === undefined) {
   const runArgs = isObj(given.runArgs) ? given.runArgs : {};
   const runModel = typeof given.runModel === "string" && given.runModel.trim() !== "" ? given.runModel.trim() : undefined;
   const runBudget = isObj(given.runBudget) ? (given.runBudget as Budget) : undefined;
+  const runMaxRepairAttempts = given.runMaxRepairAttempts === undefined || given.runMaxRepairAttempts === ""
+    ? 0
+    : Number(given.runMaxRepairAttempts);
+  if (!Number.isInteger(runMaxRepairAttempts) || runMaxRepairAttempts < 0 || runMaxRepairAttempts > 5) {
+    await ctx.fail('"runMaxRepairAttempts" must be an integer in 0..5.');
+  }
+  const runMaking = parseBool(given.runMaking, false);
 
   if (!Number.isInteger(runs) || runs < 1) await ctx.fail('"runs" must be an integer >= 1.');
   if (!Number.isInteger(trials) || trials < 0 || trials > 3) await ctx.fail('"trials" must be an integer in 0..3.');
@@ -160,6 +175,9 @@ if (given.project === undefined && given.check === undefined) {
   const resolveLiveOrPath = async (label: string, spec: string): Promise<string> => {
     try {
       if (spec.includes("/") || isAbsolute(spec)) return resolve(spec);
+      if (spec === OWN_FIXER || spec === OWN_WRITER) {
+        return ensureOwnProgram(spec);
+      }
       return resolveProject(spec);
     } catch (err) {
       return ctx.fail(`"${label}" not found: ${(err as Error).message}`);
@@ -256,8 +274,9 @@ if (given.project === undefined && given.check === undefined) {
 
     const briefFailure = (reason: string | undefined): string => {
       const lines = String(reason ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
-      const errLine = lines.slice(1).find((l) => /^[A-Za-z]*Error: |^\[trama\] /.test(l));
-      return [lines[0], errLine].filter(Boolean).join(" — ").slice(0, 320);
+      const errLine = lines.slice(1).find((l) => /^[A-Za-z]*Error: |^\[trama\] /.test(l)) ?? lines[1];
+      const thirdLine = lines[2] && lines[2] !== errLine ? lines[2] : undefined;
+      return [lines[0], errLine, thirdLine].filter(Boolean).join(" — ").slice(0, 360);
     };
 
     /** Evaluate a staged namespace on a list of inputs, isolating every run in its own throwaway namespace & workspace copy. */
@@ -289,8 +308,8 @@ if (given.project === undefined && given.check === undefined) {
               ...(runModel !== undefined && { model: runModel }),
               ...(runBudget !== undefined && { budget: runBudget }),
               checkWith: judgeDir,
-              making: false,
-              maxRepairAttempts: 0,
+              making: runMaking,
+              maxRepairAttempts: runMaxRepairAttempts,
               args: { ...(declaresDryRun && { dryRun: false }), ...runArgs, ...inp },
             });
             const hist = await readHistory(evalProjDir, { runs: 1 });
@@ -482,6 +501,9 @@ if (given.project === undefined && given.check === undefined) {
           ...(lockEntryModel
             ? [`Model lock constraint (lockEntryModel=true): DO NOT change "${project}"'s provider or model in "${project}/meta.json" (locked to ${JSON.stringify(lockedEntrySpec ?? "baseline")}) and DO NOT override "${project}"'s direct agent calls to use a different model. Achieve improvements through companion subprograms, pruning bad/obsolete tools, and harness scheduling.`]
             : []),
+          ...(frozenSet.size > 0
+            ? [`Frozen project constraint: DO NOT modify or delete ${[...frozenSet].map((s) => JSON.stringify(s)).join(", ")} — put all improvements in the mutable project(s).`]
+            : []),
           ...(atMostCost !== undefined
             ? [`Cost ceiling (atMostCost=${atMostCost}×): candidate mean dollar cost per task must stay <= ${atMostCost}× baseline ($${((shownBase.items.reduce((s, x) => s + x.cost, 0) / Math.max(1, shownBase.items.length)) * atMostCost).toFixed(4)}/task).`]
             : []),
@@ -508,7 +530,7 @@ if (given.project === undefined && given.check === undefined) {
             ? [`3. Prune unused, broken, bloated, or stale companion subprograms (via remove_program or trama delete <name>, and remove any references to them from "${project}") so obsolete tools do not waste calls, context, or mislead "${project}".`]
             : []),
           `${allowPrune ? "4" : "3"}. Generalize strictly across unseen repositories and domains: NEVER hardcode task names, fixture file paths, or benchmark answers (promotion is decided solely on unseen held-back tasks!).`,
-          `${allowPrune ? "5" : "4"}. Validate every new or modified project (check TypeScript syntax / run a quick dry-run test, and delete any temporary files you create inside the staged projects directory) before calling finish.`,
+          `${allowPrune ? "5" : "4"}. Validate every new or modified project (check TypeScript syntax / run a quick dry-run test, ensure it finishes cleanly via ctx.done(...) when run standalone with its meta.json input.args and no workspace, and delete any temporary files you create inside the staged projects directory) before calling finish.`,
           `Trama Runtime API reference for programs:\n${programApi()}`,
         ].join("\n\n");
       };
@@ -552,6 +574,9 @@ if (given.project === undefined && given.check === undefined) {
         const entrySet = new Set(entries);
         for (const bname of baseProjectNames) {
           if (bname !== project && !entrySet.has(bname)) {
+            if (frozenSet.has(bname)) {
+              return { valid: false, error: `Project "${bname}" is frozen and cannot be deleted.`, created, updated, deleted };
+            }
             if (!allowPrune) {
               return { valid: false, error: `Companion project "${bname}" was removed, and allowPrune is false.`, created, updated, deleted };
             }
@@ -616,10 +641,64 @@ if (given.project === undefined && given.check === undefined) {
               { provider: cmeta.provider, model: cmeta.model, budget: cmeta.budget, args: cmeta.input?.args ?? {}, parameters: cmeta.parameters },
               { provider: bmeta.provider, model: bmeta.model, budget: bmeta.budget, args: bmeta.input?.args ?? {}, parameters: bmeta.parameters },
             );
-            if (progChanged || metaChanged) updated.push(name);
+            if (progChanged || metaChanged) {
+              if (frozenSet.has(name)) {
+                return {
+                  valid: false,
+                  error: `Project "${name}" is frozen and must remain unchanged (revert "${name}" to its baseline files and put your changes in the mutable companion/project).`,
+                  created,
+                  updated,
+                  deleted,
+                };
+              }
+              updated.push(name);
+            }
           }
         }
         return { valid: true, created, updated, deleted };
+      };
+
+      /**
+       * Pre-check whether created/updated projects can pass standalone Trama validation (`createProject` / `addVersion`
+       * runs each project with its `meta.json` `input.args` and NO `workspaceDir`, requiring `status === "done"` and a
+       * valid `returns` payload unless validation hands off on a child `runProgram` / project-making call).
+       */
+      const checkStandaloneValidation = async (tree: { created: string[]; updated: string[] }): Promise<string | undefined> => {
+        const targets = [...tree.created, ...tree.updated];
+        for (const tname of targets) {
+          const valBox = mkdtempSync(join(scratchRoot, "preval-"));
+          try {
+            if (sharedNodeModules) {
+              try { symlinkSync(sharedNodeModules, join(valBox, "node_modules")); } catch { /* ignore */ }
+            }
+            const valNs = join(valBox, "projects");
+            cpSync(candNs, valNs, { recursive: true, verbatimSymlinks: true });
+            const tdir = join(valNs, tname);
+            const cmeta = JSON.parse(readFileSync(join(tdir, "meta.json"), "utf-8"));
+            const acceptsDry = isObj(cmeta.parameters) && ("dryRun" in cmeta.parameters || "dryRun?" in cmeta.parameters);
+            const rawArgs = isObj(cmeta.input?.args) ? cmeta.input.args : {};
+            const valArgs = acceptsDry && rawArgs.dryRun === undefined ? { ...rawArgs, dryRun: true } : rawArgs;
+            const res = await runProgram({
+              projectDir: tdir,
+              projectsDir: valNs,
+              budget: { calls: 2 },
+              making: false,
+              maxRepairAttempts: 0,
+              args: valArgs,
+              timeout: 30_000,
+            });
+            if (res.status !== "done") {
+              const vDig = await summarizeJournal(tdir).catch(() => null);
+              const handedOffToChild = (vDig?.children?.length ?? 0) > 0;
+              if (!handedOffToChild) {
+                return `Project "${tname}" failed standalone validation (when run with default meta.json input.args=${JSON.stringify(valArgs)} and NO workspace, as Trama's addVersion/createProject requires during promotion): ${briefFailure(res.reason ?? res.status)}. Ensure "${tname}" returns cleanly via ctx.done(...) matching its declared returns contract (e.g. a no-arg / dry-run guard) before accessing workspace or calling ctx.fail when required runtime arguments are absent.`;
+              }
+            }
+          } finally {
+            rmSync(valBox, { recursive: true, force: true });
+          }
+        }
+        return undefined;
       };
 
       const hasTreeChanges = (tree: { created: string[]; updated: string[]; deleted: string[] }) =>
@@ -675,9 +754,14 @@ if (given.project === undefined && given.check === undefined) {
             } else {
               const crashed = shownCand.items.some((x) => x.failedRun !== undefined);
               const improvedShown = shownCand.tally.ok > shownBase.tally.ok || (shownCand.tally.ok === shownBase.tally.ok && shownCand.tally.score > shownBase.tally.score);
-              if (!crashed && improvedShown) break;
-              const candAttr = formatToolAttribution(candNs, shownCand.items, reservedHelpers);
-              diag = `Diagnostic trial #${t + 1} of your staged system on the shown training tasks scored ${shownCand.tally.ok}/${shownCand.tally.of} good (mean score ${shownCand.tally.score}) vs baseline ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}):\n${formatItems(shownCand.items)}${candAttr ? `\n\nCandidate companion attribution:\n${candAttr}` : ""}\n\nInspect the failure traces above, mend any runtime/wiring bug or missed cross-module/stateful check, verify cleanly, and call finish.`;
+              const standaloneErr = (!crashed && improvedShown) ? await checkStandaloneValidation(checkTree) : undefined;
+              if (!crashed && improvedShown && standaloneErr === undefined) break;
+              if (standaloneErr !== undefined) {
+                diag = `Diagnostic trial #${t + 1} improved shown training tasks to ${shownCand.tally.ok}/${shownCand.tally.of} (mean score ${shownCand.tally.score}), BUT cannot be promoted yet:\n${standaloneErr}\n\nPreserve your working task logic, add the standalone validation guard, and call finish.`;
+              } else {
+                const candAttr = formatToolAttribution(candNs, shownCand.items, reservedHelpers);
+                diag = `Diagnostic trial #${t + 1} of your staged system on the shown training tasks scored ${shownCand.tally.ok}/${shownCand.tally.of} good (mean score ${shownCand.tally.score}) vs baseline ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}):\n${formatItems(shownCand.items)}${candAttr ? `\n\nCandidate companion attribution:\n${candAttr}` : ""}\n\nInspect the failure traces above, mend any runtime/wiring bug or missed cross-module/stateful check, verify cleanly, and call finish.`;
+              }
             }
           }
           for (const h of reservedHelpers) copyCleanProject(join(liveRoot, h), join(candNs, h));
@@ -858,8 +942,26 @@ if (given.project === undefined && given.check === undefined) {
               const undoStack: Array<() => Promise<void> | void> = [];
 
               // Snapshot exact pre-promotion state of every updated live project for deterministic byte-exact rollback
+              const updatedBackupRoot = join(scratchRoot, "updated-backups");
+              const RESERVED_PROJ_ENTRIES = new Set(["program.ts", "meta.json", "history", "logs", "state.json", "node_modules"]);
+              const syncAuxEntries = (srcProjDir: string, dstProjDir: string) => {
+                for (const ent of readdirSync(dstProjDir)) {
+                  if (RESERVED_PROJ_ENTRIES.has(ent) || ent.startsWith(".trama-")) continue;
+                  if (!existsSync(join(srcProjDir, ent))) rmSync(join(dstProjDir, ent), { recursive: true, force: true });
+                }
+                for (const ent of readdirSync(srcProjDir)) {
+                  if (RESERVED_PROJ_ENTRIES.has(ent) || ent.startsWith(".trama-")) continue;
+                  cpSync(join(srcProjDir, ent), join(dstProjDir, ent), { recursive: true, verbatimSymlinks: true });
+                }
+              };
               for (const uname of orderedUpdates) {
                 const ldir = liveDirOf(uname);
+                const bkpAuxDir = join(updatedBackupRoot, uname);
+                mkdirSync(bkpAuxDir, { recursive: true });
+                for (const ent of readdirSync(ldir)) {
+                  if (RESERVED_PROJ_ENTRIES.has(ent) || ent.startsWith(".trama-")) continue;
+                  cpSync(join(ldir, ent), join(bkpAuxDir, ent), { recursive: true, verbatimSymlinks: true });
+                }
                 const origMetaBytes = readFileSync(join(ldir, "meta.json"));
                 const origProgBytes = readFileSync(join(ldir, "program.ts"));
                 const histDir = join(ldir, "history");
@@ -869,6 +971,7 @@ if (given.project === undefined && given.check === undefined) {
                 undoStack.push(() => {
                   writeFileSync(join(ldir, "meta.json"), origMetaBytes);
                   writeFileSync(join(ldir, "program.ts"), origProgBytes);
+                  syncAuxEntries(bkpAuxDir, ldir);
                   if (origHistFiles === undefined) {
                     rmSync(histDir, { recursive: true, force: true });
                   } else {
@@ -936,6 +1039,7 @@ if (given.project === undefined && given.check === undefined) {
                 for (const uname of orderedUpdates) {
                   const cdir = join(candNs, uname);
                   const bdir = join(baseNs, uname);
+                  syncAuxEntries(cdir, liveDirOf(uname));
                   const cprog = readFileSync(join(cdir, "program.ts"), "utf-8");
                   const bprog = readFileSync(join(bdir, "program.ts"), "utf-8");
                   const cmeta = JSON.parse(readFileSync(join(cdir, "meta.json"), "utf-8"));

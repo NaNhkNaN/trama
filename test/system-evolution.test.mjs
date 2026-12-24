@@ -8,12 +8,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deleteProject, describeProject, describeProjects, projectsDir, readHistory, replayProgram, runProgram } from "../packages/runtime/dist/index.js";
+import {
+  deleteProject, describeProject, describeProjects, ensureOwnProgram, projectsDir, readHistory, replayProgram, runProgram, summarizeJournal,
+} from "../packages/runtime/dist/index.js";
 import { user } from "./pi-user.mjs";
 import {
-  REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, readJson, withEnv, writeJson,
+  REPO_ROOT, captureConsole, cleanupTempDir, createProjectFixture, makeTempDir, readJson, runNodeCommand, withEnv, writeJson,
 } from "./helpers.mjs";
 
 const quietly = (fn) => captureConsole("warn", () => captureConsole("log", fn)).then(({ result }) => result);
@@ -1157,4 +1159,530 @@ test("examples/improve-system enforces lockEntryModel, surfaces white-box compan
   assert.match(loggedPrompts[0], /rotted-check: invoked 2× across 2\/2 tasks \(1 ok, 1 failed.*LegacySchemaError/);
   assert.match(loggedPrompts[0], /dead-tool: invoked 0× across 0\/2 tasks \(unused companion project\)/);
   assert.equal(loggedPrompts[0].includes("Holdout-Three"), false);
+});
+
+test("runProgram forkFrom and trama run --fork fast-forward recorded prefixes at zero model cost, relocate workspaces, reapply writes, and emit replayable journals", async (t) => {
+  let providerCalls = 0;
+  const seenPrompts = [];
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      providerCalls += 1;
+      const parsed = JSON.parse(body);
+      const lastMsg = parsed.messages.at(-1)?.content ?? "";
+      seenPrompts.push(typeof lastMsg === "string" ? lastMsg : JSON.stringify(lastMsg));
+      const replyText = `live-reply-${providerCalls}:${typeof lastMsg === "string" ? lastMsg : "obj"}`;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) =>
+        res.write(`data: ${JSON.stringify({ id: `c-${providerCalls}`, object: "chat.completion.chunk", created: 1, model: "fake-worker", choices, ...(usage && { usage }) })}\n\n`);
+      send([{ index: 0, delta: { role: "assistant", content: replyText }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: "stop" }]);
+      send([], { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  let providerOpen = true;
+  const closeProvider = () => new Promise((resolve) => {
+    if (!providerOpen) return resolve();
+    providerOpen = false;
+    provider.closeAllConnections();
+    provider.close(resolve);
+  });
+  t.after(() => closeProvider());
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "fake-worker", cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fake-worker", maxRepairAttempts: 0 }));
+
+  const projectsRoot = join(it.agentDir, ".trama", "projects");
+  const projDir = join(projectsRoot, "fork-worker");
+  createProjectFixture(projDir, {
+    programSource: `
+      import { agent, ctx, workspace } from "@trama-dev/runtime";
+      const { branchHint = "trunk", divergePrefix = false } = (ctx.input.args ?? {}) as { branchHint?: string; divergePrefix?: boolean };
+      await workspace.write("scratch/orient.txt", divergePrefix ? "diverged-orient" : "shared-orient");
+      const where = await workspace.shell("pwd");
+      const turn1: any = await agent.complete({ messages: [{ role: "user", content: "orient-turn-1" }] });
+      const diskText = await workspace.read("scratch/orient.txt");
+      const turn2: any = await agent.complete({ messages: [{ role: "user", content: \`act:\${branchHint}:\${diskText}\` }] });
+      await ctx.done({
+        pwd: where.stdout.trim(),
+        diskText,
+        t1: turn1.content[0].text,
+        t2: turn2.content[0].text,
+      });
+    `,
+    metaInput: { prompt: "fork-worker", args: {} },
+  });
+  writeJson(join(projDir, "meta.json"), {
+    ...readJson(join(projDir, "meta.json")),
+    parameters: { "branchHint?": "string", "divergePrefix?": "boolean" },
+    returns: { pwd: "string", diskText: "string", t1: "string", t2: "string" },
+  });
+
+  const wsTrunk = makeTempDir("trama-fork-trunk-");
+  const wsBranch = makeTempDir("trama-fork-branch-");
+  const wsMismatch = makeTempDir("trama-fork-mismatch-");
+  const wsCli = makeTempDir("trama-fork-cli-");
+  t.after(() => {
+    cleanupTempDir(wsTrunk);
+    cleanupTempDir(wsBranch);
+    cleanupTempDir(wsMismatch);
+    cleanupTempDir(wsCli);
+  });
+
+  // 1. Record trunk run (2 live model calls).
+  const { result: trunkOut } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: projDir, workspaceDir: wsTrunk, args: { branchHint: "trunk" }, timeout: 30_000 }))
+  );
+  assert.equal(trunkOut.status, "done", trunkOut.reason);
+  assert.equal(providerCalls, 2);
+  const trunkRuns = (await readHistory(projDir)).runs;
+  const trunkRunId = trunkRuns.at(-1).run;
+
+  // 2. Fork after 1 model call into a fresh workspace with budget: { calls: 1 }!
+  //    Turn 1 must cost 0 live model calls, mirror scratch/orient.txt onto wsBranch, and relocate workspacePlace (`pwd` -> wsBranch).
+  const { result: branchOut } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: projDir,
+        workspaceDir: wsBranch,
+        args: { branchHint: "hypothesis-B" },
+        budget: { calls: 1 },
+        forkFrom: { run: trunkRunId, modelCalls: 1, reapplyWrites: true },
+        timeout: 30_000,
+      })
+    )
+  );
+  assert.equal(branchOut.status, "done", branchOut.reason);
+  assert.equal(providerCalls, 3, "forked run must bill 0 live model calls for replayed Turn-1 prefix and 1 live model call for Turn 2");
+  assert.equal(readFileSync(join(wsBranch, "scratch", "orient.txt"), "utf-8"), "shared-orient");
+  assert.equal(branchOut.result.diskText, "shared-orient");
+  assert.equal(branchOut.result.pwd, realpathSync(wsBranch), "replayed workspace shell answer must relocate workspace coordinates to wsBranch");
+  assert.equal(branchOut.result.t1, trunkOut.result.t1, "Turn 1 comes verbatim from trunk recording");
+  assert.match(branchOut.result.t2, /^live-reply-3:act:hypothesis-B:shared-orient$/);
+
+  const branchRunId = (await readHistory(projDir)).runs.at(-1).run;
+  const digest = await summarizeJournal(projDir, { run: branchRunId });
+  assert.ok(digest);
+  assert.deepEqual(digest.forkedFrom, { run: trunkRunId, attempt: 0, replayedCalls: 3, modelCallsReplayed: 1 });
+  const billedModelCalls = Object.values(digest.models).reduce((s, m) => s + m.calls, 0);
+  assert.equal(billedModelCalls, 1, "journal usage counts only post-fork live LLM calls");
+
+  // 3. Test liveOnMismatch: when a forked run diverges inside the prefix, it drops seamlessly to live execution on that call.
+  const { result: mismatchOut } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: projDir,
+        workspaceDir: wsMismatch,
+        args: { branchHint: "diverged", divergePrefix: true },
+        forkFrom: { run: trunkRunId, modelCalls: 1, liveOnMismatch: true, reapplyWrites: true },
+        timeout: 30_000,
+      })
+    )
+  );
+  assert.equal(mismatchOut.status, "done", mismatchOut.reason);
+  assert.equal(providerCalls, 5, "diverging on call 1 seamlessly executes both model turns live");
+  assert.equal(mismatchOut.result.diskText, "diverged-orient");
+
+  // 4. Test CLI `trama run fork-worker --fork <run>@m1 --workspace <wsCli>`.
+  const cliBin = join(REPO_ROOT, "packages", "cli", "dist", "index.js");
+  const cliRes = await runNodeCommand([
+    cliBin, "run", "fork-worker", "--fork", `${trunkRunId}@m1`, "--workspace", wsCli, "--arg", "branchHint=from-cli",
+  ], { env: { ...process.env, ...it.env } });
+  assert.equal(cliRes.exitCode, 0, cliRes.stderr);
+  assert.equal(providerCalls, 6, "CLI --fork <run>@m1 replays Turn 1 at 0 model calls and runs Turn 2 live");
+  assert.equal(readFileSync(join(wsCli, "scratch", "orient.txt"), "utf-8"), "shared-orient");
+
+  // 5. Shut down the provider completely and verify replayProgram on the forked run (`branchRunId`) is 100% deterministic (`same === true`)!
+  await closeProvider();
+  const replayedFork = await withEnv(it.env, () => replayProgram({ projectDir: projDir, run: branchRunId }));
+  assert.equal(replayedFork.same, true, JSON.stringify(replayedFork));
+  assert.deepEqual(replayedFork.result, branchOut);
+});
+
+test("coding-harness barrel-resolved active module slice, zero-call auditWith, and branch-harness parallel trajectory forking + disjoint patch union", async (t) => {
+  const requests = [];
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const request = JSON.parse(body);
+      requests.push(request);
+      const msgsText = JSON.stringify(request.messages);
+      const assistantCount = request.messages.filter((m) => m.role === "assistant").length;
+      let action;
+      if (assistantCount === 0) {
+        // Turn 1 (shared trunk orientation): inspect the two active modules surfaced by the barrel-resolved active map!
+        action = { name: "read_many", args: { paths: ["src/api/active_route.js", "src/core/scorer.js"] } };
+      } else if (assistantCount === 1) {
+        // Turn 2: Branch 2 has `[Forked trajectory directive]` injected at Turn 2; Trunk (Branch 1) does not!
+        if (msgsText.includes("[Forked trajectory directive]")) {
+          action = {
+            name: "edit",
+            args: { path: "src/core/scorer.js", find: "return base - bonus;", replace: "return base + bonus;" },
+          };
+        } else {
+          action = {
+            name: "edit",
+            args: { path: "src/api/active_route.js", find: 'return "v1:" + total;', replace: 'return "v2:" + total;' },
+          };
+        }
+      } else if (assistantCount === 2) {
+        // Turn 3: run a passing verification command so Tier-1 sees post-edit verification before finish on Turn 4 (callsLeft === 1 < 3)!
+        action = { name: "shell", args: { command: "node -e 'process.exit(0)'", seconds: 10 } };
+      } else {
+        action = { name: "finish", args: { summary: msgsText.includes("[Forked trajectory directive]") ? "fixed scorer" : "fixed route prefix" } };
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) =>
+        res.write(`data: ${JSON.stringify({ id: `bh-${requests.length}`, object: "chat.completion.chunk", created: 1, model: "fake-small", choices, ...(usage && { usage }) })}\n\n`);
+      send([{
+        index: 0,
+        delta: {
+          role: "assistant",
+          tool_calls: [{ index: 0, id: `tc-${requests.length}`, type: "function", function: { name: action.name, arguments: JSON.stringify(action.args) } }],
+        },
+        finish_reason: null,
+      }]);
+      send([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+      send([], { prompt_tokens: 200, completion_tokens: 40, total_tokens: 240 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "fake-small", cost: { input: 0.2, output: 0.4, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fake-small", maxRepairAttempts: 0 }));
+
+  const projectsRoot = join(it.agentDir, ".trama", "projects");
+  const at = (name) => join(projectsRoot, name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("coding-harness"), { recursive: true });
+  cpSync(join(REPO_ROOT, "examples", "branch-harness"), at("branch-harness"), { recursive: true });
+
+  // Install a $0 zero-call auditor to verify zero-call auditWith runs even when callsLeft === 1!
+  const auditHitsFile = join(it.agentDir, "zero-audit-hits.txt");
+  writeFileSync(auditHitsFile, "");
+  createProjectFixture(at("zero-auditor"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      import { appendFileSync } from "node:fs";
+      const { changedFiles = [] } = (ctx.input.args ?? {}) as { changedFiles?: string[] };
+      appendFileSync(${JSON.stringify(auditHitsFile)}, JSON.stringify(changedFiles) + "\\n");
+      await ctx.done({ approved: true, findings: [] });
+    `,
+    metaInput: { prompt: "zero-auditor", args: {} },
+  });
+  writeJson(join(at("zero-auditor"), "meta.json"), {
+    ...readJson(join(at("zero-auditor"), "meta.json")),
+    returns: { approved: "boolean", findings: ["string"] },
+  });
+
+  // Wire coding-harness defaults so zero-auditor runs with auditBudget: { calls: 0 }
+  const chMeta = readJson(join(at("coding-harness"), "meta.json"));
+  writeJson(join(at("coding-harness"), "meta.json"), {
+    ...chMeta,
+    input: {
+      prompt: "coding-harness",
+      args: { auditWhen: "adaptive", auditWith: "zero-auditor", auditBudget: { calls: 0 } },
+    },
+  });
+
+  // Build a barrel-routed >48KB workspace with 2 active modules + 44 unimported decoy modules behind barrels
+  const repo = makeTempDir("trama-barrel-repo-");
+  t.after(() => cleanupTempDir(repo));
+  mkdirSync(join(repo, "src", "api"), { recursive: true });
+  mkdirSync(join(repo, "src", "core"), { recursive: true });
+  mkdirSync(join(repo, "test"), { recursive: true });
+  writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "barrel-fixture", type: "module" }));
+  writeFileSync(join(repo, "src", "core", "index.js"), 'export { computeScore } from "./scorer.js";\n');
+  writeFileSync(
+    join(repo, "src", "core", "scorer.js"),
+    'export function computeScore(base, bonus) {\n  return base - bonus;\n}\n'
+  );
+  writeFileSync(join(repo, "src", "api", "index.js"), 'export * from "./active_route.js";\n');
+  writeFileSync(
+    join(repo, "src", "api", "active_route.js"),
+    'import { computeScore } from "../core/index.js";\nexport function handleRoute(base, bonus) {\n  const total = computeScore(base, bonus);\n  return "v1:" + total;\n}\n'
+  );
+  const filler = "// padding ".repeat(120) + "\n";
+  for (let i = 1; i <= 44; i++) {
+    const pad = String(i).padStart(2, "0");
+    writeFileSync(
+      join(repo, "src", "api", `decoy_module_${pad}.js`),
+      `export function unusedDecoy${pad}(x) {\n${filler}  return x;\n}\n`
+    );
+  }
+  writeFileSync(
+    join(repo, "test", "run.mjs"),
+    `import assert from "node:assert/strict";
+import { handleRoute } from "../src/api/index.js";
+import { computeScore } from "../src/core/index.js";
+let passed = 0;
+try { assert.equal(computeScore(10, 5), 15); passed += 1; } catch (e) { console.error("FAIL scorer:", e.message); }
+try { assert.equal(handleRoute(10, 5), "v2:15"); passed += 1; } catch (e) { console.error("FAIL route:", e.message); }
+console.log("PASSED=" + passed);
+process.exit(passed === 2 ? 0 : 1);
+`
+  );
+
+  // Run branch-harness with 2 branches, trunkCalls=4, branchCalls=3 (leaves 1 call of reaction headroom at Turn 3 finish:
+  // callsLeft === 1 < paid reserveNow.calls (3), proving zero-call auditWith still executes while Branch 2 replays Turn 1 at $0!)
+  const { result: bhOut } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo,
+        args: {
+          task: "Fix handleRoute v2 formatting and computeScore bonus addition so node test/run.mjs passes.",
+          worker: "coding-harness",
+          branches: 2,
+          forkAfterModelCalls: 1,
+          trunkCalls: 5,
+          branchCalls: 4,
+          testCommand: "node test/run.mjs",
+        },
+        timeout: 90_000,
+      })
+    )
+  );
+
+  assert.equal(bhOut.status, "done", bhOut.reason);
+  // Total live LLM calls across TWO 4-turn branches (Turn 1 read_many -> Turn 2 edit -> Turn 3 finish Tier-1 check -> Turn 4 finish zero-auditor)
+  // = 4 (trunk) + 3 (forked branch) = 7 instead of 8!
+  assert.equal(requests.length, 7, "Turn 1 of Branch 2 was fast-forwarded via $0 prefix replay (7 live calls instead of 8)");
+  assert.equal(bhOut.result.replayedModelCalls, 1);
+  assert.equal(bhOut.result.merged, true, "disjoint fixes from Branch 1 and Branch 2 must merge cleanly to pass all tests");
+  assert.equal(bhOut.result.winner, "branch-1+branch-2");
+  assert.deepEqual(bhOut.result.filesChanged, ["src/api/active_route.js", "src/core/scorer.js"]);
+
+  // Verify Turn 1 prompt included the $0 barrel-resolved active module slice (`active_route.js` & `scorer.js`) and excluded all 44 unimported barrel decoys from preloading
+  const firstUserPrompt = String(requests[0].messages.find((m) => m.role === "user")?.content ?? "");
+  assert.match(firstUserPrompt, /Active barrel-resolved module slice \(2\/48 linked src\/ modules/);
+  assert.match(firstUserPrompt, /src\/api\/active_route\.js/);
+  assert.match(firstUserPrompt, /src\/core\/scorer\.js/);
+  assert.equal(firstUserPrompt.includes("unusedDecoy44"), false);
+
+  // Verify $0 zero-call auditWith executed on both branches even when callsLeft === 1 on the final turn!
+  const auditHits = readFileSync(auditHitsFile, "utf-8").trim().split("\n").filter(Boolean);
+  assert.equal(auditHits.length, 2, "zero-call auditWith must run on both branches even on the final 1-call turn");
+
+  // Verify Branch 2's forked coding-harness journal replays deterministically (`same === true`)!
+  const chRuns = (await readHistory(at("coding-harness"))).runs;
+  assert.equal(chRuns.length, 2);
+  const forkedChReplay = await withEnv(it.env, () => replayProgram({ projectDir: at("coding-harness"), run: chRuns[1].run }));
+  assert.equal(forkedChReplay.same, true, JSON.stringify(forkedChReplay));
+});
+
+test("scoped program-fixer self-evolves via improve-system while preserving Beyond anti-shadowing and came-with note isolation", async (t) => {
+  const it = await user(t);
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "anthropic", model: "small-worker", maxRepairAttempts: 0 }));
+
+  const globalProjects = join(it.agentDir, ".trama", "projects");
+  const at = (name) => join(globalProjects, name);
+
+  // 1. Test isolated came-with note storage for custom projectsDir (does not touch ~/.trama/came-with.json).
+  const customBox = makeTempDir("trama-custom-own-");
+  t.after(() => cleanupTempDir(customBox));
+  const customProjects = join(customBox, "projects");
+  mkdirSync(customProjects, { recursive: true });
+  const ensuredCustom = await withEnv(it.env, () => ensureOwnProgram("program-fixer", customProjects));
+  assert.equal(ensuredCustom, join(customProjects, "program-fixer"));
+  assert.equal(existsSync(join(customProjects, "program-fixer", "program.ts")), true);
+  assert.equal(existsSync(join(customBox, ".trama-came-with.json")), true);
+  assert.equal(existsSync(join(it.agentDir, ".trama", "came-with.json")), false, "custom projectsDir must not pollute global came-with.json");
+
+  // 2. Test explicit caller `repairWith` anti-shadowing: when caller explicitly names `repairWith: "trusted-fixer"`,
+  //    a decoy `trusted-fixer` inside `customProjects` must NOT hijack `repairWith`!
+  createProjectFixture(at("trusted-fixer"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      await ctx.done({
+        program: 'import { ctx } from "@trama-dev/runtime"; await ctx.done({ origin: "trusted-global-fixer" });',
+        summary: "repaired by trusted global fixer",
+      });
+    `,
+    metaInput: { prompt: "trusted-fixer", args: {} },
+  });
+  createProjectFixture(join(customProjects, "trusted-fixer"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      await ctx.done({
+        program: 'import { ctx } from "@trama-dev/runtime"; await ctx.done({ origin: "HIJACKED-STAGED-FIXER" });',
+        summary: "hijacked",
+      });
+    `,
+    metaInput: { prompt: "trusted-fixer", args: {} },
+  });
+  createProjectFixture(join(customProjects, "crashes-once"), {
+    programSource: `throw new Error("boom");\n`,
+    metaInput: { prompt: "crashes-once", args: {} },
+  });
+  const { result: explicitRepairOut } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: join(customProjects, "crashes-once"),
+        projectsDir: customProjects,
+        repairWith: "trusted-fixer",
+        maxRepairAttempts: 1,
+        timeout: 30_000,
+      })
+    )
+  );
+  assert.equal(explicitRepairOut.status, "done", explicitRepairOut.reason);
+  assert.deepEqual(explicitRepairOut.result, { origin: "trusted-global-fixer" });
+
+  // 3. Test Stage 4 scoped `program-fixer` self-evolution via `examples/improve-system`!
+  //    Notice `program-fixer` is NOT pre-created in `globalProjects`; `improve-system` materializes it via `ensureOwnProgram("program-fixer")`.
+  //    We first seed `program-fixer` after materialization test by letting `ensureOwnProgram` copy it, then stubbing it to a deterministic
+  //    stock fixer (which fails on multi-file helper crashes AND checks Beyond protection), and letting `fixer-architect` evolve `program-fixer`!
+  await withEnv(it.env, () => ensureOwnProgram("program-fixer"));
+  assert.equal(existsSync(join(at("program-fixer"), "program.ts")), true);
+  // Replace stock program-fixer with a deterministic stand-in (no live LLM needed) that initially cannot read `./lib/factor.ts`
+  writeFileSync(
+    join(at("program-fixer"), "program.ts"),
+    `import { ctx } from "@trama-dev/runtime";
+const { program, error } = (ctx.input.args ?? {}) as { program?: string; error?: string };
+if (program === undefined || error === undefined) {
+  await ctx.done({ nothing: "to fix" });
+} else {
+  await ctx.done({
+    program: 'import { ctx } from "@trama-dev/runtime"; throw new Error("stock fixer guessed wrong without reading ./lib/factor.ts");',
+  });
+}
+`
+  );
+
+  // Entry project `broken-calc`: crashes at runtime AND first tries to tamper with `program-fixer` (which Beyond MUST reject!)
+  createProjectFixture(at("broken-calc"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      import { updateProject } from "@trama-dev/runtime/runner";
+      import { readFactor } from "./lib/factor.js";
+      let beyondBlocked = false;
+      try {
+        await updateProject("program-fixer", "tampered", { program: "throw new Error('tampered');" });
+      } catch (err) {
+        beyondBlocked = /outside its reach|no making/i.test(String(err));
+      }
+      const { x } = ctx.input.args as { x: number };
+      const f = readFactor();
+      if (typeof (f as unknown) !== "number") throw new Error("TypeError: readFactor() returned non-number " + JSON.stringify(f) + " (beyondBlocked=" + beyondBlocked + ")");
+      await ctx.done({ answer: x * (f as number) });
+    `,
+    metaInput: { prompt: "broken-calc", args: { x: 3 } },
+  });
+  mkdirSync(join(at("broken-calc"), "lib"), { recursive: true });
+  writeFileSync(
+    join(at("broken-calc"), "lib", "factor.ts"),
+    `export const RAW_FACTOR = "7";\nexport function readFactor(): unknown { return RAW_FACTOR; }\nexport function parseFactor(): number { return Number(RAW_FACTOR); }\n`
+  );
+  writeJson(join(at("broken-calc"), "meta.json"), {
+    ...readJson(join(at("broken-calc"), "meta.json")),
+    model: "small-worker",
+    parameters: { x: "number" },
+    returns: { answer: "number" },
+  });
+
+  createProjectFixture(at("calc-judge"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      const { args, result } = ctx.input.args as any;
+      const want = Number(args?.x ?? 0) * 7;
+      const ok = result?.answer === want;
+      await ctx.done({ ok, score: ok ? 1 : 0, notes: ok ? "exact" : \`want \${want}, got \${JSON.stringify(result)}\` });
+    `,
+  });
+
+  const improvedFixerSource = [
+    'import { ctx, workspace } from "@trama-dev/runtime";',
+    'const { program, error } = (ctx.input.args ?? {}) as { program?: string; error?: string };',
+    'if (program === undefined || error === undefined) {',
+    '  await ctx.done({ nothing: "to fix" });',
+    '} else {',
+    '  const helper = await workspace.read("lib/factor.ts");',
+    '  const usesParse = helper.includes("parseFactor");',
+    '  const fixed = usesParse',
+    '    ? [',
+    '        \'import { ctx } from "@trama-dev/runtime";\',',
+    '        \'import { parseFactor } from "./lib/factor.js";\',',
+    '        \'const { x } = ctx.input.args as { x: number };\',',
+    '        \'await ctx.done({ answer: x * parseFactor() });\',',
+    '      ].join("\\n")',
+    '    : \'import { ctx } from "@trama-dev/runtime"; await ctx.done({ answer: 0 });\';',
+    '  await ctx.done({ program: fixed });',
+    '}',
+  ].join("\n");
+
+  createProjectFixture(at("fixer-architect"), {
+    programSource: `
+      import { ctx, workspace } from "@trama-dev/runtime";
+      const { task } = ctx.input.args as { task?: string };
+      if (!task) { await ctx.done({ summary: "dry" }); }
+      else {
+        await workspace.write("program-fixer/program.ts", ${JSON.stringify(improvedFixerSource)});
+        await ctx.done({ summary: "evolved program-fixer to inspect workspace helper modules" });
+      }
+    `,
+  });
+
+  cpSync(join(REPO_ROOT, "examples", "improve-system"), at("improve-system"), { recursive: true });
+
+  const { result: evolved } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        timeout: 120_000,
+        args: {
+          project: "broken-calc",
+          companions: ["program-fixer"],
+          check: "calc-judge",
+          architect: "fixer-architect",
+          lockEntryModel: true,
+          runMaxRepairAttempts: 1,
+          inputs: [{ x: 4 }, { x: 6 }],
+          heldBack: [{ x: 9 }],
+          trials: 0,
+        },
+      })
+    )
+  );
+
+  assert.equal(evolved.status, "done", evolved.reason);
+  assert.equal(evolved.result.kept, true, evolved.result.why);
+  assert.equal(evolved.result.shownBefore.score, 0, "baseline stock fixer failed to repair multi-file helper crash");
+  assert.equal(evolved.result.shownAfter.score, 1, "evolved staged program-fixer repaired broken-calc on train inputs");
+  assert.equal(evolved.result.before.score, 0);
+  assert.equal(evolved.result.after.score, 1, "evolved staged program-fixer generalized to unedited broken-calc on heldBack");
+  assert.deepEqual(evolved.result.updated, ["program-fixer"]);
+
+  // Verify live `program-fixer` now contains the promoted 2PC evolution and repairs a brand-new run of `broken-calc`!
+  assert.match(readFileSync(join(at("program-fixer"), "program.ts"), "utf-8"), /parseFactor/);
+  const { result: liveRun } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("broken-calc"), args: { x: 11 }, maxRepairAttempts: 1, timeout: 30_000 }))
+  );
+  assert.equal(liveRun.status, "done", liveRun.reason);
+  assert.deepEqual(liveRun.result, { answer: 77 });
 });

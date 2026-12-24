@@ -2,7 +2,7 @@ import { readFileSync, statSync, rmSync } from "fs";
 import { join, dirname, relative, resolve } from "path";
 import { createHash } from "crypto";
 import type { OutsideAgent } from "./types.js";
-import type { Beyond, Check, Line, MakeRequest, RunOptions, ProgramResult, ReplayAllResult, ReplayOptions, ReplayResult, ProjectCopied, RolledBack, VersionMade } from "./runner-types.js";
+import type { Beyond, Check, ForkOptions, Line, MakeRequest, RunOptions, ProgramResult, ReplayAllResult, ReplayOptions, ReplayResult, ProjectCopied, RolledBack, VersionMade } from "./runner-types.js";
 import { readProjectMeta, type ProjectMeta } from "./meta.js";
 import { fitted, withHeld, type Held } from "./contract.js";
 import { createReplay, readRecording, runsToReplay, saysTheSame, type Recording } from "./replay.js";
@@ -16,8 +16,8 @@ import { stageFile } from "./replace-file.js";
 import { checkedEnv, createAllowance } from "./child-process.js";
 import { openJournal, type Journal } from "./journal.js";
 import { messageOf } from "./errors.js";
-import { canonicalJson } from "./serializable.js";
-import { checkedProjectsDir, checkedRepairAttempts, checkedTimeout, currentProjectsDir, loadProjectConfig, requireProject, saveState, withProjectsDir } from "./project.js";
+import { canonicalJson, isJsonObject } from "./serializable.js";
+import { checkedProjectsDir, checkedRepairAttempts, checkedTimeout, currentProjectsDir, hasProjectMeta, loadProjectConfig, requireProject, saveState, withProjectsDir } from "./project.js";
 import { ownProgram, OWN_FIXER, resolveRoleProject } from "./own-programs.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import { contractForVersion, copyToHistory, noteRun, programHashOf, recordAsFound, textOfVersion, versionWith } from "./history.js";
@@ -261,7 +261,8 @@ async function tryFix(options: ExecuteOptions, staged: Staged, fixed: string, at
   const { root: copyRoot, name: itsName, allowed, parts: was } = staged.fix;
   const programIs = () => programParts(stagedProject);
   // If the copy cannot be run at all, or is left unusable, this fix did not work either.
-  const trial = await runProgramOnce({ ...options, projectDir: stagedProject, attempt }).catch((err): RunOnceResult => ({
+  // A repair attempt runs the fixed program fresh (not replaying attempt 0's already-consumed prefix).
+  const trial = await runProgramOnce({ ...options, projectDir: stagedProject, attempt, replaying: undefined, initialState: undefined }).catch((err): RunOnceResult => ({
     outcome: null,
     failure: `The repaired program could not be run: ${messageOf(err)}`,
   }));
@@ -1161,10 +1162,53 @@ async function runExecution(options: RunOptions, askedFor?: AskedFor, making?: M
   }
 }
 
+function checkedFork(fork: ForkOptions): ForkOptions {
+  if (!isJsonObject(fork)) throw new Error("forkFrom must be an object.");
+  const allowed = new Set(["run", "projectDir", "calls", "modelCalls", "loose", "liveOnMismatch", "reapplyWrites"]);
+  for (const k of Object.keys(fork)) {
+    if (!allowed.has(k)) throw new Error(`forkFrom has unknown field ${JSON.stringify(k)}.`);
+  }
+  if (fork.run !== undefined && (typeof fork.run !== "string" || fork.run.trim() === "")) {
+    throw new Error("forkFrom.run must be a non-empty run ID string.");
+  }
+  if (fork.projectDir !== undefined && (typeof fork.projectDir !== "string" || fork.projectDir.trim() === "")) {
+    throw new Error("forkFrom.projectDir must be a non-empty directory path.");
+  }
+  for (const numKey of ["calls", "modelCalls"] as const) {
+    const v = fork[numKey];
+    if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) {
+      throw new Error(`forkFrom.${numKey} must be a non-negative integer.`);
+    }
+  }
+  for (const boolKey of ["loose", "liveOnMismatch", "reapplyWrites"] as const) {
+    const v = fork[boolKey];
+    if (v !== undefined && typeof v !== "boolean") {
+      throw new Error(`forkFrom.${boolKey} must be a boolean.`);
+    }
+  }
+  return {
+    ...(typeof fork.run === "string" && { run: fork.run.trim() }),
+    ...(typeof fork.projectDir === "string" && { projectDir: resolve(fork.projectDir) }),
+    ...(typeof fork.calls === "number" && { calls: fork.calls }),
+    ...(typeof fork.modelCalls === "number" && { modelCalls: fork.modelCalls }),
+    ...(typeof fork.loose === "boolean" && { loose: fork.loose }),
+    ...(typeof fork.liveOnMismatch === "boolean" && { liveOnMismatch: fork.liveOnMismatch }),
+    ...(typeof fork.reapplyWrites === "boolean" && { reapplyWrites: fork.reapplyWrites }),
+  };
+}
+
 async function runProject(options: RunOptions, depth: number, askedFor?: AskedFor, making?: Making, askerCannot?: string): Promise<Execution> {
   const { projectDir } = options;
   const targetProjectsDir = options.projectsDir !== undefined ? checkedProjectsDir(options.projectsDir) : currentProjectsDir();
   requireProject(projectDir);
+  const forkSpec = options.forkFrom !== undefined ? checkedFork(options.forkFrom) : undefined;
+  let forkRecording: Recording | undefined;
+  let forkSourceProjectDir: string | undefined;
+  if (forkSpec !== undefined) {
+    forkSourceProjectDir = forkSpec.projectDir ?? projectDir;
+    requireProject(forkSourceProjectDir);
+    forkRecording = readRecording(forkSourceProjectDir, forkSpec.run);
+  }
   // Nor is it fixed where the project is out of the asking run's reach: what checks that run, or fixes it (see `Beyond`).
   const itDoes = askedFor?.beyond?.get(identityOf(realRootOf(projectDir)) ?? "");
   const withheld = askerCannot ?? (itDoes && (itDoes === "validates"
@@ -1187,13 +1231,17 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   // fixer, a project among the user's (put there where it is not: see `ownProgram`). Found now, and not when the
   // program has failed — a run that could not have been fixed as it was to be is not begun, and what fixes a run is
   // known before the run can do anything. (Where no fix is to be asked for, nobody is looked for.)
-  // Caller-supplied repairWith and checkWith resolve in the caller's project namespace before switching to
-  // targetProjectsDir so a staged candidate namespace can never shadow its external judge or auto-install program-fixer.
+  // Caller-supplied `options.repairWith` and `options.checkWith` resolve in the caller's project namespace first so a
+  // staged candidate namespace can never shadow an external caller-supplied judge/fixer; when `options.repairWith` is
+  // omitted and a scoped `targetProjectsDir` already contains its own `program-fixer` (or configured `repairWith`),
+  // resolve that scoped fixer so built-in role programs can be evolved and evaluated inside scoped namespaces.
+  const sayFixer = (line: string) => console.log(tagged(options.label, line));
   const repairWith = maxRepairAttempts <= 0 ? undefined
-    : resolveRoleProject("repairWith", options.repairWith ?? config.repairWith, {
-        own: OWN_FIXER,
-        say: (line) => console.log(tagged(options.label, line)),
-      });
+    : options.repairWith !== undefined
+      ? resolveRoleProject("repairWith", options.repairWith, { own: OWN_FIXER, say: sayFixer })
+      : targetProjectsDir !== undefined && hasProjectMeta(join(targetProjectsDir, config.repairWith ?? OWN_FIXER))
+        ? withProjectsDir(targetProjectsDir, () => resolveRoleProject("repairWith", config.repairWith, { own: OWN_FIXER, say: sayFixer }))
+        : resolveRoleProject("repairWith", config.repairWith, { own: OWN_FIXER, say: sayFixer });
   // Who checks the run, where it is checked: found now as well — a run that could not be checked as it was to be is not begun.
   // (A check is not checked in its turn, nor is a validation.)
   const checkWith = askedFor?.purpose === "check" || askedFor?.purpose === "validate" ? undefined
@@ -1228,7 +1276,12 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   const runMeta = says ? withHeld(meta, says) : meta;
   // Freeze both views before handing control to the program. History identifies
   // raw requests, while the judge sees coercions and also undeclared arguments.
-  const args = options.args === undefined ? undefined : structuredClone(options.args);
+  const effectiveArgs = forkRecording !== undefined
+    ? (forkRecording.args !== undefined || options.args !== undefined
+        ? { ...(forkRecording.args ?? {}), ...(options.args ?? {}) }
+        : undefined)
+    : options.args;
+  const args = effectiveArgs === undefined ? undefined : structuredClone(effectiveArgs);
   const { leftOut, takes, asked } = fitted(projectDir, args, runMeta);
   const input = inputMark({ ...meta.input.args, ...args });
   // Its own budget — the project's standing cap (if any) combined with what the run was given (or the config's,
@@ -1277,10 +1330,33 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     ...(options.making === false && { making: false }),
     budget,
     ...(reserve !== undefined && { reserve }),
+    ...(forkRecording !== undefined && forkSpec !== undefined && {
+      forkedFrom: {
+        run: forkRecording.run,
+        attempt: forkRecording.attempt,
+        ...(forkSpec.calls !== undefined && { calls: forkSpec.calls }),
+        ...(forkSpec.modelCalls !== undefined && { modelCalls: forkSpec.modelCalls }),
+      },
+    }),
     // (The names: what the variables hold is not for a journal.)
     env: env && Object.keys(env),
     args, // last: it is the one field of unknown size
   });
+  const forkReplay = forkRecording !== undefined && forkSpec !== undefined && forkSourceProjectDir !== undefined
+    ? createReplay(forkRecording, {
+        loose: forkSpec.loose,
+        place: { from: dirname(projectAt(projectDir)), to: dirname(projectAt(forkSourceProjectDir)) },
+        ...(options.workspaceDir !== undefined && forkRecording.workspace !== undefined && {
+          workspacePlace: { from: resolve(options.workspaceDir), to: resolve(forkRecording.workspace) },
+        }),
+        untilCall: forkSpec.calls,
+        untilModelCall: forkSpec.modelCalls,
+        liveAfter: true,
+        liveOnMismatch: forkSpec.liveOnMismatch,
+        reapplyWrites: forkSpec.reapplyWrites !== false,
+        onLive: (info) => journal.note("fork-live", { fromRun: forkRecording!.run, ...info }),
+      })
+    : undefined;
   askedFor?.started(journal.run, journal.path);
   if (leftOut.length > 0) {
     // On the run's record, whoever asked for it — and aloud where nobody's program did: there is someone there who
@@ -1316,6 +1392,8 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       repairWith,
       signal: options.signal,
       journal,
+      ...(forkRecording !== undefined && { initialState: forkRecording.state }),
+      ...(forkReplay !== undefined && { replaying: forkReplay }),
     })).finally(() => beside?.remove());
     // A run that is done is checked, where it is to be: once its program has ended and what it did is the
     // project's — a fix that worked among it — and before the run's own end is written down. What the check

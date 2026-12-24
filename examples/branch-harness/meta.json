@@ -1,0 +1,30 @@
+{
+  "description": "Prefix-replayed parallel trajectory forking harness: runs a primary worker trunk trajectory, forks divergent hypothesis branches at $0 prefix cost via Runtime Stage 3 forkFrom, verifies all branches with $0 test & non-conflicting patch union arbitration, and commits the winning workspace.",
+  "parameters": {
+    "task?": "string: task prompt passed to the underlying coding worker",
+    "worker?": "string: worker project name to run and fork (default: coding-harness)",
+    "workerArgs?": "object: base arguments passed to the worker project",
+    "model?": "string: optional provider/model override",
+    "turns?": "number: max turns per worker trajectory",
+    "branches?": "number: total parallel trajectories including the trunk (1..4, default: 2)",
+    "forkAfterModelCalls?": "number: number of initial model turns replayed from the trunk journal at $0 before diverging live (default: 1)",
+    "trunkCalls?": "number: optional model-call budget for the trunk branch",
+    "branchCalls?": "number: optional live model-call budget for each forked branch",
+    "testCommand?": "string: optional verification command overriding npm test",
+    "directives?": ["string"],
+    "protectedPaths?": ["string"],
+    "dryRun?": "boolean: validate worker resolution without running models"
+  },
+  "returns": {
+    "winner": "string: winning branch identifier (or merged union)",
+    "branchesRun": "number: number of distinct trajectories executed",
+    "replayedModelCalls": "number: total model turns answered from journal prefix replay at $0",
+    "merged": "boolean: whether a non-conflicting cross-branch patch union won verification",
+    "filesChanged": ["string"]
+  },
+  "input": {
+    "prompt": "Say what is to be done: trama run <this project> --workspace <dir> --arg task=\"…\"",
+    "args": {}
+  },
+  "createdAt": "2026-12-24T00:00:00.000Z"
+}

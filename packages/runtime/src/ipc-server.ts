@@ -12,7 +12,7 @@ import type { ToolsWithCleanup } from "./tools.js";
 import type { Said } from "./outside-agent.js";
 import type { RunnerAgent } from "./agent.js";
 import type { RunContext } from "./context.js";
-import type { MakeRequest, ProgramResult, ProjectCopied, ProjectHistory, ReplayAllResult, ReplayRequest, ReplayResult, RolledBack, RunRequest, VersionMade } from "./runner-types.js";
+import type { ForkOptions, MakeRequest, ProgramResult, ProjectCopied, ProjectHistory, ReplayAllResult, ReplayRequest, ReplayResult, RolledBack, RunRequest, VersionMade } from "./runner-types.js";
 import type { ProjectDescription } from "./contract.js";
 import type { RunDigest } from "./journal-view.js";
 import { OFF_THE_RECORD, recordable, type Journal, type RecordedCall } from "./journal.js";
@@ -162,6 +162,43 @@ const budgetOf = (budget: Record<string, unknown> | undefined, what = "budget"):
 /** A run-level model override ("provider/model"), checked before the run is started. */
 const runModelOf = (model: string | undefined): string | undefined =>
   model === undefined ? undefined : asGiven(() => { checkedRunModel(model); return model.trim(); }, ofAField);
+
+function forkFromOf(fork: Record<string, unknown> | undefined): ForkOptions | undefined {
+  if (fork === undefined) return undefined;
+  return asGiven(() => {
+    const allowed = new Set(["run", "projectDir", "calls", "modelCalls", "loose", "liveOnMismatch", "reapplyWrites"]);
+    for (const k of Object.keys(fork)) {
+      if (!allowed.has(k)) throw new Error(`forkFrom has unknown field ${JSON.stringify(k)}`);
+    }
+    if (fork.run !== undefined && (typeof fork.run !== "string" || fork.run.trim() === "")) {
+      throw new Error("forkFrom.run must be a non-empty run ID string");
+    }
+    if (fork.projectDir !== undefined && (typeof fork.projectDir !== "string" || fork.projectDir.trim() === "")) {
+      throw new Error("forkFrom.projectDir must be a non-empty directory path");
+    }
+    for (const numKey of ["calls", "modelCalls"] as const) {
+      const v = fork[numKey];
+      if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v < 0)) {
+        throw new Error(`forkFrom.${numKey} must be a non-negative integer`);
+      }
+    }
+    for (const boolKey of ["loose", "liveOnMismatch", "reapplyWrites"] as const) {
+      const v = fork[boolKey];
+      if (v !== undefined && typeof v !== "boolean") {
+        throw new Error(`forkFrom.${boolKey} must be a boolean`);
+      }
+    }
+    return {
+      ...(fork.run !== undefined && { run: (fork.run as string).trim() }),
+      ...(fork.projectDir !== undefined && { projectDir: fork.projectDir as string }),
+      ...(fork.calls !== undefined && { calls: fork.calls as number }),
+      ...(fork.modelCalls !== undefined && { modelCalls: fork.modelCalls as number }),
+      ...(fork.loose !== undefined && { loose: fork.loose as boolean }),
+      ...(fork.liveOnMismatch !== undefined && { liveOnMismatch: fork.liveOnMismatch as boolean }),
+      ...(fork.reapplyWrites !== undefined && { reapplyWrites: fork.reapplyWrites as boolean }),
+    };
+  }, ofAField);
+}
 
 /** A run's time and its count of attempts, where a call gives them: held to what each is before the run is looked for. */
 const timeoutOf = (timeout: number | undefined): number | undefined => (timeout === undefined ? undefined : asGiven(() => checkedTimeout(timeout)));
@@ -417,15 +454,16 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     // lasts as long as the run does, repairs included.
     "/run/program": route(
       {
-        projectDir: "string", projectsDir: "optional string", args: "optional object", version: "optional number",
+        projectDir: "string", projectsDir: "optional string", forkFrom: "optional object", args: "optional object", version: "optional number",
         timeout: "optional number", maxRepairAttempts: "optional number", model: "optional string",
         id: "optional string", label: "optional string", workspaceDir: "optional string", workspaceMark: "optional string", env: "optional object",
         budget: "optional object", reserve: "optional object", repairWith: "optional string", checkWith: "optional string", making: "optional boolean",
       },
-      async ({ id, projectsDir, env, budget, reserve, model, timeout, maxRepairAttempts, ...asked }, connectionClosed, { seq }) => {
+      async ({ id, projectsDir, forkFrom, env, budget, reserve, model, timeout, maxRepairAttempts, ...asked }, connectionClosed, { seq }) => {
         const request: RunRequest = {
           ...asked,
           ...(projectsDir !== undefined && { projectsDir: asGiven(() => checkedProjectsDir(projectsDir), ofAField) }),
+          ...(forkFrom !== undefined && { forkFrom: forkFromOf(forkFrom) }),
           ...(model !== undefined && { model: runModelOf(model) }),
           timeout: timeoutOf(timeout),
           maxRepairAttempts: attemptsOf(maxRepairAttempts),
@@ -615,23 +653,28 @@ export function createIPCServer(backends: IpcBackends): Server {
         call = route.offTheRecord ? OFF_THE_RECORD : byKey ? backends.journal.asked(req.url!, asRecorded(body)) : backends.journal.call(req.url!, asRecorded(body));
         let result: unknown;
         const replay = backends.replaying;
+        const replayActive = replay !== undefined && replay.active();
         // (A replay answers the program's calls from a record. What the run's key asks is none of them — it came of
         // a command, which a replay does not run — so there is nothing to answer it from, and nothing is carried out.)
-        if (replay && byKey && !besideTheRecord(req.url!)) {
+        if (replayActive && byKey && !besideTheRecord(req.url!)) {
           throw new Error("This run is a replay: nothing is carried out in it, and what is asked by the run's key is no call of the program's that a record could answer.");
         }
-        if (replay && !route.offTheRecord && !besideTheRecord(req.url!)) {
-          // A replay: the call is answered as the record has it answered, and is not carried out. (Matched as it
-          // would be written down: that is what the record has of it.)
-          const recorded = replay.take(req.url!, recordable(req.url!, asRecorded(body)));
-          await route.again?.(body, connectionClosed, call, recorded, replay);
-          replay.answered(recorded);
+        const recorded = replayActive && !route.offTheRecord && !besideTheRecord(req.url!)
+          ? replay!.tryTake(req.url!, recordable(req.url!, asRecorded(body)))
+          : undefined;
+        if (recorded !== undefined) {
+          // A replay (or the prefix of a forked run): answered from the record, and not carried out against the model.
+          await route.again?.(body, connectionClosed, call, recorded, replay!);
+          replay!.answered(recorded);
           if (!recorded.answer!.ok) {
-            // (In the words it was refused or failed in: they are all the program was given.)
-            if (answerable()) call.end({ ok: false, error: recorded.answer!.error });
-            return reply(500, recorded.answer!.error);
+            const errText = replay!.translateOut(recorded.answer!.error);
+            if (answerable()) call.end({ ok: false, error: errText });
+            return reply(500, errText);
           }
-          result = recorded.answer!.result ?? null;
+          result = replay!.translateOut(recorded.answer!.result ?? null);
+          if (replay!.reapplyWrites && (req.url === "/workspace/write" || req.url === "/tools/write")) {
+            await route.handle(body, connectionClosed, OFF_THE_RECORD);
+          }
         } else {
           result = (await route.handle(body, connectionClosed, call)) ?? null;
         }

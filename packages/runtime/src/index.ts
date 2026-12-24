@@ -27,10 +27,11 @@ export { checkedBudget, tighterBudget } from "./budget.js";
 export { notInARun, withinARun } from "./bridge-client.js";
 export type { HistoryRun, HistoryVersion, ProjectCopied, ProjectHistory, RolledBack, VersionMade } from "./runner-types.js";
 export type { ProjectDescription } from "./contract.js";
-export type { Budget, Check, ProgramResult, RunOptions, ReplayOptions, ReplayResult, ReplayAllResult } from "./runner-types.js";
+export type { Budget, Check, ForkOptions, ProgramResult, RunOptions, ReplayOptions, ReplayResult, ReplayAllResult } from "./runner-types.js";
+export { OWN_FIXER, OWN_WRITER, ensureOwnProgram } from "./own-programs.js";
 export { failureOf, saidOfCheck } from "./runner.js";
 export { formatRunDigest, requestsWhole, summarizeJournalRecords } from "./journal-view.js";
-export type { ChildRunDigest, RunDigest, RunOutcomeKind } from "./journal-view.js";
+export type { ChildRunDigest, ForkDigest, RunDigest, RunOutcomeKind } from "./journal-view.js";
 export type { Workspace, ObserveResult } from "./types.js";
 
 // --- Running a project, making one, and reaching a workspace ---
@@ -82,6 +83,12 @@ export async function runProgram(options: RunOptions): Promise<ProgramResult> {
       ...request,
       projectDir: resolve(request.projectDir),
       ...(request.projectsDir !== undefined && { projectsDir: resolve(request.projectsDir) }),
+      ...(request.forkFrom !== undefined && {
+        forkFrom: {
+          ...request.forkFrom,
+          ...(request.forkFrom.projectDir !== undefined && { projectDir: resolve(request.forkFrom.projectDir) }),
+        },
+      }),
       workspaceDir: request.workspaceDir && resolve(request.workspaceDir),
       repairWith: resolvedNamed(request.repairWith),
       checkWith: resolvedNamed(request.checkWith),

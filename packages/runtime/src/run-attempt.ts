@@ -90,10 +90,11 @@ export interface RunOnceOptions {
   journal: Journal;
   /** Which attempt of the run this is: 0 for the program as it was, 1 and up for fixes. */
   attempt?: number;
+  /** Optional explicit initial state (used when forking from a recorded run's starting state without overwriting state.json first). */
+  initialState?: Record<string, unknown>;
   /**
-   * The run is a replay: the program's calls to the world are answered from
-   * a record and none is carried out, and the program is stopped where it
-   * leaves the record (see replay.ts). It then has no outcome.
+   * The run is a replay (or begins with a replayed prefix when `replaying.liveAfter` is true):
+   * the program's calls to the world are answered from a record while `replaying.active()` holds.
    */
   replaying?: Replay;
 }
@@ -237,7 +238,7 @@ export async function runAttempt(
 
   // The state the program starts from. From here on it is the program's: the
   // runner sees it again only as the program hands it over to be persisted.
-  const state = loadState(projectDir);
+  const state = options.initialState !== undefined ? structuredClone(options.initialState) : loadState(projectDir);
   const ctx = createContext(projectDir, state, {
     argsOverride,
     meta: options.meta,
@@ -300,9 +301,10 @@ export async function runAttempt(
     if (!workspace) workspaces.set(dir, workspace = createWorkspace(dir, runEnded.signal, () => tools));
     return workspace;
   };
+  const isDryReplay = Boolean(options.replaying && !options.replaying.liveAfter);
   // The workspace this run was given, if any.
-  // (In a replay it is not come to: nothing of a workspace is carried out, and none is made where there was none.)
-  const runWorkspace = workspaceDir && !options.replaying ? workspaceAt(workspaceDir) : null;
+  // (In a pure dry-run replay it is not come to: nothing of a workspace is carried out, and none is made where there was none.)
+  const runWorkspace = workspaceDir && !isDryReplay ? workspaceAt(workspaceDir) : null;
   // Where the file is that tells what the run starts of this runner, and holds the run's other key: there once the bridge listens.
   let runnerFile: string | undefined;
   const tools = createTools(projectDir, runEnded.signal, options.env, options.agents, () => runnerFile);
@@ -410,7 +412,7 @@ export async function runAttempt(
       const port = await listen(server);
       const initFile = writeInitFile(initDir, {
         token,
-        ...(options.replaying && { replaying: true }),
+        ...(isDryReplay && { replaying: true }),
         input: ctx.input,
         state,
         hasWorkspace: Boolean(workspaceDir),
@@ -426,7 +428,7 @@ export async function runAttempt(
         key,
         dir: tramaDir(),
         ...(options.projectsDir !== undefined && { projects: options.projectsDir }),
-        ...(options.replaying && { replaying: true }),
+        ...(isDryReplay && { replaying: true }),
       }, "runner.json");
 
       const program = spawn(process.execPath, ["--import", TSX_LOADER, guardPath(projectDir, options.entry ?? "program.ts")], {

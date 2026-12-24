@@ -8,7 +8,7 @@ import { cpSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rm
 import { createHash, randomBytes } from "crypto";
 import { dirname, join } from "path";
 import {
-  hasProjectMeta, projectsDir, roleProjectNamed, runtimeVersion, tramaDir, writeJsonAtomic,
+  hasProjectMeta, projectsDir, roleProjectNamed, runtimeVersion, tramaDir, withProjectsDir, writeJsonAtomic,
   RUNTIME_PACKAGE_DIR, type RoleName,
 } from "./project.js";
 import { bringUpProgram, whyMetaNotReplaceable, whyNotReplaceable } from "./staging.js";
@@ -139,8 +139,23 @@ export const filesItCameAs = (name: string, came: Came): string[] | undefined =>
 /** What is noted of one that is among the user's projects: as what it came there, where the runtime put it; and what the runtime had for it when it was last looked at. */
 type Note = { came?: Came; seen?: Came };
 
-/** Where that is noted: beside the user's projects, and in none of them — it is the runtime's account, and the projects are the user's. */
-const notesPath = (): string => join(tramaDir(), "came-with.json");
+/** Ensure one of the runtime's bundled role programs (`program-writer` or `program-fixer`) is materialized in the active or given `projectsDir`. */
+export function ensureOwnProgram(
+  name: typeof OWN_WRITER | typeof OWN_FIXER,
+  projectsDirOrSay?: string | ((line: string) => void),
+  say: (line: string) => void = () => {},
+): string {
+  const customDir = typeof projectsDirOrSay === "string" ? projectsDirOrSay : undefined;
+  const logger = typeof projectsDirOrSay === "function" ? projectsDirOrSay : say;
+  return withProjectsDir(customDir, () => ownProgram(name, logger));
+}
+
+/** Where that is noted: beside the user's projects, and in none of them — it is the runtime's account, and the projects are the user's. Scoped project namespaces keep their note locally so they never pollute global `~/.trama/came-with.json`. */
+const notesPath = (): string => {
+  const active = projectsDir();
+  const globalProjects = join(tramaDir(), "projects");
+  return active === globalProjects ? join(tramaDir(), "came-with.json") : join(dirname(active), ".trama-came-with.json");
+};
 function notes(): Record<string, Note> {
   try {
     const parsed: unknown = JSON.parse(readFileSync(notesPath(), "utf-8"));
