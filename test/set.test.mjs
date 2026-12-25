@@ -62,7 +62,7 @@ test("a run sets what stands for a project by its runner — its program by setF
   const ran = await it.run("sets", { args: { sets: [["other", "args.who", "Ada"], ["other", "model", "another"], ["other", "validateWith", "gate"], ["other", "nope", "1"], ["other", "validateWith", "nobody"]] } });
   assert.equal(ran.status, "done", ran.reason);
   assert.deepEqual(ran.result.went.slice(0, 3), ["SET", "SET", "SET"]);
-  assert.match(ran.result.went[3], /"nope" names nothing of a project's that is set here: checkWith, validateWith, model, provider, and an argument of its own \(args\.<name>\)\./);
+  assert.match(ran.result.went[3], /"nope" names nothing of a project's that is set here: checkWith, validateWith, model, provider, budget \(budget\.<cap>\), and an argument of its own \(args\.<name>\)\./);
   assert.match(ran.result.went[4], /validateWith names no project: there is none at /);
   assert.deepEqual([it.meta("other").input.args, it.meta("other").model, it.meta("other").validateWith], [{ who: "Ada" }, "another", "gate"]);
   // On the run's record: each a call of its program's, by what was asked.
@@ -112,7 +112,7 @@ test("nothing of what judges a run is that run's to set: not of the project that
 
 test("a run does not say who checks, or who validates, the project it is a run of — nor that of a run it is part of: what else stands for its own project is its to set, as its program is its to change", async (t) => {
   const it = home(t);
-  const NOT_ITS = (name) => new RegExp(`Project "${name}" is the one this run is a run of, or a run it is part of: who checks its runs, and who validates its versions, is not that run's to say\\.`);
+  const NOT_ITS = (name) => new RegExp(`Project "${name}" is the one this run is a run of, or a run it is part of: who checks its runs, who validates its versions, and what its budget is, is not that run's to say\\.`);
   // Named, changed, or taken out: none of the three. An argument of its own: set, and the next run's.
   await it.quietly(() => setForProject("sets", "validateWith", "gate"));
   const own = await it.run("sets", { args: { sets: [["sets", "checkWith", "other"], ["sets", "validateWith", "other"], ["sets", "validateWith", null], ["sets", "args.note", "mine"]] } });

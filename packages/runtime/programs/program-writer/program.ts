@@ -134,7 +134,70 @@ async function buildProjectDigest(signalText: string, charBudget: number): Promi
   }
 }
 
-async function runZeroCallPreflight(candidateSource: string): Promise<string | undefined> {
+function synthesizeBoundaryProbes(
+  parameters: unknown,
+  seedArgs: Record<string, unknown> | undefined,
+): Array<{ label: string; args: Record<string, unknown> }> {
+  if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) return [];
+  const paramEntries = Object.entries(parameters as Record<string, unknown>);
+  if (paramEntries.length === 0) return [];
+  const base = seedArgs && typeof seedArgs === "object" && !Array.isArray(seedArgs) ? seedArgs : {};
+  const omittedAndEmpty: Record<string, unknown> = {};
+  const whitespaceOpt: Record<string, unknown> = {};
+  let hasOptional = false;
+  let hasArray = false;
+  let hasOptionalString = false;
+  let canSynthesizeAllRequired = true;
+
+  const fallbackForRequired = (spec: unknown, existing: unknown): unknown => {
+    if (Array.isArray(spec)) {
+      hasArray = true;
+      return [];
+    }
+    if (existing !== undefined) return existing;
+    if (typeof spec === "string") {
+      const kind = spec.split(":")[0].trim().toLowerCase();
+      if (kind === "string") return "probe";
+      if (kind === "number") return 1;
+      if (kind === "boolean") return false;
+      if (kind === "object" || kind === "json") return {};
+    }
+    if (spec && typeof spec === "object") return {};
+    canSynthesizeAllRequired = false;
+    return undefined;
+  };
+
+  for (const [rawKey, spec] of paramEntries) {
+    const isOpt = rawKey.endsWith("?");
+    const key = isOpt ? rawKey.slice(0, -1) : rawKey;
+    if (isOpt) {
+      hasOptional = true;
+      if (typeof spec === "string" && spec.split(":")[0].trim().toLowerCase() === "string") {
+        hasOptionalString = true;
+        whitespaceOpt[key] = "   ";
+      }
+    } else {
+      const val = fallbackForRequired(spec, base[key]);
+      omittedAndEmpty[key] = val;
+      whitespaceOpt[key] = val;
+    }
+  }
+  if (!canSynthesizeAllRequired) return [];
+  const probes: Array<{ label: string; args: Record<string, unknown> }> = [];
+  if (hasOptional || hasArray) {
+    probes.push({ label: "boundary(optional-omitted/empty-arrays)", args: omittedAndEmpty });
+  }
+  if (hasOptionalString) {
+    probes.push({ label: "boundary(whitespace-optional-strings)", args: whitespaceOpt });
+  }
+  return probes;
+}
+
+async function runZeroCallPreflight(
+  candidateSource: string,
+  parameters?: unknown,
+  seedArgs?: Record<string, unknown>,
+): Promise<string | undefined> {
   let tmpRoot = "";
   try {
     const wsPath = (await workspace.shell("pwd -P", { timeout: 5_000 })).stdout.trim();
@@ -153,23 +216,86 @@ async function runZeroCallPreflight(candidateSource: string): Promise<string | u
     );
     if (wrote.exitCode !== 0) return undefined;
     const runner = await import("@trama-dev/runtime/runner");
-    const res = await runner.runProgram({
-      projectDir: probeDir,
-      maxRepairAttempts: 0,
-      making: false,
-      budget: { calls: 0 },
-      timeout: 12_000,
-    });
-    if (res.status === "done") return undefined;
-    const reason = res.reason ?? `ended with status ${res.status}`;
-    if (/budget.*is spent|0 of 0 calls/i.test(reason)) return undefined;
-    return clip(reason.replaceAll(probeDir, "<project>"), 1_600);
+    const runProbe = async (label: string, probeArgs?: Record<string, unknown>): Promise<string | undefined> => {
+      const res = await runner.runProgram({
+        projectDir: probeDir,
+        maxRepairAttempts: 0,
+        making: false,
+        budget: { calls: 0 },
+        ...(probeArgs !== undefined && { args: probeArgs }),
+        timeout: 12_000,
+      });
+      if (res.status === "done") return undefined;
+      const reason = res.reason ?? `ended with status ${res.status}`;
+      if (/budget.*is spent|0 of 0 calls/i.test(reason)) return undefined;
+      return `[${label}] ${clip(reason.replaceAll(probeDir, "<project>"), 1_400)}`;
+    };
+
+    const seedErr = await runProbe("default-seed-input");
+    if (seedErr !== undefined) return seedErr;
+
+    // If the program persists/mutates `ctx.state` or calls `ctx.checkpoint`, run a second consecutive $0 pass on
+    // the same `probeDir` so corrupted/NaN persisted `state.json` or second-run schema drift is caught immediately.
+    if (/\bctx\.(?:state|checkpoint)\b/.test(candidateSource)) {
+      const stateErr = await runProbe("second-run-state-continuity");
+      if (stateErr !== undefined) return stateErr;
+    }
+
+    const boundaryProbes = synthesizeBoundaryProbes(parameters, seedArgs);
+    if (boundaryProbes.length > 0) {
+      // Clear default `input.args` inside the throwaway probe copy so omitted optional parameters are genuinely `undefined` in `ctx.input.args` rather than backfilled from `meta.json` seed defaults.
+      await tools.shell(
+        `node -e 'const fs=require("fs"),p=process.argv[1],m=JSON.parse(fs.readFileSync(p,"utf8"));if(m.input&&typeof m.input==="object")m.input.args={};fs.writeFileSync(p,JSON.stringify(m,null,2)+"\\n");' ${qShell(`${probeDir}/meta.json`)}`,
+        { timeout: 5_000 },
+      );
+      for (const bp of boundaryProbes) {
+        const bErr = await runProbe(bp.label, bp.args);
+        if (bErr !== undefined) return bErr;
+      }
+    }
+    return undefined;
   } catch {
     return undefined;
   } finally {
     if (tmpRoot.startsWith("/")) {
       await tools.shell(`rm -rf -- ${qShell(tmpRoot)}`).catch(() => {});
     }
+  }
+}
+
+function extractProposedContract(
+  rawText: string,
+  proposes: ReadonlyArray<"description" | "parameters" | "returns">,
+): { contract?: Record<string, unknown>; code: string; parseError?: string } {
+  if (proposes.length === 0) return { code: stripCodeFences(rawText) };
+  const cleaned = stripCodeFences(rawText);
+  const lineMatch = /^\s*\/\/\s*TRAMA_CONTRACT:\s*(\{[^\n]*\})\s*\n?([\s\S]*)$/.exec(cleaned);
+  const blockMatch = !lineMatch
+    ? /^\s*\/\*\s*TRAMA_CONTRACT:\s*([\s\S]*?)\*\/\s*\n?([\s\S]*)$/.exec(cleaned)
+    : null;
+  const jsonText = lineMatch ? lineMatch[1] : blockMatch ? blockMatch[1].trim() : undefined;
+  const restCode = lineMatch ? lineMatch[2] : blockMatch ? blockMatch[2] : cleaned;
+  if (!jsonText) {
+    return {
+      code: restCode,
+      parseError: `Missing leading \`// TRAMA_CONTRACT: {...}\` JSON line proposing ${proposes.map((f) => `"${f}"`).join(", ")}.`,
+    };
+  }
+  try {
+    const parsed = JSON.parse(jsonText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { code: restCode, parseError: "TRAMA_CONTRACT payload must be a JSON object." };
+    }
+    const picked: Record<string, unknown> = {};
+    for (const f of proposes) {
+      if ((parsed as Record<string, unknown>)[f] === undefined) {
+        return { code: restCode, parseError: `TRAMA_CONTRACT is missing required field "${f}".` };
+      }
+      picked[f] = (parsed as Record<string, unknown>)[f];
+    }
+    return { contract: picked, code: stripCodeFences(restCode) };
+  } catch (err) {
+    return { code: restCode, parseError: `Invalid JSON in TRAMA_CONTRACT: ${(err as Error).message}` };
   }
 }
 
@@ -197,6 +323,10 @@ if (prompt === undefined) {
   const fullExamples = (await tools.read("example-programs.txt")).trimEnd();
 
   const usage0 = await ctx.usage();
+  const hasExplicitBudget =
+    usage0.remaining.calls !== undefined ||
+    usage0.remaining.tokens !== undefined ||
+    usage0.remaining.cost !== undefined;
   const remTokens0 = usage0.remaining.tokens;
   const rawTypes = handed ?? (await import("@trama-dev/runtime/runner")).programApi();
   const tightTokenBudget = remTokens0 !== undefined && remTokens0 < 65_000 && rawTypes.length > 4_000;
@@ -205,12 +335,16 @@ if (prompt === undefined) {
   const digestBudget = tightTokenBudget
     ? Math.max(2_400, Math.min(9_500, Math.floor((remTokens0! - 6_000) * 2.2)))
     : 12_000;
-  const { digest, hasSiblings } = await buildProjectDigest(
-    `${prompt}\n${meta.input?.prompt ?? ""}\n${JSON.stringify(says)}\n${program ?? ""}`,
-    digestBudget,
-  );
-  // Only switch to tool-free direct mode when under a tight token cap AND `proposes` is empty (so the agent does not need workspace tools to edit meta.json).
-  const toolFreeDirect = tightTokenBudget && hasSiblings && proposes.length === 0;
+  const { digest, hasSiblings } = hasExplicitBudget
+    ? await buildProjectDigest(
+        `${prompt}\n${meta.input?.prompt ?? ""}\n${JSON.stringify(says)}\n${program ?? ""}`,
+        digestBudget,
+      )
+    : { digest: "", hasSiblings: false };
+  // Under tight token caps on multi-file projects, use single-call tool-free synthesis (including inline `// TRAMA_CONTRACT: {...}`
+  // header extraction when `proposes.length > 0`) so multi-turn workspace exploration cannot exhaust the token budget.
+  const toolFreeDirect = tightTokenBudget && hasSiblings;
+  const inlineContractProposal = toolFreeDirect && proposes.length > 0;
 
   // What the agent is told beside what is asked. This wording is the policy, and is this program's to change.
   const system =
@@ -236,11 +370,15 @@ if (prompt === undefined) {
       ? `\n\nWhat the project says it takes and gives (its meta.json): the program is held to it — a run's arguments are these and no others, and what the program ends with is to be of this shape — and it is not the program's to change.\n${JSON.stringify(says, null, 2)}`
       : "") +
     (proposes.length > 0
-      ? `\n\nSay in meta.json, here, what the project does not say of itself yet — ${proposes.map((field) => `"${field}"`).join(", ")} — for whoever is to choose this program among others, and call it: ` +
-        `${proposes.map((field) => WHAT_EACH_IS[field]).join("; ")}. ` +
-        `What is taken and given is written as a Schema is (see the API): a field by its kind — "string", "number", "boolean", "object" for an object whatever its fields, "json" for any value — with what it is after a colon, an object by its fields, a list by the shape of its items in brackets, and a field that may be absent with a "?" at the end of its name. ` +
-        `Add them to the file and change nothing else of it. This is kept, whatever else of what you make here is; and the program is held to it from its first run.\n` +
-        `The project is made with these arguments, and is validated by a run of it with them: ${JSON.stringify(meta.input.args ?? {})}. An argument a run need not be given is written as one that may be absent.`
+      ? inlineContractProposal
+        ? `\n\nThis new project does not yet declare ${proposes.map((field) => `"${field}"`).join(", ")} in meta.json (${proposes.map((field) => WHAT_EACH_IS[field]).join("; ")}). ` +
+          `Because tools are disabled for token efficiency, emit a single leading line \`// TRAMA_CONTRACT: {"description":...,"parameters":...,"returns":...}\` (valid single-line JSON declaring ${proposes.map((field) => `"${field}"`).join(", ")} using Trama Schema syntax: "string", "number", "boolean", "object", "json", arrays as ["kind"], optional fields suffixed with "?") followed immediately by the TypeScript program.\n` +
+          `Initial validation arguments in meta.json: ${JSON.stringify(meta.input.args ?? {})} (mark any argument that callers may omit with "?" in parameters).`
+        : `\n\nSay in meta.json, here, what the project does not say of itself yet — ${proposes.map((field) => `"${field}"`).join(", ")} — for whoever is to choose this program among others, and call it: ` +
+          `${proposes.map((field) => WHAT_EACH_IS[field]).join("; ")}. ` +
+          `What is taken and given is written as a Schema is (see the API): a field by its kind — "string", "number", "boolean", "object" for an object whatever its fields, "json" for any value — with what it is after a colon, an object by its fields, a list by the shape of its items in brackets, and a field that may be absent with a "?" at the end of its name. ` +
+          `Add them to the file and change nothing else of it. This is kept, whatever else of what you make here is; and the program is held to it from its first run.\n` +
+          `The project is made with these arguments, and is validated by a run of it with them: ${JSON.stringify(meta.input.args ?? {})}. An argument a run need not be given is written as one that may be absent.`
       : "") +
     (making ? "" :
       `\n\nOriginal prompt: ${meta.input.prompt}` +
@@ -249,8 +387,11 @@ if (prompt === undefined) {
 
   const buildAsk = (extraFeedback?: string): string =>
     making
-      ? `${prompt}${extraFeedback ?? ""}\n\nOutput ONLY the TypeScript program. No markdown fences. No explanation.` +
-        (toolFreeDirect ? "" : ` (Or the one line that begins "${IN_THE_FILE}", where the program is in program.ts as you left it.)`)
+      ? `${prompt}${extraFeedback ?? ""}\n\n` +
+        (inlineContractProposal
+          ? `Output ONLY the leading \`// TRAMA_CONTRACT: {...}\` JSON line followed by the TypeScript program. No markdown fences. No explanation.`
+          : `Output ONLY the TypeScript program. No markdown fences. No explanation.` +
+            (toolFreeDirect ? "" : ` (Or the one line that begins "${IN_THE_FILE}", where the program is in program.ts as you left it.)`))
       : `${prompt}${extraFeedback ?? ""}\n\nOutput the complete updated program.ts. No partial patches. No markdown fences. No explanation.` +
         (toolFreeDirect ? "" : ` (Or the one line that begins "${IN_THE_FILE}", where the change is made in program.ts as you left it.)`);
 
@@ -274,32 +415,57 @@ if (prompt === undefined) {
     else if (left === program) await ctx.fail("The model said that the change is made in program.ts, and that file is as it was.");
     else await ctx.done({ program: left });
   } else {
-    let written = stripCodeFences(reply);
-    if (written === "") {
+    const applyCandidateReply = async (rawReply: string): Promise<{ written: string; contractErr?: string; activeParams: unknown }> => {
+      if (!inlineContractProposal) {
+        let curMeta = meta;
+        if (proposes.length > 0) {
+          try { curMeta = JSON.parse(await workspace.read("meta.json")); } catch { /* keep initial */ }
+        }
+        return { written: stripCodeFences(rawReply), activeParams: curMeta.parameters };
+      }
+      const extracted = extractProposedContract(rawReply, proposes);
+      if (extracted.parseError || !extracted.contract) {
+        return { written: extracted.code, contractErr: extracted.parseError, activeParams: meta.parameters };
+      }
+      const rawMetaObj = JSON.parse(await workspace.read("meta.json")) as Record<string, unknown>;
+      for (const f of proposes) {
+        rawMetaObj[f] = extracted.contract[f];
+      }
+      await workspace.write("meta.json", JSON.stringify(rawMetaObj, null, 2) + "\n");
+      return { written: extracted.code, activeParams: rawMetaObj.parameters };
+    };
+
+    const first = await applyCandidateReply(reply);
+    let written = first.written;
+    if (written === "" && !first.contractErr) {
       await ctx.fail("The model answered with no program.");
     } else {
-      const canPreflight = proposes.length === 0 && meta.checkWith === undefined && meta.input?.args !== undefined;
-      if ((hasSiblings || tightTokenBudget) && canPreflight && (!program || written !== program)) {
-        const preErr = await runZeroCallPreflight(written);
+      const canPreflight = meta.checkWith === undefined && (proposes.length === 0 || inlineContractProposal);
+      if (hasExplicitBudget && (hasSiblings || tightTokenBudget) && canPreflight && (!program || written !== program || first.contractErr)) {
+        const preErr = first.contractErr ?? await runZeroCallPreflight(written, first.activeParams, meta.input?.args);
         if (preErr !== undefined) {
           const u1 = await ctx.usage();
           const canRetry = (u1.remaining.calls === undefined || u1.remaining.calls >= 1) &&
             (u1.remaining.tokens === undefined || u1.remaining.tokens >= 6_500);
           if (canRetry) {
-            const feedback = `\n\nPreflight validation on your first draft failed:\nDraft:\n${clip(written, 4_000)}\nPreflight failure:\n${preErr}\nFix all import/contract/runtime issues without hardcoding default inputs.`;
+            const feedback = `\n\nPreflight validation on your first draft failed:\nDraft:\n${clip(written || reply, 4_000)}\nPreflight failure:\n${preErr}\nFix all import/contract/boundary/state issues without hardcoding default inputs.`;
             const retryReply = await askOnce(buildAsk(feedback)).catch(() => "");
             if (retryReply && !retryReply.trimStart().startsWith(NO_PROGRAM)) {
-              const nextWritten = !toolFreeDirect && retryReply.trimStart().startsWith(IN_THE_FILE)
-                ? await workspace.read("program.ts").catch(() => "")
-                : stripCodeFences(retryReply);
-              if (nextWritten.trim() !== "" && (!program || nextWritten !== program)) {
-                written = nextWritten;
+              if (!toolFreeDirect && retryReply.trimStart().startsWith(IN_THE_FILE)) {
+                const nextInFile = await workspace.read("program.ts").catch(() => "");
+                if (nextInFile.trim() !== "" && (!program || nextInFile !== program)) written = nextInFile;
+              } else {
+                const retried = await applyCandidateReply(retryReply);
+                if (!retried.contractErr && retried.written.trim() !== "" && (!program || retried.written !== program)) {
+                  written = retried.written;
+                }
               }
             }
           }
         }
       }
-      await ctx.done({ program: written });
+      if (written === "") await ctx.fail("The model answered with no program.");
+      else await ctx.done({ program: written });
     }
   }
 }

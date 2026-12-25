@@ -815,3 +815,46 @@ await ctx.done({ answer });
   const moved = await replay(projectDir, { run });
   assert.deepEqual([moved.left ?? null, moved.answered, moved.same], [null, 1, true]);
 });
+
+test("liveAfter prefix replay hands off cleanly before a parent budget-spent model refusal or trailing unanswered in-flight call while dry-run replay stays strict", async (t) => {
+  const { mkdirSync, realpathSync, writeFileSync } = await import("node:fs");
+  const { readRecording, createReplay } = await import("../packages/runtime/dist/replay.js");
+  const rawDir = makeTempDir("trama-replay-tail-");
+  t.after(() => cleanupTempDir(rawDir));
+  const projectDir = realpathSync(rawDir);
+  mkdirSync(join(projectDir, "logs", "journal"), { recursive: true });
+  const run = "2026-12-25T00-00-00-000Z-a1b2c3";
+  const lines = [
+    { at: 0, kind: "run", v: 1, run, pid: process.pid, purpose: "run", project: projectDir },
+    { at: 1, kind: "attempt", attempt: 0, dir: projectDir, resumed: false, state: {} },
+    { at: 2, kind: "call", seq: 1, endpoint: "/agent/complete", request: { messages: [{ role: "user", content: "turn-1" }] } },
+    { at: 3, kind: "result", seq: 1, ms: 5, ok: true, result: { role: "assistant", content: [{ type: "text", text: "ok-1" }] } },
+    { at: 4, kind: "call", seq: 2, endpoint: "/agent/complete", request: { messagesBefore: 1, messages: [{ role: "user", content: "turn-2" }] } },
+    { at: 5, kind: "result", seq: 2, ms: 1, ok: false, error: "The budget is spent: 1 of 1 calls to a model made." },
+    { at: 6, kind: "call", seq: 3, endpoint: "/ctx/usage", request: {} },
+    { at: 7, kind: "end", result: { status: "failed", reason: "The budget is spent" } },
+  ];
+  writeFileSync(join(projectDir, "logs", "journal", `${run}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+  const rec = readRecording(projectDir, run);
+  let liveInfo;
+  const forkReplay = createReplay(rec, {
+    liveAfter: true,
+    untilModelCall: 2,
+    onLive: (info) => { liveInfo = info; },
+  });
+  const first = forkReplay.tryTake("/agent/complete", { messages: [{ role: "user", content: "turn-1" }] });
+  assert.ok(first, "first answered model call must replay from record");
+  forkReplay.answered(first);
+  // Trailing budget-spent model refusal and unanswered `/ctx/usage` were stripped for liveAfter, so the fork is now live!
+  assert.equal(forkReplay.active(), false);
+  assert.deepEqual(liveInfo, { replayedCalls: 1, modelCallsReplayed: 1 });
+  assert.equal(forkReplay.tryTake("/agent/complete", { messages: [{ role: "user", content: "turn-2" }] }), undefined);
+
+  // Pure dry-run replay still strictly reports the unanswered trailing `/ctx/usage` call when reached.
+  const dryReplay = createReplay(rec);
+  dryReplay.answered(dryReplay.take("/agent/complete", { messages: [{ role: "user", content: "turn-1" }] }));
+  dryReplay.answered(dryReplay.take("/agent/complete", { messages: [{ role: "user", content: "turn-1" }, { role: "user", content: "turn-2" }] }));
+  assert.throws(() => dryReplay.take("/ctx/usage", {}));
+  assert.match(dryReplay.state.left?.why ?? "", /no answer for it: the run ended before it was answered/);
+});

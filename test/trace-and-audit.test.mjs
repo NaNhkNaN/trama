@@ -351,7 +351,7 @@ test("coding-harness auditWhen='adaptive' enforces local coverage/test pre-check
   );
   assert.equal(run2.status, "done", run2.reason);
   assert.equal(run2.result.summary, "cleanly closed under turn guard");
-  assert.match(JSON.stringify(workerRequests.at(-1).messages), /Harness notice: 4 turns remaining of 7/);
+  assert.match(JSON.stringify(workerRequests.at(-1).messages), /Harness notice: ~?4 (?:effective )?turns remaining/);
   assert.equal(auditCalls, 0, "remaining-turn guard must skip late audit when turnsLeft < dynamicReserve");
 
   // Run 3 ("mandatory_audit1"): ample turns & budget -> worker self-probe never bypasses Clean-Context Audit #1!

@@ -71,6 +71,7 @@ export interface Recording {
 }
 
 const NOT_WHOLE = "the record does not have it whole: it was too large to keep";
+const UNANSWERED_AT_END = "the record has no answer for it: the run ended before it was answered";
 
 /**
  * Calls that are beside what a replay matches, and are carried out in one:
@@ -175,7 +176,7 @@ export function readRecording(projectDir: string, run?: string): Recording {
         arrived: at,
         answeredAt: answeredAt ?? Infinity,
         ...(record.cuts || result?.cuts || notWhole.has(record.seq) ? { unanswerable: NOT_WHOLE }
-          : !result ? { unanswerable: "the record has no answer for it: the run ended before it was answered" }
+          : !result ? { unanswerable: UNANSWERED_AT_END }
           : { answer: result.ok ? { ok: true as const, result: result.result } : { ok: false as const, error: String(result.error) } }),
       };
       calls.push(call);
@@ -315,8 +316,29 @@ export interface CreateReplayOptions {
   onLive?: (info: ForkLiveInfo) => void;
 }
 
-function sliceRecordingPrefix(calls: RecordedCall[], untilCall?: number, untilModelCall?: number): RecordedCall[] {
+const isParentBudgetRefusal = (call: RecordedCall): boolean =>
+  isModelEndpoint(call.endpoint) &&
+  call.answer !== undefined &&
+  !call.answer.ok &&
+  /The budget is spent:/i.test(call.answer.error);
+
+function sliceRecordingPrefix(
+  calls: RecordedCall[],
+  untilCall?: number,
+  untilModelCall?: number,
+  liveAfter = false,
+): RecordedCall[] {
   let limit = calls.length;
+  if (liveAfter) {
+    // Strip trailing calls that were still in-flight when the parent run ended (`answeredAt === Infinity`)
+    // or a terminal parent-budget-refused model call so a fresh-budget fork hands off cleanly to live execution.
+    while (
+      limit > 0 &&
+      (calls[limit - 1].unanswerable === UNANSWERED_AT_END || isParentBudgetRefusal(calls[limit - 1]))
+    ) {
+      limit -= 1;
+    }
+  }
   if (untilCall !== undefined) {
     limit = Math.min(limit, Math.max(0, Math.floor(untilCall)));
   }
@@ -326,9 +348,13 @@ function sliceRecordingPrefix(calls: RecordedCall[], untilCall?: number, untilMo
       limit = 0;
     } else {
       let seenModels = 0;
-      let modelCut = calls.length;
-      for (let i = 0; i < calls.length; i++) {
+      let modelCut = limit;
+      for (let i = 0; i < limit; i++) {
         if (isModelEndpoint(calls[i].endpoint)) {
+          if (liveAfter && (calls[i].unanswerable === UNANSWERED_AT_END || isParentBudgetRefusal(calls[i]))) {
+            modelCut = i;
+            break;
+          }
           seenModels += 1;
           if (seenModels >= targetModels) {
             modelCut = i + 1;
@@ -351,11 +377,11 @@ function sliceRecordingPrefix(calls: RecordedCall[], untilCall?: number, untilMo
  * read as asked from there (see `placed`).
  */
 export function createReplay(recording: Recording, options: CreateReplayOptions = {}): Replay {
-  const sliced = (options.untilCall !== undefined || options.untilModelCall !== undefined)
-    ? sliceRecordingPrefix(recording.calls, options.untilCall, options.untilModelCall)
+  const liveAfter = options.liveAfter === true;
+  const sliced = (options.untilCall !== undefined || options.untilModelCall !== undefined || liveAfter)
+    ? sliceRecordingPrefix(recording.calls, options.untilCall, options.untilModelCall, liveAfter)
     : [...recording.calls];
   const pending = [...sliced];
-  const liveAfter = options.liveAfter === true;
   const reapplyWrites = liveAfter && options.reapplyWrites !== false;
   const state: Replay["state"] = { recorded: sliced.length, answered: 0, modelCallsAnswered: 0, other: [] };
   let taken = 0, then = () => {};
@@ -440,7 +466,12 @@ export function createReplay(recording: Recording, options: CreateReplayOptions 
       const { found, sameAs } = matchInWindow(endpoint, asked);
       if (!found || found.unanswerable) {
         const why = !found ? describeMismatch(endpoint, asked) : found.unanswerable!;
-        if (options.liveOnMismatch) {
+        const trailingUnanswered = Boolean(
+          found &&
+          found.unanswerable === UNANSWERED_AT_END &&
+          pending.every((c) => c.answeredAt === Infinity),
+        );
+        if (options.liveOnMismatch || trailingUnanswered) {
           pending.length = 0;
           notifyLive({ call: taken + 1, endpoint, why });
           return undefined;

@@ -167,9 +167,78 @@ async function buildSiblingDigest(brokenProgram: string, errText: string, charBu
   }
 }
 
+function synthesizeFixerBoundaryProbes(
+  parameters: unknown,
+  seedArgs: Record<string, unknown> | undefined,
+): Array<{ label: string; args: Record<string, unknown> }> {
+  if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) return [];
+  const paramEntries = Object.entries(parameters as Record<string, unknown>);
+  if (paramEntries.length === 0) return [];
+  const base = seedArgs && typeof seedArgs === "object" && !Array.isArray(seedArgs) ? seedArgs : {};
+  const omittedAndEmpty: Record<string, unknown> = {};
+  const whitespaceOpt: Record<string, unknown> = {};
+  let hasOptional = false;
+  let hasArray = false;
+  let hasOptionalString = false;
+  let canSynthesizeAllRequired = true;
+
+  const fallbackForRequired = (spec: unknown, existing: unknown): unknown => {
+    if (Array.isArray(spec)) {
+      hasArray = true;
+      return [];
+    }
+    if (existing !== undefined) return existing;
+    if (typeof spec === "string") {
+      const kind = spec.split(":")[0].trim().toLowerCase();
+      if (kind === "string") return "probe";
+      if (kind === "number") return 1;
+      if (kind === "boolean") return false;
+      if (kind === "object" || kind === "json") return {};
+    }
+    if (spec && typeof spec === "object") return {};
+    canSynthesizeAllRequired = false;
+    return undefined;
+  };
+
+  for (const [rawKey, spec] of paramEntries) {
+    const isOpt = rawKey.endsWith("?");
+    const key = isOpt ? rawKey.slice(0, -1) : rawKey;
+    if (isOpt) {
+      hasOptional = true;
+      if (typeof spec === "string" && spec.split(":")[0].trim().toLowerCase() === "string") {
+        hasOptionalString = true;
+        whitespaceOpt[key] = "   ";
+      }
+    } else {
+      const val = fallbackForRequired(spec, base[key]);
+      omittedAndEmpty[key] = val;
+      whitespaceOpt[key] = val;
+    }
+  }
+  if (!canSynthesizeAllRequired) return [];
+  const probes: Array<{ label: string; args: Record<string, unknown> }> = [];
+  if (hasOptional || hasArray) {
+    probes.push({ label: "boundary(optional-omitted/empty-arrays)", args: omittedAndEmpty });
+  }
+  if (hasOptionalString) {
+    probes.push({ label: "boundary(whitespace-optional-strings)", args: whitespaceOpt });
+  }
+  return probes;
+}
+
 async function runZeroCallPreflight(candidateSource: string): Promise<string | undefined> {
   let tmpRoot = "";
   try {
+    let metaParams: unknown;
+    let metaSeedArgs: Record<string, unknown> | undefined;
+    try {
+      const parsedMeta = JSON.parse(await workspace.read("meta.json")) as {
+        parameters?: unknown;
+        input?: { args?: Record<string, unknown> };
+      };
+      metaParams = parsedMeta.parameters;
+      metaSeedArgs = parsedMeta.input?.args;
+    } catch { /* ignore */ }
     const wsPath = (await workspace.shell("pwd -P", { timeout: 5_000 })).stdout.trim();
     if (!wsPath.startsWith("/")) return undefined;
     tmpRoot = (await tools.shell("mktemp -d /tmp/trama-fixer-pre.XXXXXX", { timeout: 5_000 })).stdout.trim();
@@ -186,17 +255,41 @@ async function runZeroCallPreflight(candidateSource: string): Promise<string | u
     );
     if (wrote.exitCode !== 0) return undefined;
     const runner = await import("@trama-dev/runtime/runner");
-    const res = await runner.runProgram({
-      projectDir: probeDir,
-      maxRepairAttempts: 0,
-      making: false,
-      budget: { calls: 0 },
-      timeout: 12_000,
-    });
-    if (res.status === "done") return undefined;
-    const reason = res.reason ?? `ended with status ${res.status}`;
-    if (/budget.*is spent|0 of 0 calls/i.test(reason)) return undefined;
-    return clip(reason.replaceAll(probeDir, "<project>"), 1_600);
+    const runProbe = async (label: string, probeArgs?: Record<string, unknown>): Promise<string | undefined> => {
+      const res = await runner.runProgram({
+        projectDir: probeDir,
+        maxRepairAttempts: 0,
+        making: false,
+        budget: { calls: 0 },
+        ...(probeArgs !== undefined && { args: probeArgs }),
+        timeout: 12_000,
+      });
+      if (res.status === "done") return undefined;
+      const reason = res.reason ?? `ended with status ${res.status}`;
+      if (/budget.*is spent|0 of 0 calls/i.test(reason)) return undefined;
+      return `[${label}] ${clip(reason.replaceAll(probeDir, "<project>"), 1_400)}`;
+    };
+
+    const seedErr = await runProbe("default-seed-input");
+    if (seedErr !== undefined) return seedErr;
+
+    if (/\bctx\.(?:state|checkpoint)\b/.test(candidateSource)) {
+      const stateErr = await runProbe("second-run-state-continuity");
+      if (stateErr !== undefined) return stateErr;
+    }
+
+    const boundaryProbes = synthesizeFixerBoundaryProbes(metaParams, metaSeedArgs);
+    if (boundaryProbes.length > 0) {
+      await tools.shell(
+        `node -e 'const fs=require("fs"),p=process.argv[1],m=JSON.parse(fs.readFileSync(p,"utf8"));if(m.input&&typeof m.input==="object")m.input.args={};fs.writeFileSync(p,JSON.stringify(m,null,2)+"\\n");' ${qShell(`${probeDir}/meta.json`)}`,
+        { timeout: 5_000 },
+      );
+      for (const bp of boundaryProbes) {
+        const bErr = await runProbe(bp.label, bp.args);
+        if (bErr !== undefined) return bErr;
+      }
+    }
+    return undefined;
   } catch {
     return undefined;
   } finally {
@@ -211,6 +304,10 @@ if (program === undefined || error === undefined) {
   await ctx.done({ nothing: "to fix: it was not handed a program that failed, and what it failed with" });
 } else {
   const usage0 = await ctx.usage();
+  const hasExplicitBudget =
+    usage0.remaining.calls !== undefined ||
+    usage0.remaining.tokens !== undefined ||
+    usage0.remaining.cost !== undefined;
   const remTokens0 = usage0.remaining.tokens;
   const rawTypes = handed ?? (await import("@trama-dev/runtime/runner")).programApi();
   // Switch to compact cheat-sheet + single-turn tool-free repair only when a tight token budget (< 65k tokens)
@@ -220,7 +317,9 @@ if (program === undefined || error === undefined) {
   const digestBudget = tightTokenBudget
     ? Math.max(2_400, Math.min(9_500, Math.floor((remTokens0! - 5_500) * 2.2)))
     : 12_000;
-  const { digest, hasSiblings, canPreflight } = await buildSiblingDigest(program, error, digestBudget);
+  const { digest, hasSiblings, canPreflight } = hasExplicitBudget
+    ? await buildSiblingDigest(program, error, digestBudget)
+    : { digest: "", hasSiblings: false, canPreflight: false };
   const includeDigest = tightTokenBudget ? digest !== "" : hasSiblings;
   const toolFreeDirect = tightTokenBudget && includeDigest;
 
@@ -271,7 +370,7 @@ if (program === undefined || error === undefined) {
     let candidate = stripCodeFences(answer);
     // On multi-file or token-capped repairs, run a $0 model-free preflight on default inputs;
     // if it catches a remaining import/signature/contract error and budget allows one retry, mend it before returning.
-    if ((hasSiblings || tightTokenBudget) && canPreflight && candidate.trim() !== "") {
+    if (hasExplicitBudget && (hasSiblings || tightTokenBudget) && canPreflight && candidate.trim() !== "" && candidate !== program) {
       const preErr = await runZeroCallPreflight(candidate);
       if (preErr !== undefined) {
         const u1 = await ctx.usage();

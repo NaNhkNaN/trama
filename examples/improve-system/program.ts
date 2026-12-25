@@ -535,8 +535,10 @@ if (given.project === undefined && given.check === undefined) {
         ].join("\n\n");
       };
 
-      const runArchitectPass = async (promptText: string) => {
+      const runArchitectPass = async (promptText: string, budgetOverride?: Budget, turnsOverride?: number) => {
         refreshSmokeWork();
+        const effBudget = budgetOverride ?? architectBudget;
+        const effTurns = turnsOverride ?? architectTurns;
         const res = await runProgram({
           projectDir: architectDir,
           projectsDir: candNs,
@@ -544,11 +546,11 @@ if (given.project === undefined && given.check === undefined) {
           making: true,
           maxRepairAttempts: 0,
           ...(architectModel !== undefined && { model: architectModel }),
-          ...(architectBudget !== undefined && { budget: architectBudget }),
+          ...(effBudget !== undefined && { budget: effBudget }),
           args: {
             ...architectArgs,
             task: promptText,
-            turns: architectTurns,
+            turns: effTurns,
           },
         });
         if (smokeWorkDir !== undefined) rmSync(smokeWorkDir, { recursive: true, force: true });
@@ -738,6 +740,40 @@ if (given.project === undefined && given.check === undefined) {
         return undefined;
       };
 
+      const meanMetric = (arr: EvalItem[]) => {
+        const denom = Math.max(1, arr.length);
+        if (runBudget?.cost !== undefined) return arr.reduce((s, x) => s + x.cost, 0) / denom;
+        if (runBudget?.calls !== undefined) return arr.reduce((s, x) => s + x.calls, 0) / denom;
+        if (runBudget?.tokens !== undefined) return arr.reduce((s, x) => s + x.tokens, 0) / denom;
+        const c = arr.reduce((s, x) => s + x.cost, 0) / denom;
+        if (c > 0) return c;
+        const t = arr.reduce((s, x) => s + x.tokens, 0) / denom;
+        if (t > 0) return t;
+        return arr.reduce((s, x) => s + x.calls, 0) / denom;
+      };
+      const meanDollarCost = (arr: EvalItem[]) => arr.reduce((s, x) => s + x.cost, 0) / Math.max(1, arr.length);
+      const shownBaseUse = meanMetric(shownBase.items);
+      const shownBaseDollar = meanDollarCost(shownBase.items);
+      const shownPriceViolation = (candItems: EvalItem[]): string | undefined => {
+        const candDollar = meanDollarCost(candItems);
+        if (atMostCost !== undefined && shownBaseDollar > 0 && candDollar > atMostCost * shownBaseDollar) {
+          return `Candidate mean cost $${candDollar.toFixed(4)}/task on shown tasks exceeds atMostCost=${atMostCost}× ceiling ($${(shownBaseDollar * atMostCost).toFixed(4)}/task; baseline $${shownBaseDollar.toFixed(4)}/task).`;
+        }
+        const candUse = meanMetric(candItems);
+        if (atMost !== undefined && shownBaseUse > 0 && candUse > atMost * shownBaseUse) {
+          return `Candidate mean usage ${candUse.toFixed(4)}/task on shown tasks exceeds atMost=${atMost}× ceiling (${(shownBaseUse * atMost).toFixed(4)}/task; baseline ${shownBaseUse.toFixed(4)}/task).`;
+        }
+        return undefined;
+      };
+
+      const retryCallsCap = budgetCalls !== undefined ? Math.max(6, Math.min(10, Math.floor(budgetCalls * 0.45))) : undefined;
+      const retryBudget: Budget | undefined = architectBudget !== undefined && retryCallsCap !== undefined
+        ? { ...architectBudget, calls: retryCallsCap }
+        : architectBudget;
+      const retryTurns = retryCallsCap !== undefined
+        ? Math.max(2, retryCallsCap - auditReserveCalls)
+        : Math.min(architectTurns, 10);
+
       const pass1 = await runArchitectPass(buildArchitectPrompt());
       removeReserved();
       const budgetStopOnPass1 = pass1.status !== "done" && /The budget is spent:|asked \d+ times and did not say it was done/i.test(pass1.reason ?? "");
@@ -764,6 +800,7 @@ if (given.project === undefined && given.check === undefined) {
 
         for (let t = 0; t < trials; t++) {
           let diag: string | undefined;
+          let priceSnapshotDir: string | undefined;
           if (!checkTree.valid) {
             diag = `Diagnostic trial #${t + 1} failed structural validation: ${checkTree.error}\nFix the project structure/contract and call finish.`;
           } else if (!hasTreeChanges(checkTree)) {
@@ -778,9 +815,15 @@ if (given.project === undefined && given.check === undefined) {
               const crashed = shownCand.items.some((x) => x.failedRun !== undefined);
               const improvedShown = shownCand.tally.ok > shownBase.tally.ok || (shownCand.tally.ok === shownBase.tally.ok && shownCand.tally.score > shownBase.tally.score);
               const standaloneErr = (!crashed && improvedShown) ? await checkStandaloneValidation(checkTree) : undefined;
-              if (!crashed && improvedShown && standaloneErr === undefined) break;
+              const priceErr = (!crashed && improvedShown && standaloneErr === undefined) ? shownPriceViolation(shownCand.items) : undefined;
+              if (!crashed && improvedShown && standaloneErr === undefined && priceErr === undefined) break;
               if (standaloneErr !== undefined) {
                 diag = `Diagnostic trial #${t + 1} improved shown training tasks to ${shownCand.tally.ok}/${shownCand.tally.of} (mean score ${shownCand.tally.score}), BUT cannot be promoted yet:\n${standaloneErr}\n\nPreserve your working task logic, add the standalone validation guard, and call finish.`;
+              } else if (priceErr !== undefined) {
+                priceSnapshotDir = mkdtempSync(join(scratchRoot, "overprice-cand-"));
+                cpSync(candNs, priceSnapshotDir, { recursive: true, verbatimSymlinks: true });
+                const candAttr = formatToolAttribution(candNs, shownCand.items, reservedHelpers);
+                diag = `Diagnostic trial #${t + 1} improved shown training tasks from ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}) to ${shownCand.tally.ok}/${shownCand.tally.of} (${shownCand.tally.score}), BUT violated the cost/usage budget ceiling:\n${priceErr}\n\nPer-task shown evaluation:\n${formatItems(shownCand.items)}${candAttr ? `\n\nCandidate companion attribution:\n${candAttr}` : ""}\n\nPreserve your accuracy improvements while slimming per-task cost below the ceiling (e.g. skip unnecessary extra branches/sub-runs when the draft already passes and covered active modules, trim large prompt payloads, or replace paid helper calls with $0 deterministic TypeScript checks), verify cleanly, and call finish.`;
               } else {
                 const candAttr = formatToolAttribution(candNs, shownCand.items, reservedHelpers);
                 diag = `Diagnostic trial #${t + 1} of your staged system on the shown training tasks scored ${shownCand.tally.ok}/${shownCand.tally.of} good (mean score ${shownCand.tally.score}) vs baseline ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}):\n${formatItems(shownCand.items)}${candAttr ? `\n\nCandidate companion attribution:\n${candAttr}` : ""}\n\nInspect the failure traces above, mend any runtime/wiring bug or missed cross-module/stateful check, verify cleanly, and call finish.`;
@@ -788,10 +831,26 @@ if (given.project === undefined && given.check === undefined) {
             }
           }
           for (const h of reservedHelpers) copyCleanProject(join(liveRoot, h), join(candNs, h));
-          const retryPass = await runArchitectPass(buildArchitectPrompt(diag));
+          const retryPass = await runArchitectPass(buildArchitectPrompt(diag), retryBudget, retryTurns);
           removeReserved();
-          if (retryPass.status !== "done" && !/The budget is spent:|asked \d+ times and did not say it was done/i.test(retryPass.reason ?? "")) break;
-          checkTree = await validateCandidateTree();
+          if (retryPass.status !== "done" && !/The budget is spent:|asked \d+ times and did not say it was done/i.test(retryPass.reason ?? "")) {
+            if (priceSnapshotDir !== undefined) {
+              rmSync(candNs, { recursive: true, force: true });
+              cpSync(priceSnapshotDir, candNs, { recursive: true, verbatimSymlinks: true });
+              rmSync(priceSnapshotDir, { recursive: true, force: true });
+            }
+            break;
+          }
+          const nextTree = await validateCandidateTree();
+          if (!nextTree.valid && priceSnapshotDir !== undefined) {
+            rmSync(candNs, { recursive: true, force: true });
+            cpSync(priceSnapshotDir, candNs, { recursive: true, verbatimSymlinks: true });
+            rmSync(priceSnapshotDir, { recursive: true, force: true });
+            checkTree = await validateCandidateTree();
+            break;
+          }
+          if (priceSnapshotDir !== undefined) rmSync(priceSnapshotDir, { recursive: true, force: true });
+          checkTree = nextTree;
           shownCand = undefined;
         }
 
@@ -833,18 +892,6 @@ if (given.project === undefined && given.check === undefined) {
 
           const baseAll = [...shownBase.items, ...(heldBack.length > 0 ? holdBase.items : [])];
           const candAll = [...shownCand.items, ...(heldBack.length > 0 ? holdCand.items : [])];
-          const meanMetric = (arr: EvalItem[]) => {
-            const denom = Math.max(1, arr.length);
-            if (runBudget?.cost !== undefined) return arr.reduce((s, x) => s + x.cost, 0) / denom;
-            if (runBudget?.calls !== undefined) return arr.reduce((s, x) => s + x.calls, 0) / denom;
-            if (runBudget?.tokens !== undefined) return arr.reduce((s, x) => s + x.tokens, 0) / denom;
-            const c = arr.reduce((s, x) => s + x.cost, 0) / denom;
-            if (c > 0) return c;
-            const t = arr.reduce((s, x) => s + x.tokens, 0) / denom;
-            if (t > 0) return t;
-            return arr.reduce((s, x) => s + x.calls, 0) / denom;
-          };
-          const meanDollarCost = (arr: EvalItem[]) => arr.reduce((s, x) => s + x.cost, 0) / Math.max(1, arr.length);
           const baseUse = meanMetric(baseAll);
           const candUse = meanMetric(candAll);
           const baseDollar = meanDollarCost(baseAll);

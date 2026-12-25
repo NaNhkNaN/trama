@@ -101,7 +101,7 @@ test("asked to, the harness hands its model the user's programs: to list, look a
 
   // What the model had, and was told of it.
   const [system] = it.requests[0].messages;
-  assert.deepEqual(it.requests[0].tools.map((tool) => tool.function.name), ["files", "read", "read_lines", "write", "edit", "shell", "programs", "program", "program_guide", "run_program", "make_program", "add_version", "use_version", "finish"]);
+  assert.deepEqual(it.requests[0].tools.map((tool) => tool.function.name), ["files", "read", "read_lines", "write", "edit", "shell", "programs", "program", "program_guide", "run_program", "make_program", "add_version", "use_version", "remove_program", "finish"]);
   assert.match(system.content, /^You work on the codebase in the current directory[^]*You also have programs: trama projects[^]*One of them is the harness you are at work in/);
 
   const said = saidByTools(it.requests.at(-1));

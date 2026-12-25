@@ -807,4 +807,78 @@ test("under tight token budgets and multi-file projects, built-in writer and fix
   assert.deepEqual(fixerCalls[0].tools, []);
   assert.match(fixerCalls[1].prompt, /Preflight check on your first repair draft failed/);
   assert.match(fixed.result.program, /applyScale/);
+
+  // 3. Test tight-budget `program-writer` `createProject` (`proposes = ["description", "parameters", "returns"]`)
+  //    with inline `// TRAMA_CONTRACT:` + `$0` multi-vector boundary (`optional-omitted`) & second-run `ctx.state` preflight!
+  const freshProj = makeTempDir("trama-role-create-");
+  t.after(() => cleanupTempDir(freshProj));
+  writeJson(join(freshProj, "package.json"), { name: "fresh-stateful", private: true, type: "module" });
+  writeJson(join(freshProj, "meta.json"), {
+    input: { prompt: "Count items and persist runCount in ctx.state.", args: { items: [1, 2], label: "Batch-A" } },
+    createdAt: "2026-12-25T00:00:00.000Z",
+  });
+  mkdirSync(join(freshProj, "lib"), { recursive: true });
+  writeText(join(freshProj, "lib", "math.ts"), `export function sumItems(xs: number[]): number { return xs.reduce((a, b) => a + b, 0); }\n`);
+
+  const createCalls = [];
+  llm.ask = async (prompt, call) => {
+    createCalls.push({ prompt, system: call.system, tools: call.tools });
+    call.used?.({ model: "fake/plain", input: 950, output: 160, cacheRead: 0, cacheWrite: 0, cost: 0.001 });
+    const contractLine = `// TRAMA_CONTRACT: {"description":"Stateful batch summer","parameters":{"items":["number"],"label?":"string"},"returns":{"label":"string","sum":"number","runs":"number"}}`;
+    if (createCalls.length === 1) {
+      // Passes seed `{ items: [1, 2], label: "Batch-A" }`, BUT crashes with TypeError when optional `label` is omitted!
+      return [
+        contractLine,
+        `import { ctx } from "@trama-dev/runtime";`,
+        `import { sumItems } from "./lib/math.js";`,
+        `const args = ctx.input.args as { items: number[]; label?: string };`,
+        `const prev = typeof ctx.state.runs === "number" ? ctx.state.runs : 0;`,
+        `ctx.state.runs = prev + 1;`,
+        `await ctx.done({ label: args.label!.trim().toLowerCase(), sum: sumItems(args.items), runs: ctx.state.runs as number });`,
+      ].join("\n");
+    }
+    return [
+      contractLine,
+      `import { ctx } from "@trama-dev/runtime";`,
+      `import { sumItems } from "./lib/math.js";`,
+      `const args = (ctx.input.args ?? {}) as { items?: number[]; label?: string };`,
+      `const label = typeof args.label === "string" && args.label.trim() !== "" ? args.label.trim().toLowerCase() : "default";`,
+      `const prev = typeof ctx.state.runs === "number" ? ctx.state.runs : 0;`,
+      `ctx.state.runs = prev + 1;`,
+      `await ctx.done({ label, sum: sumItems(Array.isArray(args.items) ? args.items : []), runs: ctx.state.runs as number });`,
+    ].join("\n");
+  };
+
+  it.project(
+    "parent-driver",
+    [
+      `import { ctx } from "@trama-dev/runtime";`,
+      `import { runProgram } from "@trama-dev/runtime/runner";`,
+      `const { writerDir, targetDir, types } = ctx.input.args as { writerDir: string; targetDir: string; types: string };`,
+      `const res = await runProgram({`,
+      `  projectDir: writerDir,`,
+      `  workspaceDir: targetDir,`,
+      `  args: { prompt: "Implement stateful batch summer with optional label.", kept: true, types },`,
+      `  timeout: 30_000,`,
+      `});`,
+      `if (res.status !== "done") await ctx.fail(res.reason ?? "writer failed");`,
+      `else await ctx.done(res.result as Record<string, unknown>);`,
+    ].join("\n"),
+  );
+
+  const createdOut = await it.inHome(() =>
+    runProgram({
+      projectDir: it.at("parent-driver"),
+      budget: { calls: 2, tokens: 25_000 },
+      args: { writerDir: it.at("a-writer"), targetDir: freshProj, types: RUNTIME_TYPES },
+      timeout: 30_000,
+    })
+  );
+  assert.equal(createdOut.status, "done", createdOut.reason);
+  assert.equal(createCalls.length, 2, "multi-vector boundary preflight must catch omitted optional `label` crash on draft 1 and mend on draft 2");
+  assert.deepEqual(createCalls[0].tools, [], "tight-budget createProject must also run tool-free via inline TRAMA_CONTRACT");
+  assert.match(createCalls[1].prompt, /boundary\(optional-omitted\/empty-arrays\)/);
+  const populatedMeta = readJson(join(freshProj, "meta.json"));
+  assert.deepEqual(populatedMeta.parameters, { items: ["number"], "label?": "string" });
+  assert.deepEqual(populatedMeta.returns, { label: "string", sum: "number", runs: "number" });
 });

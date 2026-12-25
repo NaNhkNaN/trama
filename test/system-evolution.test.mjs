@@ -1875,3 +1875,261 @@ test("branch-harness post-patch forking replays full trunk turns and writes at z
   assert.equal(outB.result.winner, "branch-1", "arbiter must protect generalized trunk fix over hardcoded post-patch overwrite");
   assert.match(readFileSync(join(repoB, "src", "core", "scorer.js"), "utf-8"), /return x \+ bonus;/);
 });
+
+test("post-patch forking replays premature mid-trunk finish rejections identically, supports adaptive fork skipping on covered repos, and slims over-budget candidates inside improve-system", async (t) => {
+  let scenario = "premature_finish";
+  const requests = [];
+  const provider = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(raw);
+      requests.push(parsed);
+      const msgs = parsed.messages ?? [];
+      const flatText = `${parsed.system ?? ""}\n` + msgs.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+      const assistantCount = msgs.filter((m) => m.role === "assistant").length;
+
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const chunk = (choices, usage) => {
+        res.write(`data: ${JSON.stringify({ id: `se-${requests.length}`, object: "chat.completion.chunk", created: 1, model: "fake-small", choices, ...(usage && { usage }) })}\n\n`);
+      };
+      const sendText = (txt) => {
+        chunk([{ index: 0, delta: { role: "assistant", content: txt }, finish_reason: null }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "stop" }]);
+        chunk([], { prompt_tokens: 180, completion_tokens: 40, total_tokens: 220 });
+        res.end("data: [DONE]\n\n");
+      };
+      const sendTool = (name, argsObj) => {
+        chunk([{
+          index: 0,
+          delta: {
+            role: "assistant",
+            tool_calls: [{ index: 0, id: `tc-${requests.length}`, type: "function", function: { name, arguments: JSON.stringify(argsObj) } }],
+          },
+          finish_reason: null,
+        }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+        chunk([], { prompt_tokens: 180, completion_tokens: 40, total_tokens: 220 });
+        res.end("data: [DONE]\n\n");
+      };
+
+      if (parsed.tools === undefined || (Array.isArray(parsed.tools) && parsed.tools.length === 0)) {
+        return sendText("ok");
+      }
+
+      const isPostPatchFork = flatText.includes("[Forked trajectory directive]:");
+      if (!isPostPatchFork) {
+        if (assistantCount === 0) {
+          return sendTool("edit", {
+            path: "src/api/active_route.js",
+            find: "return `v1:${computeScore(x, bonus)}`;",
+            replace: "return `BROKEN:${computeScore(x, bonus)}`;",
+          });
+        }
+        if (assistantCount === 1) {
+          // Premature `finish` on Turn 2 while visible test is still RED! `beforeFinish` rejects it, and trunk continues to Turn 3/4.
+          return sendTool("finish", { summary: "Premature attempt while suite is still failing." });
+        }
+        if (assistantCount === 2) {
+          if (scenario === "adaptive_skip") {
+            return sendTool("read_many", { paths: ["src/api/index.js", "src/core/index.js", "src/core/scorer.js"] });
+          }
+          return sendTool("edit", {
+            path: "src/api/active_route.js",
+            find: "return `BROKEN:${computeScore(x, bonus)}`;",
+            replace: "return `v2:${computeScore(x, bonus)}`;",
+          });
+        }
+        if (assistantCount === 3 && scenario === "adaptive_skip") {
+          return sendTool("edit", {
+            path: "src/api/active_route.js",
+            find: "return `BROKEN:${computeScore(x, bonus)}`;",
+            replace: "return `v2:${computeScore(x, bonus)}`;",
+          });
+        }
+        return sendTool("finish", { summary: "Trunk test now green." });
+      }
+
+      // Post-patch live fork after Turn 4: fixes silent defect in `src/core/scorer.js`!
+      if (assistantCount === 4) {
+        return sendTool("edit", {
+          path: "src/core/scorer.js",
+          find: "return x - bonus;",
+          replace: "return x + bonus;",
+        });
+      }
+      return sendTool("finish", { summary: "Fixed residual scorer defect." });
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "fake-small", cost: { input: 2.0, output: 4.0, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fake-small", maxRepairAttempts: 0 }));
+
+  const projectsRoot = join(it.agentDir, ".trama", "projects");
+  const at = (name) => join(projectsRoot, name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("coding-harness"), { recursive: true });
+  cpSync(join(REPO_ROOT, "examples", "branch-harness"), at("branch-harness"), { recursive: true });
+  cpSync(join(REPO_ROOT, "examples", "improve-system"), at("improve-system"), { recursive: true });
+
+  const buildDemoRepo = () => {
+    const repo = makeTempDir("trama-stagee-repo-");
+    t.after(() => cleanupTempDir(repo));
+    mkdirSync(join(repo, "src", "api"), { recursive: true });
+    mkdirSync(join(repo, "src", "core"), { recursive: true });
+    mkdirSync(join(repo, "test"), { recursive: true });
+    writeJson(join(repo, "package.json"), { name: "stagee-demo", type: "module", scripts: { test: "node test/run.mjs" } });
+    writeFileSync(join(repo, "ARCHITECTURE.md"), "# Invariants\n- handleRoute(x, bonus) returns `v2:${x + bonus}`.\n");
+    writeFileSync(join(repo, "src", "core", "index.js"), `export * from "./scorer.js";\n`);
+    writeFileSync(join(repo, "src", "core", "scorer.js"), `export function computeScore(x, bonus = 0) {\n  return x - bonus;\n}\n`);
+    writeFileSync(join(repo, "src", "api", "index.js"), `export { handleRoute } from "./active_route.js";\n`);
+    writeFileSync(
+      join(repo, "src", "api", "active_route.js"),
+      `import { computeScore } from "../core/index.js";\nexport function handleRoute(x, bonus = 0) {\n  return \`v1:\${computeScore(x, bonus)}\`;\n}\n`
+    );
+    writeFileSync(
+      join(repo, "test", "run.mjs"),
+      `import assert from "node:assert/strict";\nimport { handleRoute } from "../src/api/index.js";\nassert.equal(handleRoute(10, 0), "v2:10");\n`
+    );
+    return repo;
+  };
+
+  // 1. Premature Turn-2 `finish` rejected by `beforeFinish` replays byte-for-byte in `branch-2` (0 `LeftTheRecord` aborts!)
+  const repo1 = buildDemoRepo();
+  const { result: r1 } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo1,
+        budget: { calls: 8 },
+        args: { task: "Fix handleRoute and computeScore.", worker: "coding-harness", branches: 2 },
+        timeout: 90_000,
+      })
+    )
+  );
+  assert.equal(r1.status, "done", r1.reason);
+  assert.equal(r1.result.replayedModelCalls, 4, "all 4 trunk turns including rejected Turn-2 finish must replay cleanly at $0");
+  assert.equal(r1.result.winner, "branch-2");
+  const forkRuns = (await readHistory(at("coding-harness"))).runs;
+  const repCheck = await withEnv(it.env, () => replayProgram({ projectDir: at("coding-harness"), run: forkRuns.at(-1).run }));
+  assert.equal(repCheck.same, true, JSON.stringify(repCheck));
+
+  // 2. `forkWhen: "adaptive"` skips spawning `branch-2` at $0 when compact trunk passed tests and inspected all `src/` modules!
+  scenario = "adaptive_skip";
+  requests.length = 0;
+  const repo2 = buildDemoRepo();
+  const { result: r2 } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo2,
+        budget: { calls: 8 },
+        args: { task: "Fix handleRoute.", worker: "coding-harness", branches: 2, forkWhen: "adaptive" },
+        timeout: 90_000,
+      })
+    )
+  );
+  assert.equal(r2.status, "done", r2.reason);
+  assert.equal(r2.result.branchesRun, 1, "adaptive forkWhen must skip branch-2 when compact trunk passed tests and covered all src/ modules");
+  assert.equal(r2.result.winner, "branch-1");
+
+  // 3. `improve-system` catches an `atMostCost` violation inside its `trials` diagnostic loop and feeds cost-slimming feedback to `retryPass`!
+  const makeMiniProj = (name, meta, prog) => {
+    mkdirSync(at(name), { recursive: true });
+    writeJson(join(at(name), "package.json"), { name, private: true, type: "module" });
+    writeJson(join(at(name), "meta.json"), meta);
+    writeFileSync(join(at(name), "program.ts"), prog);
+  };
+  makeMiniProj(
+    "cost-worker",
+    {
+      description: "Worker subject to atMostCost",
+      parameters: { "x?": "number" },
+      returns: { y: "number" },
+      input: { prompt: "double x", args: { x: 3 } },
+      createdAt: "2026-12-25T00:00:00.000Z",
+    },
+    `import { agent, ctx } from "@trama-dev/runtime";\nawait agent.complete({ system: "s", messages: [{ role: "user", content: "base" }], tools: [] });\nawait ctx.done({ y: Number(ctx.input.args?.x ?? 0) });\n`
+  );
+  makeMiniProj(
+    "cost-judge",
+    {
+      description: "Checks y === 2*x",
+      parameters: { "args?": "object", "result?": "object" },
+      returns: { ok: "boolean", score: "number", notes: "string" },
+      input: { prompt: "judge", args: {} },
+      createdAt: "2026-12-25T00:00:00.000Z",
+    },
+    `import { ctx } from "@trama-dev/runtime";\nconst a = (ctx.input.args ?? {}) as any;\nconst ok = Number(a?.result?.y) === Number(a?.args?.x) * 2;\nawait ctx.done({ ok, score: ok ? 1 : 0, notes: ok ? "exact" : "wrong" });\n`
+  );
+  const archNotesFile = join(it.agentDir, "arch-diags.json");
+  writeJson(archNotesFile, []);
+  makeMiniProj(
+    "cost-architect",
+    {
+      description: "Mock architect that first overspends 3x calls, then slims to 1x call on cost-violation retry",
+      parameters: { "task?": "string", "turns?": "number" },
+      returns: { summary: "string" },
+      input: { prompt: "evolve", args: {} },
+      createdAt: "2026-12-25T00:00:00.000Z",
+    },
+    `import { readFileSync, writeFileSync } from "node:fs";
+import { ctx, workspace } from "@trama-dev/runtime";
+const task = String((ctx.input.args as any)?.task ?? "");
+const logPath = ${JSON.stringify(archNotesFile)};
+const seen = JSON.parse(readFileSync(logPath, "utf-8"));
+seen.push(task);
+writeFileSync(logPath, JSON.stringify(seen));
+if (seen.length === 1) {
+  // Pass 1: fixes accuracy (y = 2*x) BUT makes 2 LLM calls (2.0x baseline cost > atMostCost=1.35x)!
+  await workspace.write("cost-worker/program.ts", \`import { agent, ctx } from "@trama-dev/runtime";
+for (let i = 0; i < 2; i++) await agent.complete({ system: "s", messages: [{ role: "user", content: "heavy" }], tools: [] });
+await ctx.done({ y: Number(ctx.input.args?.x ?? 0) * 2 });
+\`);
+  await ctx.done({ summary: "Fixed accuracy with 2 calls." });
+} else {
+  // Pass 2 (triggered by atMostCost diagnostic!): keeps accuracy (y = 2*x) with 1 LLM call (1.0x <= 1.35x)!
+  await workspace.write("cost-worker/program.ts", \`import { agent, ctx } from "@trama-dev/runtime";
+await agent.complete({ system: "s", messages: [{ role: "user", content: "slim" }], tools: [] });
+await ctx.done({ y: Number(ctx.input.args?.x ?? 0) * 2 });
+\`);
+  await ctx.done({ summary: "Slimmed candidate to 1 call under atMostCost." });
+}
+`
+  );
+
+  const { result: evoOut } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        making: true,
+        args: {
+          project: "cost-worker",
+          check: "cost-judge",
+          inputs: [{ x: 4 }],
+          heldBack: [{ x: 7 }],
+          architect: "cost-architect",
+          trials: 1,
+          atMostCost: 1.35,
+        },
+        timeout: 90_000,
+      })
+    )
+  );
+  assert.equal(evoOut.status, "done", evoOut.reason);
+  assert.equal(evoOut.result.kept, true, JSON.stringify(evoOut.result));
+  const seenPrompts = JSON.parse(readFileSync(archNotesFile, "utf-8"));
+  assert.equal(seenPrompts.length, 2, "atMostCost violation on pass 1 must trigger retryPass inside trials loop");
+  assert.match(seenPrompts[1], /exceeds atMostCost=1\.35× ceiling/);
+});

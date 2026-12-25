@@ -55,6 +55,8 @@ const given = ctx.input.args as {
   auditWhen?: string;
   branchNote?: string;
   branchAtTurn?: string | number;
+  reviewPatchedTree?: boolean | string;
+  verifyCommand?: string;
   dryRun?: boolean | string;
 };
 /**
@@ -81,6 +83,8 @@ const AUDIT_WITH = typeof given.auditWith === "string" && given.auditWith.trim()
 const AUDIT_MODEL = typeof given.auditModel === "string" && given.auditModel.trim() !== "" ? given.auditModel.trim() : undefined;
 const BRANCH_NOTE = typeof given.branchNote === "string" && given.branchNote.trim() !== "" ? given.branchNote.trim() : undefined;
 const BRANCH_AT_TURN = Math.max(1, Math.floor(Number(given.branchAtTurn ?? 2) || 2));
+const REVIEW_PATCHED_TREE = given.reviewPatchedTree === true || given.reviewPatchedTree === "true";
+const GIVEN_VERIFY_CMD = typeof given.verifyCommand === "string" && given.verifyCommand.trim() !== "" ? given.verifyCommand.trim() : undefined;
 const AUDIT_WHEN: "always" | "adaptive" = await (async () => {
   const w = given.auditWhen;
   if (w === undefined || w === "" || w === "always") return "always";
@@ -219,8 +223,8 @@ const saveSnapshot = async (name: string): Promise<number> => {
   if (name === "initial") initialTarSaved = true;
   return cur.size;
 };
-async function done(): Promise<{ changed: string[]; made: string[]; gone: string[] }> {
-  const now = await sums();
+async function done(snapshot?: Map<string, string>): Promise<{ changed: string[]; made: string[]; gone: string[] }> {
+  const now = snapshot ?? await sums();
   return {
     changed: [...now].filter(([path, sum]) => began.has(path) && began.get(path) !== sum).map(([path]) => path).sort(),
     made: [...now.keys()].filter((path) => !began.has(path)).sort(),
@@ -366,11 +370,11 @@ const mine: Tool[] = [
     name: "finish", description: "Say that the task is done, and in a few words what was done. This ends your work.",
     parameters: { summary: "string" },
     run: async ({ summary }) => {
-      if (BRANCH_NOTE !== undefined && !branchNoteSent && asked < BRANCH_AT_TURN) {
-        return `Draft settlement noted (${summary}); continuing into post-patch verification branch.`;
-      }
       const objection = beforeFinish === undefined ? undefined : await beforeFinish(summary);
       if (objection !== undefined) throw new Error(objection);
+      if (BRANCH_NOTE !== undefined && !branchNoteSent && asked < BRANCH_AT_TURN) {
+        return `Draft settlement verified (${summary}); continuing into post-patch verification branch.`;
+      }
       finished = summary;
       return "noted";
     },
@@ -824,6 +828,31 @@ async function adaptiveHeadroom(): Promise<{ callsLeft: number; tokensLeft?: num
   };
 }
 
+const verifyCommand = ADAPTIVE && codebase === workspace
+  ? GIVEN_VERIFY_CMD || (await readRealNpmTestScript() !== undefined ? "npm test" : undefined)
+  : undefined;
+let verifiedSnapshot: Map<string, string> | undefined;
+let verificationPassed = false;
+let verificationText = "";
+
+const snapshotEquals = (a: Map<string, string>, b: Map<string, string>): boolean =>
+  a.size === b.size && [...a].every(([p, sum]) => b.get(p) === sum);
+
+async function verifySnapshot(snapshot: Map<string, string>): Promise<string> {
+  if (!verifyCommand) return "";
+  if (verifiedSnapshot && snapshotEquals(snapshot, verifiedSnapshot)) return "";
+  const ran = await codebase.shell(verifyCommand, { timeout: 60_000 });
+  verificationPassed = !ran.timedOut && ran.exitCode === 0;
+  const output = shown(ran);
+  const detail = output.length <= 3_500
+    ? output
+    : `${output.slice(0, 1_750)}\n[… middle of test output omitted (${output.length - 3_400} chars) …]\n${output.slice(-1_650)}`;
+  verificationText = `[Configured suite: ${verifyCommand} — ${ran.timedOut ? "timed out" : verificationPassed ? "passed" : "failed"}]\n${detail}`;
+  verifiedSnapshot = snapshot;
+  if (verificationPassed) lastPassVerifySeq = ++opSeq;
+  return verificationText;
+}
+
 if (AUDIT_WITH !== undefined || ADAPTIVE) {
   const runner = AUDIT_WITH !== undefined ? await import("@trama-dev/runtime/runner") : undefined;
   let auditDir: string | undefined;
@@ -842,7 +871,8 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
   let approvedAt: string | undefined, rejectedAt: string | undefined, lastFindings: string[] = [];
 
   beforeFinish = async (summaryText) => {
-    const { changed, made, gone } = await done();
+    const snapshot = await sums();
+    const { changed, made, gone } = await done(snapshot);
     if (changed.length === 0 && made.length === 0 && gone.length === 0) return undefined;
 
     // Query exact effective budget headroom (own budget + parent budget + reserves) via ctx.usage().
@@ -863,7 +893,13 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
         tier1Count += 1;
         return `Not finished yet (local pre-check): remove temporary/debug file(s) from the workspace before finishing (${scratch.join(", ")}), re-verify tests, and call finish again.`;
       }
-      if (lastEditSeq > lastPassVerifySeq) {
+      if (verifyCommand !== undefined) {
+        await verifySnapshot(snapshot);
+        if (!verificationPassed) {
+          tier1Count += 1;
+          return `Not finished yet (local test check — 0 model calls spent): the configured suite failed after your latest edits:\n\n${verificationText}\n\nFix the failing behavior and call finish again.`;
+        }
+      } else if (lastEditSeq > lastPassVerifySeq) {
         const testScript = await readRealNpmTestScript();
         if (testScript !== undefined) {
           const ran = await codebase.shell("npm test", { timeout: 60_000 });
@@ -1089,6 +1125,9 @@ async function shorten(characters: number): Promise<void> {
   if (can >= characters) { await forget(characters); forgotten += 1; } else { await sumUp(); summed += 1; }
 }
 
+let architectureContext = "", visibleContext = "";
+const fullSrcPreloaded = compactSrcContents.size > 0 && compactSrcContents.size === srcFiles.length && totalCompactSrcChars <= PRELOAD_SRC_CHAR_CAP;
+
 async function buildInitialTurnContent(): Promise<string> {
   if (!ADAPTIVE || codebase !== workspace || !began.has("package.json")) return task;
   const sections: string[] = [task];
@@ -1111,17 +1150,21 @@ async function buildInitialTurnContent(): Promise<string> {
         const docText = await codebase.read(docName);
         archDocText = docText;
         seenSrc.add(docName);
+        architectureContext = `[${docName}]\n${cutTo(docText, 14_000)}`;
         sections.push(`[${docName}]\n${cutTo(docText, 6_500)}`);
         break;
       } catch { /* unreadable doc */ }
     }
   }
   let initialTestOutput = "";
-  const testScript = await readRealNpmTestScript();
-  if (testScript !== undefined) {
-    const ran = await codebase.shell("npm test", { timeout: 30_000 });
+  if (verifyCommand !== undefined) {
+    const ran = await codebase.shell(verifyCommand, { timeout: 30_000 });
+    verificationPassed = !ran.timedOut && ran.exitCode === 0;
     initialTestOutput = shown(ran);
-    sections.push(`[Initial \`npm test\` ($0 pre-check)]\n${cutTo(initialTestOutput, 3_500)}`);
+    verificationText = `[Configured suite: ${verifyCommand} — ${ran.timedOut ? "timed out" : verificationPassed ? "passed" : "failed"}]\n${cutTo(initialTestOutput, 3_500)}`;
+    verifiedSnapshot = began;
+    if (verificationPassed) lastPassVerifySeq = ++opSeq;
+    sections.push(`[Initial \`${verifyCommand}\` ($0 pre-check)]\n${cutTo(initialTestOutput, 3_500)}`);
   }
   let visibleTestText = "";
   const testFiles = allPaths.filter((p) => /^(?:test|tests)\/.*\.(?:test|spec)\.(?:[cm]?js|[cm]?ts)$/.test(p)).slice(0, 3);
@@ -1139,7 +1182,8 @@ async function buildInitialTurnContent(): Promise<string> {
     }
     if (testChunks.length > 0) {
       visibleTestText = testChunks.join("\n\n");
-      sections.push(`[Visible tests]\n${visibleTestText}`);
+      visibleContext = `[Visible tests]\n${visibleTestText}`;
+      sections.push(visibleContext);
     }
   }
   if (parsedMods.size > 0) {
@@ -1147,7 +1191,7 @@ async function buildInitialTurnContent(): Promise<string> {
   }
   // Size-guarded src/ preload: preload full src/ when compact (<= 40 files and <= 48,000 chars total);
   // on larger barrel-routed codebases, inject the $0 barrel-resolved active dependency map + top directory-diverse active modules.
-  if (compactSrcContents.size > 0 && compactSrcContents.size === srcFiles.length && totalCompactSrcChars <= PRELOAD_SRC_CHAR_CAP) {
+  if (fullSrcPreloaded) {
     const chunks: string[] = [];
     for (const [p, text] of compactSrcContents) {
       seenSrc.add(p);
@@ -1199,6 +1243,67 @@ async function buildInitialTurnContent(): Promise<string> {
   return sections.join("\n\n");
 }
 
+const isPureBarrelMod = (p: string): boolean => {
+  const mod = parsedMods.get(p);
+  if (!mod) return false;
+  return mod.exports.size === 0 && (mod.stars.length > 0 || mod.aliases.size > 0);
+};
+
+async function buildPatchedReviewContent(directive: string): Promise<string> {
+  const cur = await sums();
+  const { changed, made, gone } = await done(cur);
+  await verifySnapshot(cur);
+  const touched = [...changed, ...made, ...gone];
+  const edits = new Set(touched);
+  const eligible = (p: string) => cur.has(p) && /\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/.test(p) && (edits.has(p) || !isPureBarrelMod(p));
+  const neighbors = new Set(touched.flatMap((p) => [...(srcNeighbors.get(p) ?? [])]).filter((p) => !edits.has(p)));
+  const active = [...new Set([...linkedSrcFiles, ...srcFiles])].filter((p) => eligible(p) && !edits.has(p));
+  // Select a representative untouched owner module for each documented invariant section so disconnected cross-layer invariants are surfaced cleanly.
+  const owners = new Set<string>();
+  for (const section of architectureContext.split(/\n(?=\s*#{1,6}\s|\s*[-*]\s)/).slice(0, 100)) {
+    const words = new Set(section.match(/[\w$]{4,}/g) ?? []);
+    const cited = active.filter(
+      (p) => section.includes(p) || [...(parsedMods.get(p)?.exports ?? [])].some((n) => n !== "default" && words.has(n)),
+    );
+    const owner = cited.find((p) => !owners.has(p));
+    if (owner) owners.add(owner);
+  }
+  const residual = [...new Set([...owners, ...neighbors, ...active])].filter(eligible);
+  const snippets: string[] = [];
+  const included = new Set<string>();
+  async function takeSnippets(paths: string[], budget: number, label: string): Promise<number> {
+    for (const p of paths.slice(0, 80)) {
+      if (included.has(p)) continue;
+      const text = cur.get(p) === began.get(p)
+        ? (parsedMods.get(p)?.text ?? await codebase.read(p).catch(() => undefined))
+        : await codebase.read(p).catch(() => undefined);
+      if (text === undefined || text.length > 12_000) continue;
+      const chunk = `===== ${p} [${label}]\n${text}`;
+      if (chunk.length + 2 > budget) continue;
+      budget -= chunk.length + 2;
+      snippets.push(chunk);
+      included.add(p);
+      seenSrc.add(p);
+      if (budget < 200) break;
+    }
+    return budget;
+  }
+  const draft = touched.filter(eligible);
+  const spare = await takeSnippets(draft, 21_000, "draft edit");
+  await takeSnippets(residual, 29_000 + spare, "unchanged");
+  return [
+    task,
+    `[Forked trajectory directive]: ${directive}`,
+    architectureContext,
+    visibleContext,
+    verificationText,
+    `[Draft already applied] changed: ${changed.join(", ") || "none"}; added: ${made.join(", ") || "none"}; deleted: ${gone.join(", ") || "none"}`,
+    "Check what the visible examples omit: tie each suspected defect to a specific documented guarantee and trace one failing sequence end-to-end (including repeated operations, rollback/restore, negative/boundary values, downstream readers, and nested callee complexity on hot paths). Prioritize untouched coupled implementations and multi-operation interleaves. Batch any missing reads and apply concrete supported fixes directly rather than ending the final call with a plan.",
+    `[Remaining active modules not preloaded; read only as needed] ${[...draft, ...residual].filter((p) => !included.has(p)).slice(0, 35).join(", ") || "none"}`,
+    `[Current source]\n${snippets.join("\n\n")}`,
+  ].filter(Boolean).join("\n\n");
+}
+
 const messages: ModelMessage[] = [{ role: "user", content: await buildInitialTurnContent() }];
 // (`FIXED`: how many characters every request has beside its conversation — what the model is told to be, and its
 // tools; `sent`: how many a request was in all when the model was last asked; `perToken`: how many of them a token
@@ -1236,14 +1341,19 @@ while (finished === undefined) {
   asked += 1;
   if (BRANCH_NOTE !== undefined && !branchNoteSent && asked >= BRANCH_AT_TURN) {
     branchNoteSent = true;
-    const noteText = `[Forked trajectory directive]: ${BRANCH_NOTE}`;
-    const lastMsg = messages.at(-1);
-    if (lastMsg && lastMsg.role === "toolResult" && typeof lastMsg.content === "string") {
-      lastMsg.content += `\n\n${noteText}`;
-    } else if (lastMsg && lastMsg.role === "user" && typeof lastMsg.content === "string") {
-      lastMsg.content += `\n\n${noteText}`;
+    if (REVIEW_PATCHED_TREE && ADAPTIVE && codebase === workspace && !fullSrcPreloaded) {
+      const cleanPacket = await buildPatchedReviewContent(BRANCH_NOTE);
+      messages.splice(0, messages.length, { role: "user", content: cleanPacket });
     } else {
-      messages.push({ role: "user", content: noteText });
+      const noteText = `[Forked trajectory directive]: ${BRANCH_NOTE}`;
+      const lastMsg = messages.at(-1);
+      if (lastMsg && lastMsg.role === "toolResult" && typeof lastMsg.content === "string") {
+        lastMsg.content += `\n\n${noteText}`;
+      } else if (lastMsg && lastMsg.role === "user" && typeof lastMsg.content === "string") {
+        lastMsg.content += `\n\n${noteText}`;
+      } else {
+        messages.push({ role: "user", content: noteText });
+      }
     }
   }
   sent = FIXED + JSON.stringify(messages).length;
@@ -1338,12 +1448,22 @@ while (finished === undefined) {
     messages.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: said, isError: failed });
   }
   if (ADAPTIVE && finished === undefined) {
+    if (verifyCommand !== undefined && calls.some((c) => c.name === "write" || c.name === "edit" || c.name === "checkpoint")) {
+      const snapOut = await verifySnapshot(await sums());
+      const last = messages.at(-1);
+      if (snapOut && last && last.role === "toolResult" && typeof last.content === "string") {
+        last.content += `\n\n${snapOut}`;
+      }
+    }
     const headroom = await adaptiveHeadroom();
     if (headroom.callsLeft >= 0 && headroom.callsLeft <= 4) {
       const last = messages.at(-1);
       const tokenNote = headroom.tokensLeft !== undefined ? `, ${headroom.tokensLeft} tokens remaining` : "";
       const costNote = headroom.costLeft !== undefined ? `, $${headroom.costLeft.toFixed(4)} remaining` : "";
-      const notice = `\n\n[Harness notice: ~${Math.max(1, headroom.callsLeft)} effective turn${Math.max(1, headroom.callsLeft) === 1 ? "" : "s"} remaining across run & budget caps${tokenNote}${costNote}. Wrap up edits and call finish now (${AUDIT_WITH ? `${AUDIT_WITH} and ` : ""}test verification run automatically on finish).]`;
+      const closing = headroom.callsLeft <= 1
+        ? " Apply any ready fixes in the next tool batch and call finish; do not spend your final call only reporting."
+        : ` Wrap up edits and call finish (${AUDIT_WITH ? `${AUDIT_WITH} and ` : ""}test verification run automatically on finish).`;
+      const notice = `\n\n[Harness notice: ~${Math.max(1, headroom.callsLeft)} effective turn${Math.max(1, headroom.callsLeft) === 1 ? "" : "s"} remaining across run & budget caps${tokenNote}${costNote}.${closing}]`;
       if (last && last.role === "toolResult" && typeof last.content === "string") last.content += notice;
     }
   }

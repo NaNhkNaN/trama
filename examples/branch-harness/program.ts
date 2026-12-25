@@ -28,6 +28,7 @@ const given = ctx.input.args as {
   turns?: number | string;
   branches?: number | string;
   forkMode?: string;
+  forkWhen?: string;
   forkAfterModelCalls?: number | string;
   trunkCalls?: number | string;
   branchCalls?: number | string;
@@ -89,10 +90,19 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       : explicitForkAfter !== undefined
         ? "early"
         : "post-patch";
+  const rawForkWhen = typeof given.forkWhen === "string" ? given.forkWhen.trim().toLowerCase() : "";
+  const forkWhen: "always" | "adaptive" = rawForkWhen === "adaptive" ? "adaptive" : "always";
   const useArbiter = !(given.arbiter === false || given.arbiter === "false");
   const modelOpt = typeof given.model === "string" && given.model.trim() !== "" ? given.model.trim() : undefined;
   const judgeModelOpt = typeof given.judgeModel === "string" && given.judgeModel.trim() !== "" ? given.judgeModel.trim() : modelOpt;
   const baseTurns = given.turns !== undefined ? Math.max(2, Math.floor(Number(given.turns) || 10)) : undefined;
+  const workerDesc = await runner.describeProject(WORKER_NAME).catch(() => null);
+  const workerParamKeys = new Set(
+    workerDesc?.parameters && typeof workerDesc.parameters === "object"
+      ? Object.keys(workerDesc.parameters).map((k) => k.replace(/\?$/, ""))
+      : [],
+  );
+  const workerAccepts = (param: string): boolean => workerParamKeys.size === 0 || workerParamKeys.has(param);
   const baseWorkerArgs: Record<string, unknown> = {
     auditWhen: "adaptive",
     ...(given.workerArgs && typeof given.workerArgs === "object" && !Array.isArray(given.workerArgs) ? given.workerArgs : {}),
@@ -101,8 +111,8 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
   };
 
   const POST_PATCH_DIRECTIVES = [
-    "Post-Patch Adversarial Verification & Residual Invariant Sweep: Your draft patch from the trunk turns is already applied in this workspace and passes visible tests, BUT passing visible tests often masks 1-3 silent cross-layer defects in unedited barrel-linked neighbors. Do NOT undo working fixes unless a concrete probe proves them faulty. Instead: (1) inspect unread active barrel-linked caller/callee/storage/index modules adjacent to your edited files, (2) run a decisive multi-invariant `node --input-type=module -e` probe testing ARCHITECTURE.md guarantees (rollback/savepoint restoring all derived indexes & counters, epoch/schema fences, signed negative deltas, tie-breaks, empty/boundary inputs, and large-N O(1)/O(log N) hot paths), (3) patch ONLY concrete verified residual defects, re-run `npm test`, and call `finish`.",
-    "Post-Patch State-Machine & Complexity Stress Branch: Starting from your current working patch, stress-test multi-step state interleaves (20+ mixed apply/update/savepoint/mutate/rollback/compact operations) and N=5,000+ complexity bounds via a `/tmp` or `node -e` probe. Fix any concrete invariant or complexity violation uncovered, verify `npm test` passes, and call `finish`.",
+    "Review the current draft as a fresh maintainer. If the suite is red, repair its root cause first. If green, hunt for documented guarantees the visible suite does not exercise: trace state changes through producers, readers, rollback/restore & error paths, epoch/schema fences, negative/boundary values, and derived indexes, and count nested callee work on hot paths. Read missing coupled implementations or run a focused `node --input-type=module -e` probe where needed, batch concrete fixes, keep working draft edits intact, and call `finish`.",
+    "Independently stress-test documented multi-step state transitions (20+ mixed apply/update/savepoint/mutate/rollback/compact operations) and asymptotic large-N bounds not exercised by visible tests. Fix concrete violations, including in already-edited files if needed, verify tests pass, and call `finish`.",
   ];
   const EARLY_DIRECTIVES = [
     "Branch 2 (Cross-Layer Invariant & Edge-Case Sweep): A passing visible test typically covers only the surface symptom while 2-4 silent defects remain across coupled barrel-linked modules. Systematically read the remaining active barrel-linked modules not yet edited, audit every invariant in ARCHITECTURE.md (state/index sync on update & delete, nested rollback/restore cloning, tie-break & negative-number ordering, boundary conditions, and O(1)/O(log N) complexity bounds without full rescans), write a quick multi-invariant `node --input-type=module -e` verification probe alongside `npm test`, fix all silent deviations, and call finish.",
@@ -191,6 +201,13 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       let testOk = verifyCmd === undefined;
       if (verifyCmd !== undefined && allTouched.length > 0 && !protectedTouched) {
         const ran = await tools.shell(`cd ${qShell(dir)} && ${verifyCmd}`, { timeout: 60_000 });
+        const afterTest = await sumsAt(dir);
+        if (afterTest.size !== now.size || [...now].some(([p, sum]) => afterTest.get(p) !== sum)) {
+          return {
+            name, dir, status, testOk: false, protectedTouched: true, scratchLeft, sums: now,
+            changed, made, gone, replayedModelCalls, isTrunk: name === "branch-1", pureAdditiveOverTrunk: false,
+          };
+        }
         testOk = !ran.timedOut && ran.exitCode === 0;
       } else if (allTouched.length === 0) {
         testOk = false;
@@ -225,14 +242,22 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       return aPaths.every((p, i) => p === bPaths[i] && a.sums.get(p) === b.sums.get(p));
     };
 
-    const diffAgainstInitial = async (cand: CandidateEval, maxChars = 14_000): Promise<string> => {
-      const touched = [...cand.changed, ...cand.made].slice(0, 14);
-      if (touched.length === 0 && cand.gone.length === 0) return "(no file changes)";
+    const candidateDiff = async (
+      cand: CandidateEval,
+      fromDir: string,
+      fromSums: Map<string, string>,
+      maxChars = 14_000,
+    ): Promise<string> => {
+      const paths = [...new Set([...fromSums.keys(), ...cand.sums.keys()])]
+        .filter((p) => fromSums.get(p) !== cand.sums.get(p))
+        .sort();
+      if (paths.length === 0) return "(no file changes)";
+      const touched = paths.slice(0, 14);
       const parts: string[] = [];
       let total = 0;
       for (const rel of touched) {
         const r = await tools.shell(
-          `diff -u ${qShell(`${targetDir}/${rel}`)} ${qShell(`${cand.dir}/${rel}`)} 2>/dev/null || diff -u /dev/null ${qShell(`${cand.dir}/${rel}`)} 2>/dev/null || true`,
+          `diff -u --label ${qShell(`before/${rel}`)} --label ${qShell(`after/${rel}`)} -- ${qShell(fromSums.has(rel) ? `${fromDir}/${rel}` : "/dev/null")} ${qShell(cand.sums.has(rel) ? `${cand.dir}/${rel}` : "/dev/null")}`,
           { timeout: 15_000 },
         );
         const chunk = r.stdout.trim();
@@ -242,7 +267,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         parts.push(clipped);
         total += clipped.length;
       }
-      if (cand.gone.length > 0) parts.push(`Deleted files: ${cand.gone.join(", ")}`);
+      if (parts.length < paths.length) parts.push(`[Changed paths; some diffs omitted] ${paths.slice(0, 35).join(", ")}`);
       return parts.join("\n\n") || "(binary or empty diff)";
     };
 
@@ -250,14 +275,14 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
      * Clean-context pairwise diff arbitration when two passing candidates have conflicting edits:
      * 1. If `judgeWith` is configured and >= 2 calls remain (or 1 call/cand), run `judgeWith` on each candidate;
      * 2. Otherwise, if `useArbiter` and >= 1 model call + >= 12,000 tokens remain, ask a single clean-context
-     *    `agent.complete({ tools: [] })` arbiter to compare `diff(A)` vs `diff(B)` against ARCHITECTURE.md & task.
+     *    `agent.complete({ tools: [] })` arbiter to compare `diff(initial -> A)` + `diff(A -> B)` against ARCHITECTURE.md & task.
      */
     const arbitrateConflict = async (candA: CandidateEval, candB: CandidateEval): Promise<{ chosen: CandidateEval; usedArbiter: boolean }> => {
       const u = await ctx.usage();
       const callsLeft = u.remaining.calls;
       const tokensLeft = u.remaining.tokens;
 
-      if (judgeDir !== undefined && (callsLeft === undefined || callsLeft >= 2)) {
+      if (useArbiter && judgeDir !== undefined && (callsLeft === undefined || callsLeft >= 2)) {
         const runJudgeOn = async (c: CandidateEval) => {
           const perJudgeCalls = callsLeft !== undefined ? Math.max(1, Math.floor(callsLeft / 2)) : 2;
           const res = await runner.runProgram({
@@ -293,13 +318,16 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             if (rd) { archDoc = rd.slice(0, 6_000); break; }
           }
         }
-        const [diffA, diffB] = await Promise.all([diffAgainstInitial(candA), diffAgainstInitial(candB)]);
+        const [diffA, deltaAB] = await Promise.all([
+          candidateDiff(candA, targetDir, initialSums, 9_000),
+          candidateDiff(candB, candA.dir, candA.sums, 14_000),
+        ]);
         const sys = "You are a clean-context software patch arbiter. Both Candidate A and Candidate B pass the visible test suite, so you must judge silent cross-module invariants, state-machine/rollback completeness, schema/epoch & negative-number edge cases, asymptotic complexity, and absence of regressions. End your response with `VERDICT: A` or `VERDICT: B`.";
         const ask = [
           `[Task]\n${task}`,
           ...(archDoc ? [`[Architecture & Invariants]\n${archDoc}`] : []),
           `[Candidate A (${candA.name}: ${candA.changed.length} files changed)]\n${diffA}`,
-          `[Candidate B (${candB.name}: ${candB.changed.length} files changed)]\n${diffB}`,
+          `[Delta from Candidate A to Candidate B (${candB.name}); apply this diff to A, not to the original]\n${deltaAB}`,
           `Compare Candidate A and Candidate B strictly on correctness across silent invariants and edge cases (prefer the candidate that fixes genuine cross-module defects without introducing regressions or partial hacks; if Candidate B's extra changes look speculative or break an invariant Candidate A preserved, choose A). Reply briefly (<= 6 lines) and end with \`VERDICT: A\` or \`VERDICT: B\`.`,
         ].join("\n\n");
         try {
@@ -307,7 +335,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             system: sys,
             messages: [{ role: "user", content: ask }],
             tools: [],
-            maxTokens: 600,
+            maxTokens: 900,
             ...(judgeModelOpt !== undefined && { model: judgeModelOpt }),
           });
           const text = reply.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
@@ -332,16 +360,24 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     const remTotal = usage0.remaining.calls;
     const explicitTrunkCalls = given.trunkCalls !== undefined ? Math.max(1, Math.floor(Number(given.trunkCalls))) : undefined;
     const explicitBranchCalls = given.branchCalls !== undefined ? Math.max(1, Math.floor(Number(given.branchCalls))) : undefined;
+    // Conditionally preserve 1 live call for conflicting passing patches when >= 6 total calls are available
+    // (e.g. 7 calls -> 4 trunk + 2 post-patch branch + 1 arbiter; if trunk fails its test gate, release that call to the repair fork).
+    const reserveForConflict = useArbiter &&
+      forkMode === "post-patch" &&
+      branchCount >= 2 &&
+      remTotal !== undefined &&
+      Number.isFinite(remTotal) &&
+      remTotal >= 6 &&
+      explicitTrunkCalls === undefined &&
+      explicitBranchCalls === undefined;
     let trunkCalls = explicitTrunkCalls;
     let perBranchCalls = explicitBranchCalls;
     if (trunkCalls === undefined && remTotal !== undefined && Number.isFinite(remTotal)) {
       if (branchCount === 1 || remTotal <= 3) {
         trunkCalls = remTotal;
       } else if (forkMode === "post-patch") {
-        // Post-patch geometry: give the trunk deep sequential headroom (e.g. 5 of 7 calls) to complete multi-fault edits;
-        // Branch 2 inherits all K<=5 trunk turns at $0.00 via `forkFrom` and uses the remaining 2+ calls for post-patch verification/sweeps.
         const postPatchReserve = Math.min(2 * (branchCount - 1), Math.max(1, Math.floor(remTotal * 0.32)));
-        trunkCalls = Math.max(2, remTotal - postPatchReserve);
+        trunkCalls = Math.max(2, remTotal - postPatchReserve - Number(reserveForConflict));
       } else {
         // Early-fork geometry: split trunk ~ceil((remTotal + 1) / branchCount) (e.g. 4 + 3 at remTotal=7, B=2).
         trunkCalls = Math.max(2, Math.ceil((remTotal + 1) / branchCount));
@@ -372,13 +408,41 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     const candidates: CandidateEval[] = [trunkEval];
     let totalReplayedModelCalls = 0;
 
+    // Adaptive $0 compute-routing check: when `forkWhen === "adaptive"`, skip spawning `branch-2` if a compact codebase's
+    // trunk finished cleanly (`done`, no budget exhaustion), passed its test suite without protected/scratch violations,
+    // and already read or edited every `src/` module in the repository (zero uninspected coupled modules left to sweep).
+    const allRepoSrc = [...initialSums.keys()].filter((p) => /^src\/.*\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/.test(p));
+    const seenByTrunk = new Set<string>([
+      ...(trunkDigest?.filesRead ?? []),
+      ...(trunkDigest?.filesWritten ?? []),
+      ...trunkEval.changed,
+    ].map((p) => p.replace(/^\.\//, "")));
+    const unseenRepoSrc = allRepoSrc.filter((p) => !seenByTrunk.has(p));
+    const trunkSummary = typeof (trunkRes.result as Record<string, unknown> | undefined)?.summary === "string"
+      ? String((trunkRes.result as Record<string, unknown>).summary)
+      : "";
+    const trunkForcedCutoff = /^(?:Model budget reached|Turn limit)\b/i.test(trunkSummary);
+    const skipAdaptiveFork = forkMode === "post-patch" &&
+      forkWhen === "adaptive" &&
+      trunkRes.status === "done" &&
+      !trunkForcedCutoff &&
+      trunkEval.testOk &&
+      !trunkEval.protectedTouched &&
+      !trunkEval.scratchLeft &&
+      trunkEval.changed.length > 0 &&
+      allRepoSrc.length <= 12 &&
+      unseenRepoSrc.length === 0;
+
     // Determine fork cut point:
     // - "post-patch": replay ALL `trunkModelTurns` (`K`) at $0.00 (including all trunk writes, intercepting any Turn-K `finish` inside `coding-harness` so Turn K+1 continues live on top of the trunk patch!).
     // - "early": replay `explicitForkAfter ?? 1` turns (`modelCalls: 1`) and diverge from Turn 2.
     const forkCut = forkMode === "post-patch"
       ? (explicitForkAfter !== undefined ? Math.min(explicitForkAfter, Math.max(1, trunkModelTurns)) : trunkModelTurns)
       : (explicitForkAfter ?? 1);
-    const canFork = branchCount > 1 && trunkRunId !== undefined && (forkMode === "post-patch" ? trunkModelTurns >= 1 : trunkModelTurns > forkCut);
+    const canFork = !skipAdaptiveFork &&
+      branchCount > 1 &&
+      trunkRunId !== undefined &&
+      (forkMode === "post-patch" ? trunkModelTurns >= 1 : trunkModelTurns > forkCut);
 
     if (canFork) {
       for (let b = 2; b <= branchCount; b++) {
@@ -386,7 +450,15 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         const remNow = uNow.remaining.calls;
         if (remNow !== undefined && remNow < 1) break;
         const remainingBranches = branchCount - b + 1;
-        const autoBranchCap = remNow !== undefined ? Math.max(1, Math.floor(remNow / remainingBranches)) : undefined;
+        const judgeReserve = reserveForConflict &&
+          trunkEval.testOk &&
+          !trunkEval.protectedTouched &&
+          !trunkEval.scratchLeft &&
+          remNow !== undefined &&
+          remNow >= 3
+          ? 1
+          : 0;
+        const autoBranchCap = remNow !== undefined ? Math.max(1, Math.floor((remNow - judgeReserve) / remainingBranches)) : undefined;
         const bCalls = perBranchCalls !== undefined
           ? (remNow !== undefined ? Math.min(perBranchCalls, remNow) : perBranchCalls)
           : autoBranchCap;
@@ -394,6 +466,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         await copyCleanWorkspace(bDir);
         const directive = directives[(b - 2) % directives.length];
         const forkTurnsArg = baseTurns !== undefined ? Math.max(baseTurns, forkCut + (bCalls ?? 4) + 2) : forkCut + (bCalls ?? 4) + 2;
+        const useCleanPostPatchPacket = forkMode === "post-patch" && forkCut === trunkModelTurns && workerAccepts("reviewPatchedTree");
         const forkRes = await runner.runProgram({
           projectDir: workerDir,
           workspaceDir: bDir,
@@ -411,6 +484,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             turns: forkTurnsArg,
             branchNote: directive,
             branchAtTurn: forkCut + 1,
+            ...(useCleanPostPatchPacket && { reviewPatchedTree: true }),
           },
         });
         const forkHist = await runner.readHistory(workerDir, { runs: 1 });
@@ -419,7 +493,14 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         const repModels = forkDig?.forkedFrom?.modelCallsReplayed ?? 0;
         totalReplayedModelCalls += repModels;
         candidates.push(
-          await evaluateCandidateDir(`branch-${b}`, bDir, forkRes.status, repModels, trunkEval.sums, trunkEval.changed),
+          await evaluateCandidateDir(
+            `branch-${b}`,
+            bDir,
+            forkRes.status,
+            repModels,
+            trunkEval.sums,
+            [...trunkEval.changed, ...trunkEval.made, ...trunkEval.gone],
+          ),
         );
       }
     }

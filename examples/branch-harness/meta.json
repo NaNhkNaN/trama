@@ -8,6 +8,7 @@
     "turns?": "number: max turns per branch",
     "branches?": "number: total trajectory branches including the trunk (2..4, default: 2)",
     "forkMode?": "string: \"post-patch\" (default: replay full trunk + edits at $0 for post-patch residual invariant sweep) or \"early\" (fork after Turn 1)",
+    "forkWhen?": "string: \"always\" (default) or \"adaptive\" (skip post-patch fork at $0 when a compact trunk finished cleanly, passed tests, and already inspected every src/ module)",
     "forkAfterModelCalls?": "number: explicit number of initial model turns replayed at $0 across forked branches",
     "trunkCalls?": "number: optional model-call budget cap for branch 1 (trunk)",
     "branchCalls?": "number: optional live model-call budget cap for each forked branch",

@@ -962,7 +962,7 @@ test("confirm: a version that passes is not kept for the runs that chose it alon
     [{ by: "cost" }, /"by" is how a version is found the better: good, or score\./],
     [{ margin: -1 }, /"margin" is by how much a mean score is to be higher: 0 or more\./],
     [{ confirm: 1.5 }, /"confirm" is how many times the runs that decide are made again: 0 or more\./],
-    [{ tell: "nothing" }, /"tell" is which runs the writer is told of: wanting, or all\./],
+    [{ tell: "nothing" }, /"tell" is which runs the writer is told of: wanting, all, traces, or all\+traces\./],
   ]) {
     const { result: refused } = await plain.round({ inputs: [A], ...args });
     assert.equal(refused.status, "failed", JSON.stringify(args));
