@@ -968,3 +968,81 @@ await ctx.done({ plan: String(ctx.state.plan), out: step3, saved: await tools.re
   assert.equal(divDig?.forkedFrom?.diverged, true);
   assert.equal((await replay(pDiverge)).same, true);
 });
+
+test("repaired runs preserve clean starting state across crashed checkpoints, support meta.json replayOnRepair, and replay deterministically when replayed answers echo the project path", async (t) => {
+  const { readFileSync, writeFileSync } = await import("node:fs");
+
+  // 1. From-scratch repair (`replayOnRepair: false`) must NOT double-apply partial `ctx.checkpoint()` writes from crashed attempt 0!
+  const STATEFUL_CRASH = `import { agent, ctx } from "@trama-dev/runtime";
+for (const tag of ["s1", "s2", "s3"]) {
+  await agent.instruct(tag);
+  ctx.state.checkpoints = Number(ctx.state.checkpoints ?? 0) + 1;
+  await ctx.checkpoint();
+}
+const boom: any = undefined;
+await ctx.done({ checkpoints: ctx.state.checkpoints, tail: boom.missing });
+`;
+  const STATEFUL_FIXED = STATEFUL_CRASH.replace(
+    "const boom: any = undefined;\nawait ctx.done({ checkpoints: ctx.state.checkpoints, tail: boom.missing });",
+    'await ctx.done({ checkpoints: ctx.state.checkpoints, tail: "fixed" });',
+  );
+
+  const originalAsk = llm.ask;
+  const originalRepair = llm.repair;
+  t.after(() => {
+    llm.ask = originalAsk;
+    llm.repair = originalRepair;
+  });
+
+  const pCleanScratch = project(t, STATEFUL_CRASH);
+  llm.ask = async (prompt, call) => {
+    call.used?.({ model: "fake/plain", input: 40, output: 10, cacheRead: 0, cacheWrite: 0, cost: 0.001 });
+    return `ok:${prompt}`;
+  };
+  llm.repair = async (_prompt, call) => {
+    call.used?.({ model: "fake/plain", input: 60, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.001 });
+    return STATEFUL_FIXED;
+  };
+  const scratchFixed = await runProgram({
+    projectDir: pCleanScratch,
+    maxRepairAttempts: 1,
+    replayOnRepair: false,
+    budget: { calls: 9 },
+    timeout: 30_000,
+  });
+  assert.equal(scratchFixed.status, "done", scratchFixed.reason);
+  assert.deepEqual(scratchFixed.result, { checkpoints: 3, tail: "fixed" }, "repaired run must begin from pre-crash state rather than doubling checkpoints to 6");
+  assert.equal((await replay(pCleanScratch)).same, true);
+
+  // 2. `meta.json` `"replayOnRepair": true` + Stage-1 answer echoing `projectDir` written to `tools.write` must replay with `same === true` (`attemptPlace` coordinate symmetry)!
+  const ECHO_BROKEN = `import { agent, ctx, tools } from "@trama-dev/runtime";
+const s1 = await agent.instruct("inspect-here");
+await tools.write("artifact.json", JSON.stringify({ note: s1 }));
+const crash: any = null;
+const s2 = await agent.instruct("after:" + crash.nope);
+await ctx.done({ wrote: true, s2 });
+`;
+  const ECHO_FIXED = ECHO_BROKEN.replace('const crash: any = null;\nconst s2 = await agent.instruct("after:" + crash.nope);', 'const s2 = await agent.instruct("after:fixed");');
+  const pEcho = project(t, ECHO_BROKEN);
+  const metaObj = JSON.parse(readFileSync(join(pEcho, "meta.json"), "utf-8"));
+  metaObj.replayOnRepair = true;
+  writeFileSync(join(pEcho, "meta.json"), JSON.stringify(metaObj, null, 2) + "\n");
+
+  let echoAsks = 0;
+  llm.ask = async (prompt) => {
+    echoAsks += 1;
+    // Echo the live `pEcho` directory path inside the Stage-1 LLM reply!
+    return prompt === "inspect-here" ? ` inspected files under ${pEcho}/data ` : `done:${prompt}`;
+  };
+  llm.repair = async () => ECHO_FIXED;
+
+  const echoRes = await runProgram({
+    projectDir: pEcho,
+    maxRepairAttempts: 1,
+    timeout: 30_000,
+  });
+  assert.equal(echoRes.status, "done", echoRes.reason);
+  assert.equal(echoAsks, 2, "meta.json replayOnRepair=true must replay Stage 1 without re-asking the model (1 prefix + 1 live suffix = 2 asks)");
+  const echoReplay = await replay(pEcho);
+  assert.equal(echoReplay.same, true, `expected post-repair replay same===true when Stage-1 answer echoed projectDir, got ${JSON.stringify(echoReplay)}`);
+});

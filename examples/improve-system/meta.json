@@ -17,6 +17,7 @@
     "trials?": "number: in-sandbox diagnostic trial passes on shown inputs before heldBack gating (default: 1)",
     "atMost?": "number: max mean cost/token/call multiple allowed vs baseline",
     "atMostCost?": "number: max mean dollar cost multiple allowed vs baseline",
+    "minScoreDelta?": "number: minimum deciding score gain required to promote when full-task pass count ties (default: 0)",
     "lockEntryModel?": "boolean: forbid changing the entry project's provider/model or direct model overrides (default: false)",
     "frozenProjects?": "json: optional list of project names in the staged system that must not be modified or deleted (e.g. outer driver harnesses when evolving a companion role)",
     "allowPrune?": "boolean: allow pruning/deleting obsolete or harmful companion projects via 2PC deleteProject (default: true)",

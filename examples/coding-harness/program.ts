@@ -56,6 +56,8 @@ const given = ctx.input.args as {
   branchNote?: string;
   branchAtTurn?: string | number;
   reviewPatchedTree?: boolean | string;
+  partitionIndex?: string | number;
+  partitionCount?: string | number;
   verifyCommand?: string;
   dryRun?: boolean | string;
 };
@@ -84,6 +86,12 @@ const AUDIT_MODEL = typeof given.auditModel === "string" && given.auditModel.tri
 const BRANCH_NOTE = typeof given.branchNote === "string" && given.branchNote.trim() !== "" ? given.branchNote.trim() : undefined;
 const BRANCH_AT_TURN = Math.max(1, Math.floor(Number(given.branchAtTurn ?? 2) || 2));
 const REVIEW_PATCHED_TREE = given.reviewPatchedTree === true || given.reviewPatchedTree === "true";
+const PARTITION_COUNT = given.partitionCount !== undefined && given.partitionCount !== ""
+  ? Math.min(4, Math.max(1, Math.floor(Number(given.partitionCount) || 1)))
+  : 1;
+const PARTITION_INDEX = given.partitionIndex !== undefined && given.partitionIndex !== ""
+  ? Math.min(PARTITION_COUNT - 1, Math.max(0, Math.floor(Number(given.partitionIndex) || 0)))
+  : 0;
 const GIVEN_VERIFY_CMD = typeof given.verifyCommand === "string" && given.verifyCommand.trim() !== "" ? given.verifyCommand.trim() : undefined;
 const AUDIT_WHEN: "always" | "adaptive" = await (async () => {
   const w = given.auditWhen;
@@ -1230,6 +1238,100 @@ function riskHints(
   return { text: out.length === 0 ? "" : out.join("\n"), totalSites };
 }
 
+/**
+ * $0 deterministic guarantee ledger (harvested from Trial 32 zero-hint evolution):
+ * maps each mandatory/invariant clause of ARCHITECTURE.md / README.md to its likely owning `src/` modules
+ * via IDF-weighted camelCase/snake_case sub-word overlap across both `parsedMods` and `compactSrcContents`.
+ */
+function guaranteeLedger(
+  docText: string,
+  liveText?: ReadonlyMap<string, string>,
+  maxChars = 4_600,
+): { text: string; rankedOwners: string[]; entries: Array<{ clause: string; owners: string[] }> } {
+  if (!docText) return { text: "", rankedOwners: [], entries: [] };
+  const subWords = (s: string): string[] => {
+    const out: string[] = [];
+    for (const id of s.match(/[A-Za-z_$][\w$]{2,}/g) ?? []) {
+      for (const w of id.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(/[\s_$]+/)) {
+        const lw = w.toLowerCase();
+        if (lw.length >= 4) out.push(lw.length > 6 ? lw.slice(0, 6) : lw.replace(/(?:ing|ed|es|s)$/, ""));
+      }
+    }
+    return out;
+  };
+  const allCandidatePaths = [...new Set([
+    ...parsedMods.keys(),
+    ...compactSrcContents.keys(),
+    ...(liveText ? [...liveText.keys()] : []),
+  ])].filter((p) => p.startsWith("src/") && !isPureBarrelMod(p)).sort();
+  if (allCandidatePaths.length === 0) return { text: "", rankedOwners: [], entries: [] };
+
+  const sets = new Map<string, Set<string>>();
+  const df = new Map<string, number>();
+  for (const f of allCandidatePaths) {
+    const raw = liveText?.get(f) ?? parsedMods.get(f)?.text ?? compactSrcContents.get(f);
+    if (!raw) continue;
+    const set = new Set(subWords(raw));
+    sets.set(f, set);
+    for (const w of set) df.set(w, (df.get(w) ?? 0) + 1);
+  }
+  const files = [...sets.keys()];
+  if (files.length === 0) return { text: "", rankedOwners: [], entries: [] };
+  const N = files.length;
+  const maxDf = Math.max(3, Math.ceil(N * 0.25));
+  const GUAR = /\b(?:must|never|always|exactly|only|at most|at least|should|invariant|guarantee|stable|monotonic|atomic|O\(|unique|ordered|sorted|restore|rollback|reject|throw|epoch|every|each|no more|without)\b/i;
+
+  const lines = docText.split("\n");
+  const outLines: string[] = [];
+  const entries: Array<{ clause: string; owners: string[] }> = [];
+  const ownerWeights = new Map<string, number>();
+  let used = 0, heading = "";
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^#{1,6}\s/.test(line)) {
+      heading = line.replace(/^#+\s*/, "");
+      continue;
+    }
+    const bullet = /^(?:[-*]|\d+[.)])\s+\S/.test(line);
+    if (line.length < 20 || !(bullet || GUAR.test(line))) continue;
+    const words = new Set(subWords(`${line} ${bullet ? heading : ""}`));
+    const scored: Array<[number, string]> = [];
+    for (const f of files) {
+      const base = f.split("/").pop()!;
+      let sc = line.includes(f) || line.includes(base) ? 8 : 0;
+      const fSet = sets.get(f)!;
+      for (const w of words) {
+        if (!fSet.has(w)) continue;
+        const d = df.get(w) ?? N;
+        if (d <= maxDf) sc += Math.log((N + 1) / d);
+      }
+      if (sc >= 2.8) scored.push([sc, f]);
+    }
+    if (scored.length === 0) continue;
+    scored.sort((a, b) => b[0] - a[0] || a[1].localeCompare(b[1]));
+    const owners = scored.slice(0, 3).map(([, f]) => f);
+    const clause = line.replace(/\s+/g, " ").slice(0, 150);
+    const entryLine = `G${outLines.length + 1}. ${clause} -> ${owners.join(", ")}`;
+    if (used + entryLine.length + 1 > maxChars) break;
+    outLines.push(entryLine);
+    entries.push({ clause, owners });
+    owners.forEach((f, idx) => ownerWeights.set(f, (ownerWeights.get(f) ?? 0) + (3 - idx)));
+    used += entryLine.length + 1;
+    if (outLines.length >= 40) break;
+  }
+
+  if (outLines.length === 0) return { text: "", rankedOwners: [], entries: [] };
+  const rankedOwners = [...ownerWeights.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([f]) => f);
+  const text =
+    `[$0 guarantee ledger — documented guarantees mapped to likely owner modules]\n` +
+    `${outLines.join("\n")}\n` +
+    `Audit every ledger guarantee against its owner modules (visible tests typically exercise only 1-2 clauses while silent defects live in coupled owners: comparator tie-breaks, falsy 0/empty handling, derived index sync on update/delete, deep clone on snapshot/restore, epoch/version fences, and hot-path rescan bounds).`;
+  return { text, rankedOwners, entries };
+}
+
 async function buildInitialTurnContent(): Promise<string> {
   if (!ADAPTIVE || codebase !== workspace || !began.has("package.json")) return task;
   const sections: string[] = [task];
@@ -1342,6 +1444,12 @@ async function buildInitialTurnContent(): Promise<string> {
   } else if (srcFiles.length > 0) {
     sections.push(`[Large codebase notice: src/ has ${srcFiles.length} modules — full source preload skipped to preserve context and token budget. Use \`search\` and batched \`read_many\` (or helper programs) to inspect only the relevant call-graph slice and interacting modules.]`);
   }
+  if (archDocText && (parsedMods.size > 0 || compactSrcContents.size > 0)) {
+    try {
+      const ledger = guaranteeLedger(archDocText);
+      if (ledger.text) sections.push(ledger.text);
+    } catch { /* ignore ledger error */ }
+  }
   if (parsedMods.size > 0 || compactSrcContents.size > 0) {
     try {
       const hints = riskHints(3_600).text;
@@ -1408,21 +1516,66 @@ async function buildPatchedReviewContent(directive: string): Promise<string> {
     if (liveText !== undefined) liveOverrides.set(p, liveText);
   }
   let residualHints = "";
-  if (parsedMods.size > 0 || liveOverrides.size > 0) {
+  if (parsedMods.size > 0 || compactSrcContents.size > 0 || liveOverrides.size > 0) {
     try { residualHints = riskHints(2_800, liveOverrides).text; } catch { residualHints = ""; }
   }
-  const spare = await takeSnippets(draft, 21_000, "draft edit");
-  await takeSnippets(residual, 29_000 + spare, "unchanged");
+  const rawArchText = architectureContext.replace(/^\[[^\]]*\]\n/, "");
+  let ledgerInfo: ReturnType<typeof guaranteeLedger> = { text: "", rankedOwners: [], entries: [] };
+  if (rawArchText) {
+    try { ledgerInfo = guaranteeLedger(rawArchText, liveOverrides, 4_200); } catch { /* ignore */ }
+  }
+  // Extract files flagged in residualHints so untouched static-risk owners are prioritized alongside guarantee owners.
+  const riskFlagged = [...new Set((residualHints.match(/\bsrc\/[\w./-]+\.(?:[cm]?js|[cm]?ts|jsx|tsx)\b/g) ?? []))].filter(
+    (p) => eligible(p) && !edits.has(p),
+  );
+  // Group untouched priority owners in subsystem order (`src/s1_...` .. `src/s6_...`) so orthogonal partitions cover disjoint subsystems/owners cleanly.
+  const untouchedPriority = [...new Set([...ledgerInfo.rankedOwners, ...riskFlagged, ...owners, ...neighbors])]
+    .filter((p) => eligible(p) && !edits.has(p))
+    .sort((a, b) => a.localeCompare(b));
+
+  let assignedOwners: string[] = [];
+  let partitionNotice = "";
+  let orderedResidual = [...new Set([...untouchedPriority, ...residual])].filter(eligible);
+  if (PARTITION_COUNT >= 2 && untouchedPriority.length >= 2) {
+    // Contiguous subsystem-aligned block split (`Slice k of K`) so coupled files inside the same subsystem directory stay together in one branch while branches stay 100% file-disjoint!
+    const totalP = untouchedPriority.length;
+    const startIdx = Math.floor((PARTITION_INDEX * totalP) / PARTITION_COUNT);
+    const endIdx = Math.max(startIdx + 1, Math.floor(((PARTITION_INDEX + 1) * totalP) / PARTITION_COUNT));
+    assignedOwners = untouchedPriority.slice(startIdx, Math.min(totalP, endIdx));
+    const assignedSet = new Set(assignedOwners);
+    const otherUntouched = orderedResidual.filter((p) => !assignedSet.has(p));
+    orderedResidual = [...assignedOwners, ...otherUntouched];
+    const assignedClauses = ledgerInfo.entries
+      .filter((e) => e.owners.some((o) => assignedSet.has(o)))
+      .slice(0, 14)
+      .map((e, i) => `  P${i + 1}. ${e.clause} -> ${e.owners.filter((o) => assignedSet.has(o)).join(", ")}`);
+    partitionNotice =
+      `[Assigned orthogonal guarantee-owner partition ${PARTITION_INDEX + 1}/${PARTITION_COUNT} — preloaded below for immediate Turn-1 audit & fix]\n` +
+      `Primary assigned untouched owner modules (${assignedOwners.length}): ${assignedOwners.join(", ")}\n` +
+      (assignedClauses.length > 0 ? `Assigned specification guarantees:\n${assignedClauses.join("\n")}\n` : "") +
+      `Focus your audit and edits on your assigned untouched owner modules above (and their direct helpers) while keeping working draft edits intact so sibling partition branches can be composed cleanly at $0; if your assigned modules already satisfy every guarantee, check remaining risk sites before calling \`finish\`.`;
+  }
+
+  const spare = await takeSnippets(draft, 18_000, "draft edit");
+  const assignedSetForLabel = new Set(assignedOwners);
+  if (assignedOwners.length > 0) {
+    const remAfterAssigned = await takeSnippets(assignedOwners, 22_000 + Math.floor(spare * 0.6), "assigned partition owner");
+    await takeSnippets(orderedResidual.filter((p) => !assignedSetForLabel.has(p)), 10_000 + Math.ceil(spare * 0.4) + remAfterAssigned, "unchanged");
+  } else {
+    await takeSnippets(orderedResidual, 32_000 + spare, "unchanged");
+  }
   return [
     task,
     `[Forked trajectory directive]: ${directive}`,
+    ...(partitionNotice ? [partitionNotice] : []),
     architectureContext,
     visibleContext,
     verificationText,
     `[Draft already applied] changed: ${changed.join(", ") || "none"}; added: ${made.join(", ") || "none"}; deleted: ${gone.join(", ") || "none"}`,
+    ...(ledgerInfo.text ? [ledgerInfo.text] : []),
     ...(residualHints ? [`[Residual $0 static risk sites on patched tree — inspect untouched coupled modules & draft edits]\n${residualHints}`] : []),
-    "Check what the visible examples omit: tie each suspected defect to a specific documented guarantee and trace one failing sequence end-to-end (including repeated operations, rollback/restore, negative/boundary values, downstream readers, and nested callee complexity on hot paths). Where helpful, run a single `node --input-type=module -e ...` shell probe (without modifying `test/`) to falsify suspect invariants, apply concrete supported fixes directly, re-run tests, and call `finish`.",
-    `[Remaining active modules not preloaded; read only as needed] ${[...draft, ...residual].filter((p) => !included.has(p)).slice(0, 35).join(", ") || "none"}`,
+    "Check what the visible examples omit: tie each suspected defect to a specific documented guarantee and trace one failing sequence end-to-end (including repeated operations, rollback/restore, negative/boundary values, downstream readers, and nested callee complexity on hot paths). Apply concrete supported fixes directly (you already have preloaded source above, so you can batch `edit` + `read_many` immediately without wasting turns), verify tests pass, and call `finish`.",
+    `[Remaining active modules not preloaded; read only as needed] ${[...draft, ...orderedResidual].filter((p) => !included.has(p)).slice(0, 35).join(", ") || "none"}`,
     `[Current source]\n${snippets.join("\n\n")}`,
   ].filter(Boolean).join("\n\n");
 }
@@ -1464,7 +1617,7 @@ while (finished === undefined) {
   asked += 1;
   if (BRANCH_NOTE !== undefined && !branchNoteSent && asked >= BRANCH_AT_TURN) {
     branchNoteSent = true;
-    if (REVIEW_PATCHED_TREE && ADAPTIVE && codebase === workspace && !fullSrcPreloaded) {
+    if (REVIEW_PATCHED_TREE && ADAPTIVE && codebase === workspace && (!fullSrcPreloaded || PARTITION_COUNT >= 2)) {
       const cleanPacket = await buildPatchedReviewContent(BRANCH_NOTE);
       messages.splice(0, messages.length, { role: "user", content: cleanPacket });
     } else {

@@ -58,6 +58,8 @@ export interface Recording {
   workspace?: string;
   /** The version the run was of, where it was of one that was named and not of the program as it was. */
   version?: number;
+  /** Parent directory where this attempt actually ran when recorded inside a staging copy (e.g., during repair). */
+  attemptPlace?: string;
   /** The state the attempt began from. */
   state: Record<string, unknown>;
   /** How the attempt ended: null, where it failed. Undefined where the record does not say. */
@@ -201,6 +203,7 @@ export function readRecording(projectDir: string, run?: string): Recording {
     ...(isJsonObject(head.args) && { args: head.args }),
     ...(typeof head.workspace === "string" && { workspace: head.workspace }),
     ...(typeof head.version === "number" && { version: head.version }),
+    ...(was !== undefined && was !== home && { attemptPlace: was }),
     state,
     // (An end that was too large to keep whole is not one another can be held against: the record then does not say.)
     ...(exit && !exit.cuts && !("error" in exit) && { outcome: (exit.outcome ?? null) as ProgramResult | null }),
@@ -409,13 +412,17 @@ export function createReplay(recording: Recording, options: CreateReplayOptions 
   if (isLiveNow) notifyLive();
 
   const { place, workspacePlace } = options;
+  const attemptPlace = recording.attemptPlace;
   const hasPlace = () => place !== undefined && place.from !== "" && place.to !== "" && place.from !== place.to;
+  const hasAttemptPlace = () =>
+    attemptPlace !== undefined && attemptPlace !== "" && place !== undefined && place.to !== "" && attemptPlace !== place.to;
   const hasWsPlace = () =>
     workspacePlace !== undefined && workspacePlace.from !== "" && workspacePlace.to !== "" && workspacePlace.from !== workspacePlace.to;
   const toRecordedCoords = (v: unknown): unknown => {
     let out = v;
     if (hasWsPlace()) out = placed(out, workspacePlace!.from, workspacePlace!.to);
     if (hasPlace()) out = placed(out, place!.from, place!.to);
+    if (hasAttemptPlace()) out = placed(out, attemptPlace!, place!.to);
     return out;
   };
   const toCurrentCoords = (v: unknown): unknown => {

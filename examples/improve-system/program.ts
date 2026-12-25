@@ -82,6 +82,7 @@ const given = ctx.input.args as {
   trials?: unknown;
   atMost?: unknown;
   atMostCost?: unknown;
+  minScoreDelta?: unknown;
   lockEntryModel?: unknown;
   frozenProjects?: unknown;
   allowPrune?: unknown;
@@ -139,6 +140,7 @@ if (given.project === undefined && given.check === undefined) {
     : budgetCalls !== undefined ? Math.max(6, Math.floor(budgetCalls - auditReserveCalls)) : 45;
   const atMost = given.atMost === undefined || given.atMost === "" ? undefined : Number(given.atMost);
   const atMostCost = given.atMostCost === undefined || given.atMostCost === "" ? undefined : Number(given.atMostCost);
+  const minScoreDelta = given.minScoreDelta === undefined || given.minScoreDelta === "" ? 0 : Math.max(0, Number(given.minScoreDelta) || 0);
   const parseBool = (raw: unknown, dflt: boolean): boolean => {
     if (raw === undefined || raw === "") return dflt;
     if (typeof raw === "boolean") return raw;
@@ -904,9 +906,11 @@ if (given.project === undefined && given.check === undefined) {
           const overDollarCap = atMostCost !== undefined && baseDollar > 0 && candDollar > atMostCost * baseDollar;
           const overPrice = overUsageCap || overDollarCap;
 
+          const requiredScoreMargin = Math.max(1e-6, minScoreDelta - 1e-9);
           const strictlyBetterDeciding =
             holdCand.tally.ok * holdBase.tally.of > holdBase.tally.ok * holdCand.tally.of ||
-            (holdCand.tally.ok * holdBase.tally.of === holdBase.tally.ok * holdCand.tally.of && holdCand.tally.score > holdBase.tally.score + 1e-6);
+            (holdCand.tally.ok * holdBase.tally.of === holdBase.tally.ok * holdCand.tally.of &&
+              holdCand.tally.score >= holdBase.tally.score + requiredScoreMargin);
           const sameDeciding =
             heldBack.length > 0 &&
             holdCand.tally.ok * holdBase.tally.of === holdBase.tally.ok * holdCand.tally.of &&

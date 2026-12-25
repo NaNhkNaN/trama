@@ -2325,3 +2325,198 @@ test("coding-harness emits $0 static risk hints and branch-harness executes $0 d
   assert.deepEqual(res2.result.probeArbitration, { probesExtracted: 1, decisiveProbes: 1, scoreA: 1, scoreB: 0 });
   assert.match(readFileSync(join(repo2, "src", "extra", "guard.js"), "utf-8"), /return d;/);
 });
+
+test("coding-harness emits $0 guarantee ledger with orthogonal partitions and branch-harness composes 3-branch post-patch deltas with $0 sub-delta falsification ablation", async (t) => {
+  const { createServer } = await import("node:http");
+  const seenPrompts = [];
+  const provider = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(raw);
+      const msgs = parsed.messages ?? [];
+      const assistantCount = msgs.filter((m) => m.role === "assistant").length;
+      const flatText = msgs
+        .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")))
+        .join("\n");
+      seenPrompts.push(flatText);
+
+      const sendText = (text) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (choices, usage) =>
+          res.write(`data: ${JSON.stringify({ id: "cmpl-stageg", object: "chat.completion.chunk", choices, ...(usage ? { usage } : {}) })}\n\n`);
+        chunk([{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "stop" }]);
+        chunk([], { prompt_tokens: 220, completion_tokens: 80, total_tokens: 300 });
+        res.end("data: [DONE]\n\n");
+      };
+
+      const sendTool = (name, argsObj, callId = `tc-${seenPrompts.length}`) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (choices, usage) =>
+          res.write(`data: ${JSON.stringify({ id: "cmpl-stageg", object: "chat.completion.chunk", choices, ...(usage ? { usage } : {}) })}\n\n`);
+        chunk([{
+          index: 0,
+          delta: {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ index: 0, id: callId, type: "function", function: { name, arguments: JSON.stringify(argsObj) } }],
+          },
+          finish_reason: null,
+        }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+        chunk([], { prompt_tokens: 220, completion_tokens: 60, total_tokens: 280 });
+        res.end("data: [DONE]\n\n");
+      };
+
+      // Clean-context arbiter: emits 2 probes testing BOTH alpha's tie-break fix AND beta's snapshot clone fix + guard!
+      // Note: branch-2 fixes `alpha_order.js` (probe 1 passes!), branch-3 fixes `beta_snap.js` (probe 2 passes!) AND also
+      // introduces a bad speculative edit in `gamma_guard.js` (probe 3 fails on full composed `Trunk + B2 + B3`!).
+      // Thus:
+      //  - `Trunk` (`candA`): passes probe 3 ONLY (`1/3` probes)
+      //  - `Composed (B2 + B3)` (`candB`): passes probes 1 & 2, fails probe 3 (`2/3` probes)
+      //  - `$0` Sub-Delta Ablation (`Composed \ {gamma_guard.js}`): passes ALL `3/3` probes (`3 > max(1, 2)`) and wins!
+      if (flatText.includes("clean-context software patch arbiter")) {
+        return sendText([
+          "```probe",
+          'import assert from "node:assert/strict";',
+          'import { rankPeers } from "./src/s2_alpha/alpha_order.js";',
+          'assert.deepEqual(rankPeers([{ id: "b", score: 5 }, { id: "a", score: 5 }]).map((x) => x.id), ["a", "b"]);',
+          "```",
+          "```probe",
+          'import assert from "node:assert/strict";',
+          'import { cloneSnap } from "./src/s4_beta/beta_snap.js";',
+          "const orig = { items: [1, 2] }; const snap = cloneSnap(orig); orig.items.push(3);",
+          "assert.deepEqual(snap.items, [1, 2]);",
+          "```",
+          "```probe",
+          'import assert from "node:assert/strict";',
+          'import { allowNegativeOffset } from "./src/s5_gamma/gamma_guard.js";',
+          "assert.equal(allowNegativeOffset(-3), -3);",
+          "```",
+          "VERDICT: B",
+        ].join("\n"));
+      }
+
+      const isPartition1 = flatText.includes("partition 1/2");
+      const isPartition2 = flatText.includes("partition 2/2");
+      if (!isPartition1 && !isPartition2) {
+        // Trunk (`branch-1`): fixes visible `s1_core/entry.js` off-by-one in 2 calls
+        if (assistantCount === 0) {
+          return sendTool("edit", {
+            path: "src/s1_core/entry.js",
+            find: "return x + 2;",
+            replace: "return x + 1;",
+          });
+        }
+        return sendTool("finish", { summary: "Fixed visible entry increment." });
+      }
+
+      if (isPartition1) {
+        // `branch-2` (Partition 1/2): fixes tie-break in `src/s2_alpha/alpha_order.js`
+        if (assistantCount === 0) {
+          return sendTool("edit", {
+            path: "src/s2_alpha/alpha_order.js",
+            find: "return b.score - a.score;",
+            replace: "return b.score - a.score || a.id.localeCompare(b.id);",
+          });
+        }
+        return sendTool("finish", { summary: "Added lexicographic tie-break in rankPeers." });
+      }
+
+      // `branch-3` (Partition 2/2): fixes deep-clone in `src/s4_beta/beta_snap.js` AND introduces a bad edit in `src/s5_gamma/gamma_guard.js`
+      if (assistantCount === 0) {
+        return sendTool("edit", {
+          path: "src/s4_beta/beta_snap.js",
+          find: "return { items: state.items };",
+          replace: "return { items: [...state.items] };",
+        });
+      }
+      if (assistantCount === 1) {
+        return sendTool("edit", {
+          path: "src/s5_gamma/gamma_guard.js",
+          find: "return delta;",
+          replace: "return delta < 0 ? 0 : delta;",
+        });
+      }
+      return sendTool("finish", { summary: "Cloned snapshot items and clamped negative offsets." });
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "fake-small", cost: { input: 0.2, output: 0.4, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fake-small", maxRepairAttempts: 0 }));
+
+  const projectsRoot = join(it.agentDir, ".trama", "projects");
+  const at = (name) => join(projectsRoot, name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("coding-harness"), { recursive: true });
+  cpSync(join(REPO_ROOT, "examples", "branch-harness"), at("branch-harness"), { recursive: true });
+
+  const repo = makeTempDir("trama-compose-repo-");
+  t.after(() => cleanupTempDir(repo));
+  for (const sub of ["src/s1_core", "src/s2_alpha", "src/s4_beta", "src/s5_gamma", "test"]) {
+    mkdirSync(join(repo, sub), { recursive: true });
+  }
+  writeJson(join(repo, "package.json"), { name: "compose-demo", type: "module", scripts: { test: "node test/run.mjs" } });
+  writeFileSync(
+    join(repo, "ARCHITECTURE.md"),
+    [
+      "# Architecture Guarantees",
+      "- `stepEntry(x)` must increment `x` by exactly 1.",
+      "- `rankPeers(peers)` must order peers by descending `score` with deterministic ascending `id` tie-breaking.",
+      "- `cloneSnap(state)` must deep-clone `items` so subsequent mutations to `state.items` never mutate snapshots.",
+      "- `allowNegativeOffset(delta)` must preserve negative signed offsets without clamping.",
+    ].join("\n") + "\n",
+  );
+  writeFileSync(join(repo, "src/s1_core/entry.js"), "export function stepEntry(x) {\n  return x + 2;\n}\n");
+  writeFileSync(join(repo, "src/s2_alpha/alpha_order.js"), "export function rankPeers(peers) {\n  return [...peers].sort((a, b) => {\n    return b.score - a.score;\n  });\n}\n");
+  writeFileSync(join(repo, "src/s4_beta/beta_snap.js"), "export function cloneSnap(state) {\n  return { items: state.items };\n}\n");
+  writeFileSync(join(repo, "src/s5_gamma/gamma_guard.js"), "export function allowNegativeOffset(delta) {\n  return delta;\n}\n");
+  writeFileSync(
+    join(repo, "test/run.mjs"),
+    'import assert from "node:assert/strict";\nimport { stepEntry } from "../src/s1_core/entry.js";\nassert.equal(stepEntry(4), 5);\n',
+  );
+
+  const { result: res } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo,
+        budget: { calls: 9 },
+        args: {
+          task: "Satisfy all ARCHITECTURE.md guarantees across modules.",
+          worker: "coding-harness",
+          branches: 3,
+          vetAdditive: true,
+        },
+        timeout: 90_000,
+      }),
+    ),
+  );
+  assert.equal(res.status, "done", res.reason);
+  assert.equal(res.result.branchesRun, 3);
+  assert.equal(res.result.merged, true, `expected 3-branch trunk-relative composition to merge, got ${JSON.stringify(res.result)}`);
+  assert.equal(res.result.arbitrated, true);
+  assert.equal(res.result.winner, "branch-2+branch-3-subdelta");
+  assert.equal(res.result.probeArbitration?.subDeltaRefinements, 1);
+  // Turn 1 included `$0 guarantee ledger` and forks received orthogonal `partition 1/2` and `partition 2/2` packets!
+  assert.ok(seenPrompts.some((p) => p.includes("$0 guarantee ledger")), "Turn 1 must emit $0 guarantee ledger");
+  assert.ok(seenPrompts.some((p) => p.includes("partition 1/2")), "branch-2 must receive orthogonal partition 1/2");
+  assert.ok(seenPrompts.some((p) => p.includes("partition 2/2")), "branch-3 must receive orthogonal partition 2/2");
+  // Final workspace keeps trunk fix + branch-2 alpha fix + branch-3 beta fix, AND drops branch-3's gamma regression!
+  assert.match(readFileSync(join(repo, "src/s1_core/entry.js"), "utf-8"), /x \+ 1/);
+  assert.match(readFileSync(join(repo, "src/s2_alpha/alpha_order.js"), "utf-8"), /localeCompare/);
+  assert.match(readFileSync(join(repo, "src/s4_beta/beta_snap.js"), "utf-8"), /\[\.\.\.state\.items\]/);
+  assert.match(readFileSync(join(repo, "src/s5_gamma/gamma_guard.js"), "utf-8"), /return delta;/);
+});

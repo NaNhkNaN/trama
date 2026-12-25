@@ -1,4 +1,4 @@
-import { readFileSync, statSync, rmSync } from "fs";
+import { existsSync, readFileSync, statSync, rmSync } from "fs";
 import { join, dirname, relative, resolve } from "path";
 import { createHash } from "crypto";
 import type { OutsideAgent } from "./types.js";
@@ -17,7 +17,7 @@ import { checkedEnv, createAllowance } from "./child-process.js";
 import { openJournal, type Journal } from "./journal.js";
 import { messageOf } from "./errors.js";
 import { canonicalJson, isJsonObject } from "./serializable.js";
-import { checkedProjectsDir, checkedRepairAttempts, checkedTimeout, currentProjectsDir, hasProjectMeta, loadProjectConfig, requireProject, saveState, withProjectsDir } from "./project.js";
+import { checkedProjectsDir, checkedRepairAttempts, checkedTimeout, currentProjectsDir, hasProjectMeta, loadProjectConfig, loadState, requireProject, saveState, withProjectsDir } from "./project.js";
 import { ownProgram, OWN_FIXER, resolveRoleProject } from "./own-programs.js";
 import { createBackend, saysOnce, type Backend } from "./runner-backend.js";
 import { contractForVersion, copyToHistory, noteRun, programHashOf, recordAsFound, textOfVersion, versionWith } from "./history.js";
@@ -255,7 +255,13 @@ async function fixedBy(
  * would wait for replies forever. So what a fix writes there is written,
  * whether or not the fix works: like anything a run wrote before it failed.
  */
-async function tryFix(options: ExecuteOptions, staged: Staged, fixed: string, attempt: number): Promise<RunOnceResult> {
+async function tryFix(
+  options: ExecuteOptions,
+  staged: Staged,
+  fixed: string,
+  attempt: number,
+  began?: { state: Record<string, unknown>; hadFile: boolean },
+): Promise<RunOnceResult> {
   const { projectDir } = options;
   const { copy: stagedProject, held, before } = staged;
   const itsPlace = staged.program.listed;
@@ -291,6 +297,16 @@ async function tryFix(options: ExecuteOptions, staged: Staged, fixed: string, at
       repairReplay = undefined;
       repairInitialState = undefined;
     }
+  }
+  // When restarting a repaired attempt from scratch (`!repairReplay`) and the fixer did not intentionally edit
+  // `state.json`, reset the staging copy's state back to the run's pre-Attempt-0 `beganState` so partial
+  // `ctx.checkpoint()` writes from the crashed attempt are never double-applied on top of themselves.
+  if (repairReplay === undefined && began !== undefined && !(staged.changed?.includes("state.json"))) {
+    repairInitialState = structuredClone(began.state);
+    try {
+      if (began.hadFile || Object.keys(began.state).length > 0) saveState(stagedProject, began.state);
+      else rmSync(guardPath(stagedProject, "state.json"), { force: true });
+    } catch { /* unreadable/unwritable state.json will be reported by runProgramOnce */ }
   }
   const trial = await runProgramOnce({
     ...options,
@@ -398,6 +414,15 @@ async function executeProgram(options: ExecuteOptions): Promise<Execution> {
   const wasStopped = () => failed("The run was stopped before it finished.");
   if (stopped()) return wasStopped();
   const stillTheProject = sameProjectAs(projectDir);
+  let began: { state: Record<string, unknown>; hadFile: boolean } | undefined;
+  if (maxRepairAttempts > 0) {
+    try {
+      const hadFile = options.initialState === undefined && existsSync(guardPath(projectDir, "state.json"));
+      began = { state: structuredClone(options.initialState ?? loadState(projectDir)), hadFile };
+    } catch {
+      began = undefined;
+    }
+  }
 
   const firstRun = await runProgramOnce(options);
   if (firstRun.outcome) return { result: firstRun.outcome };
@@ -440,8 +465,8 @@ async function executeProgram(options: ExecuteOptions): Promise<Execution> {
       }
       // Where what the agent changed is not kept, the fix is tried in a copy the agent was never in.
       const run = staged
-        ? await tryFix(options, staged, fixed, attempt)
-        : await withTempDir("trama-staged-", (apart) => tryFix(options, stageProject(projectDir, apart, fixed), fixed, attempt));
+        ? await tryFix(options, staged, fixed, attempt, began)
+        : await withTempDir("trama-staged-", (apart) => tryFix(options, stageProject(projectDir, apart, fixed), fixed, attempt, began));
       return { fixed, run };
     });
     if (tried === null) return wasStopped();
@@ -1255,6 +1280,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     : `it ${itDoes} the run that asked for this one, or a run that one is part of — and what checks a run, or fixes it, is not that run's to change`));
 
   const meta = readProjectMeta(projectDir);
+  const effectiveReplayOnRepair = options.replayOnRepair ?? (meta.replayOnRepair === true ? true : undefined);
   const config = loadProjectConfig(projectDir, meta, options.model);
   const timeout = checkedTimeout(options.timeout ?? config.defaultTimeout);
   // Of which version the run is, where it is not of the program as it is: one that is there. (Its text is found now —
@@ -1364,7 +1390,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     ...(ofVersion !== undefined && { version: ofVersion }),
     timeout,
     maxRepairAttempts,
-    ...(options.replayOnRepair === true && { replayOnRepair: true }),
+    ...(effectiveReplayOnRepair === true && { replayOnRepair: true }),
     repairWith,
     ...(options.model !== undefined && { model: options.model }),
     ...(options.making === false && { making: false }),
@@ -1417,7 +1443,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       beyond,
       line,
       maxRepairAttempts,
-      ...(options.replayOnRepair === true && { replayOnRepair: true }),
+      ...(effectiveReplayOnRepair === true && { replayOnRepair: true }),
       // (Said where it is why: a run that was to have no fix anyway is one whose fixes were turned off.)
       ...(withheld !== undefined && allowed > 0 && { notFixed: withheld }),
       timeout,

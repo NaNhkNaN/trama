@@ -36,6 +36,8 @@ const given = ctx.input.args as {
   judgeModel?: string;
   arbiter?: boolean | string;
   falsifyProbes?: boolean | string;
+  subDeltaProbes?: boolean | string;
+  partitionPostPatch?: boolean | string;
   vetAdditive?: boolean | string;
   testCommand?: string;
   directives?: string[];
@@ -96,6 +98,8 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
   const forkWhen: "always" | "adaptive" = rawForkWhen === "adaptive" ? "adaptive" : "always";
   const useArbiter = !(given.arbiter === false || given.arbiter === "false");
   const useFalsifyProbes = !(given.falsifyProbes === false || given.falsifyProbes === "false");
+  const useSubDeltaProbes = !(given.subDeltaProbes === false || given.subDeltaProbes === "false");
+  const partitionPostPatch = !(given.partitionPostPatch === false || given.partitionPostPatch === "false");
   const vetAdditive = given.vetAdditive === true || given.vetAdditive === "true";
   const modelOpt = typeof given.model === "string" && given.model.trim() !== "" ? given.model.trim() : undefined;
   const judgeModelOpt = typeof given.judgeModel === "string" && given.judgeModel.trim() !== "" ? given.judgeModel.trim() : modelOpt;
@@ -115,8 +119,9 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
   };
 
   const POST_PATCH_DIRECTIVES = [
-    "Review the current draft as a fresh maintainer. If the suite is red, repair its root cause first. If green, hunt for documented guarantees the visible suite does not exercise: trace state changes through producers, readers, rollback/restore & error paths, epoch/schema fences, negative/boundary values, and derived indexes, and count nested callee work on hot paths. Read missing coupled implementations or run a focused `node --input-type=module -e` probe where needed, batch concrete fixes, keep working draft edits intact, and call `finish`.",
-    "Independently stress-test documented multi-step state transitions (20+ mixed apply/update/savepoint/mutate/rollback/compact operations) and asymptotic large-N bounds not exercised by visible tests. Fix concrete violations, including in already-edited files if needed, verify tests pass, and call `finish`.",
+    "Review the current draft as a fresh maintainer (Partition Alpha — upstream definitions, registries, ordering/comparators, and state transitions). If the suite is red, repair its root cause first. If green, audit your assigned untouched guarantee-owner modules preloaded below: verify comparator tie-breaks, negative/0/empty boundary handling, epoch/version fences, and producer->index synchronization, apply concrete fixes while preserving working draft edits, re-run tests, and call `finish`.",
+    "Independently audit downstream readers, snapshot/savepoint/rollback deep-cloning, compaction/recovery invariants, and large-N asymptotic hot-path bounds (Partition Beta) across your assigned untouched guarantee-owner modules preloaded below. Count nested callee work on hot paths, repair concrete silent defects without breaking existing draft fixes, verify tests pass, and call `finish`.",
+    "Perform a cross-boundary end-to-end invariant sweep over multi-step apply/update/savepoint/rollback/delete sequences and error-path atomicity across remaining coupled modules, fix concrete violations, verify tests pass, and call `finish`.",
   ];
   const EARLY_DIRECTIVES = [
     "Branch 2 (Cross-Layer Invariant & Edge-Case Sweep): A passing visible test typically covers only the surface symptom while 2-4 silent defects remain across coupled barrel-linked modules. Systematically read the remaining active barrel-linked modules not yet edited, audit every invariant in ARCHITECTURE.md (state/index sync on update & delete, nested rollback/restore cloning, tie-break & negative-number ordering, boundary conditions, and O(1)/O(log N) complexity bounds without full rescans), write a quick multi-invariant `node --input-type=module -e` verification probe alongside `npm test`, fix all silent deviations, and call finish.",
@@ -275,7 +280,13 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       return parts.join("\n\n") || "(binary or empty diff)";
     };
 
-    let probeStats = { probesExtracted: 0, decisiveProbes: 0, scoreA: 0, scoreB: 0 };
+    let probeStats: {
+      probesExtracted: number;
+      decisiveProbes: number;
+      scoreA: number;
+      scoreB: number;
+      subDeltaRefinements?: number;
+    } = { probesExtracted: 0, decisiveProbes: 0, scoreA: 0, scoreB: 0 };
 
     const extractProbeSnippets = (replyText: string): string[] => {
       const blocks: string[] = [];
@@ -325,52 +336,64 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       return lines.join("\n").slice(0, 2_600);
     };
 
+    const prepProbeCopy = async (srcDir: string, dstDir: string) => {
+      await tools.shell(
+        `mkdir -p -- ${qShell(dstDir)} && tar --exclude=node_modules --exclude=.git -cf - -C ${qShell(srcDir)} . | tar -xf - -C ${qShell(dstDir)}`,
+        { timeout: 30_000 },
+      );
+      await tools.shell(
+        `if [ ! -e ${qShell(`${dstDir}/node_modules`)} ] && [ -e ${qShell(`${targetDir}/node_modules`)} ]; then ln -s ${qShell(`${targetDir}/node_modules`)} ${qShell(`${dstDir}/node_modules`)}; fi`,
+        { timeout: 10_000 },
+      );
+    };
+
+    const runProbesOnDir = async (srcDir: string, probes: string[], tag: string): Promise<boolean[]> => {
+      if (probes.length === 0) return [];
+      const box = `${scratchRoot}/pbox-${tag}-${Date.now().toString(36)}`;
+      const vec: boolean[] = [];
+      try {
+        for (let i = 0; i < probes.length; i++) {
+          const d = `${box}/p-${i}`;
+          await prepProbeCopy(srcDir, d);
+          const enc = encodeURIComponent(probes[i]);
+          const w = await tools.shell(
+            `node -e 'require("fs").writeFileSync(process.argv[1], decodeURIComponent(process.argv[2]))' ${qShell(`${d}/.trama-falsify-probe.mjs`)} ${qShell(enc)}`,
+            { timeout: 5_000 },
+          );
+          if (w.exitCode !== 0) {
+            vec.push(false);
+            continue;
+          }
+          const r = await tools.shell(`cd ${qShell(d)} && node .trama-falsify-probe.mjs`, { timeout: 6_000 });
+          vec.push(!r.timedOut && r.exitCode === 0);
+        }
+      } catch {
+        while (vec.length < probes.length) vec.push(false);
+      } finally {
+        await tools.shell(`rm -rf -- ${qShell(box)}`).catch(() => {});
+      }
+      return vec;
+    };
+
     const runDifferentialProbes = async (
       candA: CandidateEval,
       candB: CandidateEval,
       probes: string[],
-    ): Promise<{ decisive: number; scoreA: number; scoreB: number }> => {
-      if (probes.length === 0) return { decisive: 0, scoreA: 0, scoreB: 0 };
-      const probeBase = `${scratchRoot}/probes-${Date.now().toString(36)}`;
+    ): Promise<{ decisive: number; scoreA: number; scoreB: number; vecA: boolean[]; vecB: boolean[] }> => {
+      if (probes.length === 0) return { decisive: 0, scoreA: 0, scoreB: 0, vecA: [], vecB: [] };
+      const [vecA, vecB] = await Promise.all([
+        runProbesOnDir(candA.dir, probes, "A"),
+        runProbesOnDir(candB.dir, probes, "B"),
+      ]);
       let decisive = 0, scoreA = 0, scoreB = 0;
-      try {
-        const prepCopy = async (srcDir: string, dstDir: string) => {
-          await tools.shell(
-            `mkdir -p -- ${qShell(dstDir)} && tar --exclude=node_modules --exclude=.git -cf - -C ${qShell(srcDir)} . | tar -xf - -C ${qShell(dstDir)}`,
-            { timeout: 30_000 },
-          );
-          await tools.shell(
-            `if [ ! -e ${qShell(`${dstDir}/node_modules`)} ] && [ -e ${qShell(`${targetDir}/node_modules`)} ]; then ln -s ${qShell(`${targetDir}/node_modules`)} ${qShell(`${dstDir}/node_modules`)}; fi`,
-            { timeout: 10_000 },
-          );
-        };
-        for (let i = 0; i < probes.length; i++) {
-          const dirA = `${probeBase}/A-${i}`;
-          const dirB = `${probeBase}/B-${i}`;
-          await Promise.all([prepCopy(candA.dir, dirA), prepCopy(candB.dir, dirB)]);
-          const enc = encodeURIComponent(probes[i]);
-          const runOne = async (d: string): Promise<boolean> => {
-            const w = await tools.shell(
-              `node -e 'require("fs").writeFileSync(process.argv[1], decodeURIComponent(process.argv[2]))' ${qShell(`${d}/.trama-falsify-probe.mjs`)} ${qShell(enc)}`,
-              { timeout: 5_000 },
-            );
-            if (w.exitCode !== 0) return false;
-            const r = await tools.shell(`cd ${qShell(d)} && node .trama-falsify-probe.mjs`, { timeout: 6_000 });
-            return !r.timedOut && r.exitCode === 0;
-          };
-          const [okA, okB] = await Promise.all([runOne(dirA), runOne(dirB)]);
-          if (okA !== okB) {
-            decisive += 1;
-            if (okA) scoreA += 1;
-            else scoreB += 1;
-          }
+      for (let i = 0; i < probes.length; i++) {
+        if (vecA[i] !== vecB[i]) {
+          decisive += 1;
+          if (vecA[i]) scoreA += 1;
+          else scoreB += 1;
         }
-      } catch {
-        // Ignore probe sandbox errors and defer to static tie-breaker.
-      } finally {
-        await tools.shell(`rm -rf -- ${qShell(probeBase)}`).catch(() => {});
       }
-      return { decisive, scoreA, scoreB };
+      return { decisive, scoreA, scoreB, vecA, vecB };
     };
 
     /**
@@ -456,6 +479,68 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
               probeStats.decisiveProbes += pr.decisive;
               probeStats.scoreA += pr.scoreA;
               probeStats.scoreB += pr.scoreB;
+
+              // $0 Leave-One-Out Sub-Delta Falsification Ablation:
+              // If `candB` modified 2..6 `src/` files relative to `candA` and failed at least one falsification probe
+              // (e.g. `candB` contains a genuine cross-module fix in file_1 alongside a speculative regression in file_2),
+              // test dropping each single delta file at $0. Promote a clean `npm test`-passing sub-delta iff it strictly
+              // beats `max(passA, passB)` across all probes without regressing any probe `candA` passed!
+              const passA = pr.vecA.filter(Boolean).length;
+              const passB = pr.vecB.filter(Boolean).length;
+              const deltaFiles = [...new Set([...candA.sums.keys(), ...candB.sums.keys()])]
+                .filter((p) => p.startsWith("src/") && candA.sums.get(p) !== candB.sums.get(p))
+                .sort();
+              if (useSubDeltaProbes && passB < probes.length && deltaFiles.length >= 2 && deltaFiles.length <= 6) {
+                let bestSubCount = Math.max(passA, passB);
+                let bestDropFile: string | undefined;
+                for (let di = 0; di < deltaFiles.length; di++) {
+                  const dropRel = deltaFiles[di];
+                  const subProbeDir = `${scratchRoot}/subdelta-p-${di}-${Date.now().toString(36)}`;
+                  try {
+                    await prepProbeCopy(candB.dir, subProbeDir);
+                    if (candA.sums.has(dropRel)) {
+                      const sl = dropRel.lastIndexOf("/");
+                      if (sl > 0) await tools.shell(`mkdir -p -- ${qShell(`${subProbeDir}/${dropRel.slice(0, sl)}`)}`, { timeout: 5_000 });
+                      await tools.shell(`cp -f -- ${qShell(`${candA.dir}/${dropRel}`)} ${qShell(`${subProbeDir}/${dropRel}`)}`, { timeout: 5_000 });
+                    } else {
+                      await tools.shell(`rm -f -- ${qShell(`${subProbeDir}/${dropRel}`)}`, { timeout: 5_000 });
+                    }
+                    const vecSub = await runProbesOnDir(subProbeDir, probes, `sub${di}`);
+                    const passSub = vecSub.filter(Boolean).length;
+                    const noRegressOverA = probes.every((_, idx) => !pr.vecA[idx] || vecSub[idx]);
+                    if (passSub > bestSubCount && noRegressOverA) {
+                      bestSubCount = passSub;
+                      bestDropFile = dropRel;
+                    }
+                  } finally {
+                    await tools.shell(`rm -rf -- ${qShell(subProbeDir)}`).catch(() => {});
+                  }
+                }
+                if (bestDropFile !== undefined) {
+                  const refinedDir = `${scratchRoot}/branch-refined-${Date.now().toString(36)}`;
+                  await prepProbeCopy(candB.dir, refinedDir);
+                  if (candA.sums.has(bestDropFile)) {
+                    const sl = bestDropFile.lastIndexOf("/");
+                    if (sl > 0) await tools.shell(`mkdir -p -- ${qShell(`${refinedDir}/${bestDropFile.slice(0, sl)}`)}`, { timeout: 5_000 });
+                    await tools.shell(`cp -f -- ${qShell(`${candA.dir}/${bestDropFile}`)} ${qShell(`${refinedDir}/${bestDropFile}`)}`, { timeout: 5_000 });
+                  } else {
+                    await tools.shell(`rm -f -- ${qShell(`${refinedDir}/${bestDropFile}`)}`, { timeout: 5_000 });
+                  }
+                  const refinedEval = await evaluateCandidateDir(
+                    `${candB.name}-subdelta`,
+                    refinedDir,
+                    "done",
+                    0,
+                    candA.sums,
+                    [...candA.changed, ...candA.made, ...candA.gone],
+                  );
+                  if (refinedEval.testOk && !refinedEval.protectedTouched && !refinedEval.scratchLeft) {
+                    probeStats.subDeltaRefinements = (probeStats.subDeltaRefinements ?? 0) + 1;
+                    return { chosen: refinedEval, usedArbiter: true };
+                  }
+                }
+              }
+
               if (pr.scoreA !== pr.scoreB) {
                 return { chosen: pr.scoreB > pr.scoreA ? candB : candA, usedArbiter: true };
               }
@@ -502,7 +587,11 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       if (branchCount === 1 || remTotal <= 3) {
         trunkCalls = remTotal;
       } else if (forkMode === "post-patch") {
-        const postPatchReserve = Math.min(2 * (branchCount - 1), Math.max(1, Math.floor(remTotal * 0.32)));
+        // At 7 calls / 2 branches: 4 trunk + 2 branch-2 + 1 arbiter;
+        // At 9 calls / 3 branches: 4 trunk + 2 branch-2 + 2 branch-3 + 1 arbiter.
+        const postPatchReserve = branchCount >= 3 && remTotal >= 8
+          ? Math.min(2 * (branchCount - 1), Math.max(2, remTotal - 4 - Number(reserveForConflict)))
+          : Math.min(2 * (branchCount - 1), Math.max(1, Math.floor(remTotal * 0.32)));
         trunkCalls = Math.max(2, remTotal - postPatchReserve - Number(reserveForConflict));
       } else {
         // Early-fork geometry: split trunk ~ceil((remTotal + 1) / branchCount) (e.g. 4 + 3 at remTotal=7, B=2).
@@ -592,6 +681,12 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         const directive = directives[(b - 2) % directives.length];
         const forkTurnsArg = baseTurns !== undefined ? Math.max(baseTurns, forkCut + (bCalls ?? 4) + 2) : forkCut + (bCalls ?? 4) + 2;
         const useCleanPostPatchPacket = forkMode === "post-patch" && forkCut === trunkModelTurns && workerAccepts("reviewPatchedTree");
+        const useOrthogonalPartition =
+          useCleanPostPatchPacket &&
+          partitionPostPatch &&
+          branchCount >= 3 &&
+          workerAccepts("partitionCount") &&
+          workerAccepts("partitionIndex");
         const forkRes = await runner.runProgram({
           projectDir: workerDir,
           workspaceDir: bDir,
@@ -610,6 +705,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             branchNote: directive,
             branchAtTurn: forkCut + 1,
             ...(useCleanPostPatchPacket && { reviewPatchedTree: true }),
+            ...(useOrthogonalPartition && { partitionIndex: b - 2, partitionCount: branchCount - 1 }),
           },
         });
         const forkHist = await runner.readHistory(workerDir, { runs: 1 });
@@ -634,24 +730,98 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       await ctx.fail(trunkRes.reason ?? "All trajectory branches failed without producing workspace edits.");
     }
 
-    // --- Stage A: $0 Non-Conflicting Disjoint-File Patch Union Candidate (`merged`) ---
-    // Note: form `cleanEdited` WITHOUT requiring single-branch `testOk`, because two branches may each fix
-    // complementary halves of a multi-fault test suite such that ONLY their disjoint union passes `npm test`!
+    // --- Stage A: $0 Patch Composition (`Trunk ⊕ Δ_2 ⊕ Δ_3` for post-patch; Disjoint-File Union for early-fork) ---
+    // 1. In `post-patch` mode with >= 2 forked branches that each produced distinct trunk-relative `src/` deltas,
+    //    compose all non-conflicting trunk-relative deltas onto `trunkEval` (`Trunk ⊕ Δ_2 ⊕ Δ_3`) at $0.00!
+    // 2. When `vetAdditive` is true and arbiter budget remains, place the composed candidate into `validPassing` as
+    //    the unified multi-branch challenger against `trunkEval` so 1 arbiter call (+ $0 sub-delta ablation) vets all
+    //    branches together instead of burning the sole arbiter call on a partial binary tournament!
     const cleanEdited = candidates
       .filter((c) => !c.protectedTouched && !c.scratchLeft && (c.changed.length + c.made.length + c.gone.length) > 0)
       .sort((a, b) => Number(b.testOk) - Number(a.testOk));
-    const validPassing = candidates.filter((c) => c.testOk && !c.protectedTouched && !c.scratchLeft && (c.changed.length + c.made.length + c.gone.length) > 0);
+    let validPassing = candidates.filter((c) => c.testOk && !c.protectedTouched && !c.scratchLeft && (c.changed.length + c.made.length + c.gone.length) > 0);
     let mergedCand: CandidateEval | undefined;
-    if (cleanEdited.length >= 2) {
+    let composedPostPatchCand: CandidateEval | undefined;
+
+    if (forkMode === "post-patch" && candidates.length >= 3) {
+      const postBranches = candidates
+        .slice(1)
+        .filter((c) => !c.protectedTouched && !c.scratchLeft && (c.testOk || !trunkEval.testOk) && !sameEdits(c, trunkEval));
+      if (postBranches.length >= 2) {
+        // Collect non-conflicting trunk-relative `src/` edits across post-patch branches.
+        const chosenSourceByPath = new Map<string, { fromDir: string; sum: string; action: "write" | "delete" }>();
+        const conflictedPaths = new Set<string>();
+        const contributingBranches = new Set<string>();
+        for (const br of postBranches) {
+          const allRelPaths = new Set([...trunkEval.sums.keys(), ...br.sums.keys()]);
+          for (const p of allRelPaths) {
+            if (!p.startsWith("src/")) continue;
+            const tSum = trunkEval.sums.get(p);
+            const bSum = br.sums.get(p);
+            if (tSum === bSum) continue;
+            if (conflictedPaths.has(p)) continue;
+            const prev = chosenSourceByPath.get(p);
+            if (!prev) {
+              chosenSourceByPath.set(p, { fromDir: br.dir, sum: bSum ?? "__DELETED__", action: bSum !== undefined ? "write" : "delete" });
+              contributingBranches.add(br.name);
+            } else if (prev.sum !== (bSum ?? "__DELETED__")) {
+              // Conflicting edits to the same file across two post-patch branches: keep non-conflicting union files only
+              chosenSourceByPath.delete(p);
+              conflictedPaths.add(p);
+            }
+          }
+        }
+        if (chosenSourceByPath.size >= 2 && contributingBranches.size >= 2) {
+          const compDir = `${scratchRoot}/branch-composed`;
+          await tools.shell(
+            `mkdir -p -- ${qShell(compDir)} && tar -cf - -C ${qShell(trunkEval.dir)} . | tar -xf - -C ${qShell(compDir)}`,
+            { timeout: 120_000 },
+          );
+          for (const [rel, spec] of chosenSourceByPath.entries()) {
+            if (spec.action === "delete") {
+              await tools.shell(`rm -f -- ${qShell(`${compDir}/${rel}`)}`, { timeout: 15_000 });
+            } else {
+              const sl = rel.lastIndexOf("/");
+              if (sl > 0) await tools.shell(`mkdir -p -- ${qShell(`${compDir}/${rel.slice(0, sl)}`)}`, { timeout: 15_000 });
+              await tools.shell(`cp -f -- ${qShell(`${spec.fromDir}/${rel}`)} ${qShell(`${compDir}/${rel}`)}`, { timeout: 15_000 });
+            }
+          }
+          const compName = [...contributingBranches].sort().join("+");
+          const cEval = await evaluateCandidateDir(
+            compName,
+            compDir,
+            "done",
+            0,
+            trunkEval.sums,
+            [...trunkEval.changed, ...trunkEval.made, ...trunkEval.gone],
+          );
+          if (
+            cEval.testOk &&
+            !cEval.protectedTouched &&
+            !cEval.scratchLeft &&
+            candidates.every((c) => !sameEdits(c, cEval))
+          ) {
+            composedPostPatchCand = cEval;
+          }
+        }
+      }
+    }
+
+    const remForUnionCheck = (await ctx.usage()).remaining.calls;
+    const arbiterCanVet = useArbiter && (remForUnionCheck === undefined || remForUnionCheck >= 1);
+
+    if (composedPostPatchCand !== undefined) {
+      if (vetAdditive && trunkEval.testOk && arbiterCanVet) {
+        // Replace individual post-patch forks in the tournament with their unified composed patch so 1 arbiter call
+        // (+ $0 sub-delta ablation) evaluates `trunkEval` vs `Trunk ⊕ Δ_2 ⊕ Δ_3` directly!
+        validPassing = [trunkEval, composedPostPatchCand];
+      } else {
+        mergedCand = composedPostPatchCand;
+      }
+    } else if (cleanEdited.length >= 2) {
       const primary = cleanEdited[0];
       const secondary = cleanEdited[1];
-      const remForUnionCheck = (await ctx.usage()).remaining.calls;
-      const arbiterCanVetAdditive =
-        vetAdditive &&
-        primary.testOk &&
-        secondary.testOk &&
-        useArbiter &&
-        (remForUnionCheck === undefined || remForUnionCheck >= 1);
+      const arbiterCanVetAdditive = vetAdditive && primary.testOk && secondary.testOk && arbiterCanVet;
       if (!sameEdits(primary, secondary) && !(secondary.testOk && secondary.pureAdditiveOverTrunk) && !arbiterCanVetAdditive) {
         const primarySet = new Set([...primary.changed, ...primary.made, ...primary.gone]);
         const conflicting = [...secondary.changed, ...secondary.made, ...secondary.gone].some((p) => primarySet.has(p) && primary.sums.get(p) !== secondary.sums.get(p));
@@ -720,12 +890,17 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       }
     }
 
+    const wasMergedWinner = Boolean(
+      (mergedCand !== undefined && best?.name === mergedCand.name) ||
+      (composedPostPatchCand !== undefined && best?.name.startsWith(composedPostPatchCand.name)),
+    );
+
     await ctx.done({
       winner: best?.name ?? "branch-1",
       forkMode,
       branchesRun: candidates.length,
       replayedModelCalls: totalReplayedModelCalls,
-      merged: Boolean(mergedCand !== undefined && best?.name === mergedCand.name),
+      merged: wasMergedWinner,
       arbitrated,
       ...(probeStats.probesExtracted > 0 && { probeArbitration: probeStats }),
       filesChanged: best ? [...best.changed, ...best.made].sort() : [],

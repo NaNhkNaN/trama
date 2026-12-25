@@ -15,6 +15,8 @@ export interface ProjectMeta {
   /** The model and provider the project was created with; they take precedence over the global config. */
   model?: string;
   provider?: string;
+  /** Whether crash-repair attempts replay the prior failed attempt's completed prefix at zero model cost before continuing live (overridden by RunOptions.replayOnRepair). */
+  replayOnRepair?: boolean;
   /**
    * Standing budget cap for runs of this project (`{ cost?, tokens?, calls? }`):
    * combined with any budget a caller gives the run by taking the tighter of
@@ -62,5 +64,8 @@ export function readProjectMeta(projectDir: string): ProjectMeta {
   // (Its own arguments, where it has any: laid under what every run of it is given — a text there would be taken letter by letter, a list by its places.)
   const own: unknown = parsed.input.args;
   if (own != null && !isJsonObject(own)) throw fail(`"input"."args" is ${Array.isArray(own) ? "an array" : `a ${typeof own}`}, and is to be an object: the arguments the project has of its own.`);
+  if (parsed.replayOnRepair != null && typeof parsed.replayOnRepair !== "boolean") {
+    throw fail(`"replayOnRepair" must be a boolean.`);
+  }
   return parsed as unknown as ProjectMeta;
 }

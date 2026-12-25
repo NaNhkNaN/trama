@@ -17,6 +17,8 @@
     "branchNote?": "string: optional hypothesis or verification directive injected at branchAtTurn after a prefix-replayed trajectory fork",
     "branchAtTurn?": "number: 1-based model request turn at which branchNote is injected (default 2, preserving byte-exact Turn-1 prefix replay)",
     "reviewPatchedTree?": "boolean: on post-patch trajectory forks of multi-module codebases, replace the replayed trunk conversation at branchAtTurn with a clean-context packet combining applied draft edits and untouched spec/barrel modules",
+    "partitionIndex?": "number: optional 0-based orthogonal partition index (0..partitionCount-1) for partitioned post-patch guarantee-owner sweeps",
+    "partitionCount?": "number: optional total number of orthogonal post-patch guarantee-owner partitions (1..4)",
     "verifyCommand?": "string: optional verification command run automatically as a checksum-deduplicated $0 snapshot check in adaptive workspace mode",
     "dryRun?": "boolean: validate arguments and auditWith target without asking a model"
   },
