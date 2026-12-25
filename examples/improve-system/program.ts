@@ -78,6 +78,7 @@ const given = ctx.input.args as {
   architectModel?: unknown;
   architectTurns?: unknown;
   architectBudget?: unknown;
+  slimCalls?: unknown;
   runs?: unknown;
   trials?: unknown;
   atMost?: unknown;
@@ -138,6 +139,9 @@ if (given.project === undefined && given.check === undefined) {
   const architectTurns = given.architectTurns !== undefined && given.architectTurns !== ""
     ? Number(given.architectTurns)
     : budgetCalls !== undefined ? Math.max(6, Math.floor(budgetCalls - auditReserveCalls)) : 45;
+  const slimCallsOpt = given.slimCalls !== undefined && given.slimCalls !== ""
+    ? Math.max(6, Math.floor(Number(given.slimCalls)))
+    : undefined;
   const atMost = given.atMost === undefined || given.atMost === "" ? undefined : Number(given.atMost);
   const atMostCost = given.atMostCost === undefined || given.atMostCost === "" ? undefined : Number(given.atMostCost);
   const minScoreDelta = given.minScoreDelta === undefined || given.minScoreDelta === "" ? 0 : Math.max(0, Number(given.minScoreDelta) || 0);
@@ -768,13 +772,19 @@ if (given.project === undefined && given.check === undefined) {
         return undefined;
       };
 
-      const retryCallsCap = budgetCalls !== undefined ? Math.max(6, Math.min(10, Math.floor(budgetCalls * 0.45))) : undefined;
+      const retryCallsCap = slimCallsOpt !== undefined && Number.isFinite(slimCallsOpt)
+        ? slimCallsOpt
+        : budgetCalls !== undefined
+          ? Math.max(10, Math.min(14, Math.ceil(budgetCalls * 0.65)))
+          : undefined;
       const retryBudget: Budget | undefined = architectBudget !== undefined && retryCallsCap !== undefined
         ? { ...architectBudget, calls: retryCallsCap }
-        : architectBudget;
+        : retryCallsCap !== undefined
+          ? { calls: retryCallsCap }
+          : architectBudget;
       const retryTurns = retryCallsCap !== undefined
-        ? Math.max(2, retryCallsCap - auditReserveCalls)
-        : Math.min(architectTurns, 10);
+        ? Math.max(4, retryCallsCap - auditReserveCalls)
+        : Math.min(architectTurns, 12);
 
       const pass1 = await runArchitectPass(buildArchitectPrompt());
       removeReserved();
@@ -818,17 +828,21 @@ if (given.project === undefined && given.check === undefined) {
               const improvedShown = shownCand.tally.ok > shownBase.tally.ok || (shownCand.tally.ok === shownBase.tally.ok && shownCand.tally.score > shownBase.tally.score);
               const standaloneErr = (!crashed && improvedShown) ? await checkStandaloneValidation(checkTree) : undefined;
               const priceErr = (!crashed && improvedShown && standaloneErr === undefined) ? shownPriceViolation(shownCand.items) : undefined;
+              const stagedTouched = [...checkTree.created, ...checkTree.updated];
+              const focusedNote = stagedTouched.length > 0
+                ? `\n\nNote: Your staged changes from Pass 1 are ALREADY in place in [${stagedTouched.join(", ")}]. Apply targeted edits directly to those files and call finish within ${retryTurns} turns without re-exploring unchanged files.`
+                : "";
               if (!crashed && improvedShown && standaloneErr === undefined && priceErr === undefined) break;
               if (standaloneErr !== undefined) {
-                diag = `Diagnostic trial #${t + 1} improved shown training tasks to ${shownCand.tally.ok}/${shownCand.tally.of} (mean score ${shownCand.tally.score}), BUT cannot be promoted yet:\n${standaloneErr}\n\nPreserve your working task logic, add the standalone validation guard, and call finish.`;
+                diag = `Diagnostic trial #${t + 1} improved shown training tasks to ${shownCand.tally.ok}/${shownCand.tally.of} (mean score ${shownCand.tally.score}), BUT cannot be promoted yet:\n${standaloneErr}${focusedNote}\n\nPreserve your working task logic, add the standalone validation guard, and call finish.`;
               } else if (priceErr !== undefined) {
                 priceSnapshotDir = mkdtempSync(join(scratchRoot, "overprice-cand-"));
                 cpSync(candNs, priceSnapshotDir, { recursive: true, verbatimSymlinks: true });
                 const candAttr = formatToolAttribution(candNs, shownCand.items, reservedHelpers);
-                diag = `Diagnostic trial #${t + 1} improved shown training tasks from ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}) to ${shownCand.tally.ok}/${shownCand.tally.of} (${shownCand.tally.score}), BUT violated the cost/usage budget ceiling:\n${priceErr}\n\nPer-task shown evaluation:\n${formatItems(shownCand.items)}${candAttr ? `\n\nCandidate companion attribution:\n${candAttr}` : ""}\n\nPreserve your accuracy improvements while slimming per-task cost below the ceiling (e.g. skip unnecessary extra branches/sub-runs when the draft already passes and covered active modules, trim large prompt payloads, or replace paid helper calls with $0 deterministic TypeScript checks), verify cleanly, and call finish.`;
+                diag = `Diagnostic trial #${t + 1} improved shown training tasks from ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}) to ${shownCand.tally.ok}/${shownCand.tally.of} (${shownCand.tally.score}), BUT violated the cost/usage budget ceiling:\n${priceErr}\n\nPer-task shown evaluation:\n${formatItems(shownCand.items)}${candAttr ? `\n\nCandidate companion attribution:\n${candAttr}` : ""}${focusedNote}\n\nPreserve your accuracy improvements while slimming per-task cost below the ceiling (e.g. skip unnecessary extra branches/sub-runs when the draft already passes and covered active modules, trim large prompt payloads, or replace paid helper calls with $0 deterministic TypeScript checks), verify cleanly, and call finish.`;
               } else {
                 const candAttr = formatToolAttribution(candNs, shownCand.items, reservedHelpers);
-                diag = `Diagnostic trial #${t + 1} of your staged system on the shown training tasks scored ${shownCand.tally.ok}/${shownCand.tally.of} good (mean score ${shownCand.tally.score}) vs baseline ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}):\n${formatItems(shownCand.items)}${candAttr ? `\n\nCandidate companion attribution:\n${candAttr}` : ""}\n\nInspect the failure traces above, mend any runtime/wiring bug or missed cross-module/stateful check, verify cleanly, and call finish.`;
+                diag = `Diagnostic trial #${t + 1} of your staged system on the shown training tasks scored ${shownCand.tally.ok}/${shownCand.tally.of} good (mean score ${shownCand.tally.score}) vs baseline ${shownBase.tally.ok}/${shownBase.tally.of} (${shownBase.tally.score}):\n${formatItems(shownCand.items)}${candAttr ? `\n\nCandidate companion attribution:\n${candAttr}` : ""}${focusedNote}\n\nInspect the failure traces above, mend any runtime/wiring bug or missed cross-module/stateful check, verify cleanly, and call finish.`;
               }
             }
           }

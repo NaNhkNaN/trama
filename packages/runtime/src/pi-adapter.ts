@@ -827,9 +827,42 @@ export class PiAdapter implements AgentBackend {
     // (Without a name of its own, the project's model — by name too: which of pi's that is, is for whoever asks it to say.)
     const named = model ?? `${this.config.provider}/${this.config.model}`;
     const stroke = named.indexOf("/");
+    const targetProvider = named.slice(0, stroke);
+    const targetModelId = named.slice(stroke + 1);
+    // Strip cross-model or cross-provider cryptographic thinking blocks when sending a conversation to Anthropic,
+    // which rejects `thinking` signatures minted by a different model family/tier with HTTP 400.
+    const safeContext = (() => {
+      if (targetProvider !== "anthropic" || !Array.isArray(context.messages)) return context;
+      let changed = false;
+      const messages = context.messages.map((msg) => {
+        if (msg.role !== "assistant" || !Array.isArray(msg.content)) return msg;
+        const mProv = typeof msg.provider === "string" && msg.provider !== "" ? msg.provider : undefined;
+        const mId = typeof msg.model === "string" && msg.model !== "" ? msg.model : undefined;
+        const sameProvider = mProv === undefined || mProv === targetProvider;
+        const sameModel =
+          mId === undefined ||
+          mId === targetModelId ||
+          mId.startsWith(`${targetModelId}-`) ||
+          targetModelId.startsWith(`${mId}-`);
+        if (sameProvider && sameModel) return msg;
+        const hasThinking = msg.content.some(
+          (p) => typeof p === "object" && p !== null && ((p as { type?: unknown }).type === "thinking" || (p as { type?: unknown }).type === "redacted_thinking" || "thinkingSignature" in p),
+        );
+        if (!hasThinking) return msg;
+        changed = true;
+        const kept = msg.content.filter(
+          (p) => !(typeof p === "object" && p !== null && ((p as { type?: unknown }).type === "thinking" || (p as { type?: unknown }).type === "redacted_thinking" || "thinkingSignature" in p)),
+        );
+        return {
+          ...msg,
+          content: kept.length > 0 ? kept : [{ type: "text", text: "[thinking omitted]" }],
+        };
+      });
+      return changed ? { ...context, messages } : context;
+    })();
     const relay = this.apart ? this.hosts.asks : this.asks ??= createModelRelay();
     const events = await relay.ask({
-      named, model: { provider: named.slice(0, stroke), id: named.slice(stroke + 1) }, context,
+      named, model: { provider: targetProvider, id: targetModelId }, context: safeContext,
       // (As pi's agent has a provider waited for, where the request does not say.)
       options: { ...sampled, ...(thinking !== undefined && { reasoning: thinking }), timeoutMs: timeout ?? REQUEST_MS },
     }, call.signal);

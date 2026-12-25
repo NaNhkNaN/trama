@@ -419,3 +419,52 @@ export const hard = await agent.complete({ messages, thinking: "hard" });
     assert.fail(`the program does not type-check:\n${err.stdout}${err.stderr}`);
   }
 });
+
+test("untouched signed thinking blocks go back to the model intact, while in-place content mutations strip invalidated thinking signatures and replay deterministically", async (t) => {
+  const { replayProgram } = await import("../packages/runtime/dist/runner.js");
+  const projectDir = makeTempDir("trama-complete-thinking-guard-");
+  t.after(() => cleanupTempDir(projectDir));
+  createProjectFixture(projectDir, {
+    programSource: `import { ctx, agent } from "@trama-dev/runtime";
+const mutate = Boolean(ctx.input.args.mutate);
+const messages = [{ role: "user", content: "Check step 1" }];
+const r1 = await agent.complete({ system: "S", messages });
+if (mutate) {
+  for (const part of r1.content) {
+    if (part.type === "text") part.text = "[redacted]";
+  }
+}
+messages.push(r1, { role: "user", content: "Check step 2" });
+const r2 = await agent.complete({ system: "S", messages });
+await ctx.done({ r2: r2.content.find((p) => p.type === "text")?.text ?? "" });
+`,
+  });
+
+  const seenRequests = [];
+  standIn(t, async (request, call) => {
+    seenRequests.push(JSON.parse(JSON.stringify(request)));
+    call.used(took(100));
+    if (request.context.messages.length === 1) {
+      return reply([
+        { type: "thinking", thinking: "secret chain", thinkingSignature: "sig-cryptographic-1" },
+        { type: "text", text: "raw step 1 output" },
+      ]);
+    }
+    const prevAsst = request.context.messages[1];
+    const hasSig = prevAsst.content.some((p) => p.type === "thinking" && p.thinkingSignature === "sig-cryptographic-1");
+    return says(hasSig ? "kept-thinking" : "stripped-thinking");
+  });
+
+  // 1. Untouched reply: thinking block and signature remain byte-for-byte intact.
+  const untouchedRun = await runProgram({ projectDir, args: { mutate: false }, maxRepairAttempts: 0, timeout: 20_000 });
+  assert.deepEqual(untouchedRun, { status: "done", result: { r2: "kept-thinking" } });
+  assert.equal(seenRequests[1].context.messages[1].content[0].thinkingSignature, "sig-cryptographic-1");
+
+  // 2. Mutated reply: invalidated thinking block is stripped automatically, keeping mutated text & deterministic replay.
+  const mutatedRun = await runProgram({ projectDir, args: { mutate: true }, maxRepairAttempts: 0, timeout: 20_000 });
+  assert.deepEqual(mutatedRun, { status: "done", result: { r2: "stripped-thinking" } });
+  assert.deepEqual(seenRequests[3].context.messages[1].content, [{ type: "text", text: "[redacted]" }]);
+  const rep = await replayProgram({ projectDir });
+  assert.equal(rep.same, true);
+  assert.deepEqual(rep.result, { status: "done", result: { r2: "stripped-thinking" } });
+});

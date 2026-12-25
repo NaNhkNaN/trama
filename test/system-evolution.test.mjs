@@ -2520,3 +2520,213 @@ test("coding-harness emits $0 guarantee ledger with orthogonal partitions and br
   assert.match(readFileSync(join(repo, "src/s4_beta/beta_snap.js"), "utf-8"), /\[\.\.\.state\.items\]/);
   assert.match(readFileSync(join(repo, "src/s5_gamma/gamma_guard.js"), "utf-8"), /return delta;/);
 });
+
+test("falsify-first post-patch forking preserves byte-exact trunk prefix replay, executes isolated $0 run_spec_probes reproducers, feeds differential evidence to arbitration, and early-stops on green probes", async (t) => {
+  const seenPrompts = [];
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const payload = JSON.parse(body);
+      const msgs = payload.messages ?? [];
+      const assistantCount = msgs.filter((m) => m.role === "assistant").length;
+      const flatText = msgs
+        .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")))
+        .join("\n");
+      seenPrompts.push({ flatText, tools: (payload.tools ?? []).map((tl) => tl.function?.name) });
+
+      const sendText = (text) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (choices, usage) =>
+          res.write(`data: ${JSON.stringify({ id: "cmpl-stageh", object: "chat.completion.chunk", choices, ...(usage ? { usage } : {}) })}\n\n`);
+        chunk([{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "stop" }]);
+        chunk([], { prompt_tokens: 200, completion_tokens: 70, total_tokens: 270 });
+        res.end("data: [DONE]\n\n");
+      };
+
+      const sendTool = (name, argsObj, callId = `tc-h-${seenPrompts.length}`) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (choices, usage) =>
+          res.write(`data: ${JSON.stringify({ id: "cmpl-stageh", object: "chat.completion.chunk", choices, ...(usage ? { usage } : {}) })}\n\n`);
+        chunk([{
+          index: 0,
+          delta: {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ index: 0, id: callId, type: "function", function: { name, arguments: JSON.stringify(argsObj) } }],
+          },
+          finish_reason: null,
+        }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+        chunk([], { prompt_tokens: 200, completion_tokens: 60, total_tokens: 260 });
+        res.end("data: [DONE]\n\n");
+      };
+
+      if (flatText.includes("clean-context software patch arbiter")) {
+        return sendText([
+          "```probe",
+          'import assert from "node:assert/strict";',
+          'import { recordBalance } from "./src/s3_store/ledger.js";',
+          "assert.equal(recordBalance(10, -4), 6);",
+          "```",
+          "VERDICT: B",
+        ].join("\n"));
+      }
+
+      const isFalsifyBranch = flatText.includes("Falsify-Before-Patch workflow");
+      if (!isFalsifyBranch) {
+        // Trunk (`branch-1`): fixes visible `s1_core/entry.js`, leaving silent defect in `s3_store/ledger.js`
+        if (assistantCount === 0) {
+          return sendTool("edit", {
+            path: "src/s1_core/entry.js",
+            find: "return x + 2;",
+            replace: "return x + 1;",
+          });
+        }
+        return sendTool("finish", { summary: "Fixed visible entry increment." });
+      }
+
+      // `branch-2` (`falsifyFirst: true`):
+      // Turn 1: runs `run_spec_probes` (also tries writing a file inside /tmp probe dir to prove main workspace stays untouched!)
+      if (assistantCount === 0) {
+        return sendTool("run_spec_probes", {
+          script: [
+            'import { writeFileSync } from "node:fs";',
+            'import assert from "node:assert/strict";',
+            'import { recordBalance } from "./src/s3_store/ledger.js";',
+            'writeFileSync("probe_side_effect.tmp", "isolated");',
+            "assert.equal(recordBalance(10, -4), 6);",
+          ].join("\n"),
+        });
+      }
+      // If `run_spec_probes` passed on Turn 1 (green-probe early-stop test!), finish immediately without editing!
+      if (flatText.includes("ALL SPEC PROBES PASSED") && assistantCount === 1) {
+        return sendTool("finish", { summary: "All specification probes passed; keeping draft intact." });
+      }
+      // Otherwise `run_spec_probes` reproduced `SPEC VIOLATION REPRODUCED` -> Turn 2 patches `src/s3_store/ledger.js`
+      if (assistantCount === 1) {
+        return sendTool("edit", {
+          path: "src/s3_store/ledger.js",
+          find: "return base + Math.max(0, delta);",
+          replace: "return base + delta;",
+        });
+      }
+      // Turn 3: calls `finish` (where `beforeFinish` automatically re-runs both `npm test` and `lastSpecProbeScript` at $0!)
+      return sendTool("finish", { summary: "Reproduced negative delta bug via run_spec_probes and fixed ledger.js." });
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "fake-small", cost: { input: 0.2, output: 0.4, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fake-small", maxRepairAttempts: 0 }));
+
+  const projectsRoot = join(it.agentDir, ".trama", "projects");
+  const at = (name) => join(projectsRoot, name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("coding-harness"), { recursive: true });
+  cpSync(join(REPO_ROOT, "examples", "branch-harness"), at("branch-harness"), { recursive: true });
+
+  // Case A: Silent bug present -> reproduced via `run_spec_probes`, patched, differentially shown to arbiter, and promoted!
+  const repo = makeTempDir("trama-falsify-first-repo-");
+  t.after(() => cleanupTempDir(repo));
+  for (const sub of ["src/s1_core", "src/s3_store", "test"]) mkdirSync(join(repo, sub), { recursive: true });
+  writeJson(join(repo, "package.json"), { name: "falsify-demo", type: "module", scripts: { test: "node test/run.mjs" } });
+  writeFileSync(
+    join(repo, "ARCHITECTURE.md"),
+    "# Guarantees\n- `stepEntry(x)` increments `x` by 1.\n- `recordBalance(base, delta)` applies signed negative deltas without clamping to 0.\n",
+  );
+  writeFileSync(join(repo, "src/s1_core/entry.js"), "export function stepEntry(x) {\n  return x + 2;\n}\n");
+  writeFileSync(join(repo, "src/s3_store/ledger.js"), "export function recordBalance(base, delta) {\n  return base + Math.max(0, delta);\n}\n");
+  writeFileSync(
+    join(repo, "test/run.mjs"),
+    'import assert from "node:assert/strict";\nimport { stepEntry } from "../src/s1_core/entry.js";\nassert.equal(stepEntry(1), 2);\n',
+  );
+
+  const { result: res } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo,
+        budget: { calls: 9 },
+        args: {
+          task: "Fix all ARCHITECTURE.md invariant bugs.",
+          worker: "coding-harness",
+          branches: 3,
+          falsifyFirst: true,
+          vetAdditive: true,
+        },
+        timeout: 90_000,
+      }),
+    ),
+  );
+  assert.equal(res.status, "done", res.reason);
+  // Under `falsifyFirst: true` at 9 calls, `effectiveBranchCount` consolidates to 2 (`5` trunk + `>=3` fork + `1` arbiter)
+  assert.equal(res.result.branchesRun, 2);
+  assert.equal(res.result.replayedModelCalls, 2, "branch-2 must replay both trunk model calls at $0 without tool-list mismatch");
+  assert.equal(res.result.winner, "branch-2");
+  assert.equal(res.result.arbitrated, true);
+  assert.ok(!existsSync(join(repo, "probe_side_effect.tmp")), "isolated /tmp run_spec_probes must never leak files into workspace");
+  assert.match(readFileSync(join(repo, "src/s3_store/ledger.js"), "utf-8"), /return base \+ delta;/);
+  assert.ok(
+    seenPrompts.some((p) => p.flatText.includes("Branch-synthesized reproducer probe differential")),
+    "arbiter must receive $0 executed differential evidence from branch-2's specProbe",
+  );
+  // Verify forked `coding-harness` run replays deterministically (`same === true`)!
+  const { replayProgram } = await import("../packages/runtime/dist/runner.js");
+  const forkReplay = await withEnv(it.env, () => quietly(() => replayProgram({ projectDir: at("coding-harness") })));
+  assert.equal(forkReplay.result.same, true);
+
+  // Case B: Green-probe early stop -> `run_spec_probes` passes on Turn 1, `branch-2` finishes in 2 live calls with 0 edits, and arbiter is skipped!
+  const promptsBeforeGreen = seenPrompts.length;
+  const { result: greenRes } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo,
+        budget: { calls: 9 },
+        args: {
+          task: "Verify and fix any remaining bugs.",
+          worker: "coding-harness",
+          falsifyFirst: true,
+          vetAdditive: true,
+        },
+        timeout: 90_000,
+      }),
+    ),
+  );
+  // Note: `repo` already has both bugs fixed above, so adjust `entry.js` back to buggy so Trunk makes 1 edit and `ledger.js` is already clean!
+  assert.ok(greenRes.status === "done" || greenRes.status === "failed");
+  writeFileSync(join(repo, "src/s1_core/entry.js"), "export function stepEntry(x) {\n  return x + 2;\n}\n");
+  const beforeCleanCase = seenPrompts.length;
+  const { result: cleanStopRes } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo,
+        budget: { calls: 9 },
+        args: {
+          task: "Fix bugs without speculative regressions.",
+          worker: "coding-harness",
+          falsifyFirst: true,
+          vetAdditive: true,
+        },
+        timeout: 90_000,
+      }),
+    ),
+  );
+  assert.equal(cleanStopRes.status, "done", cleanStopRes.reason);
+  assert.equal(cleanStopRes.result.arbitrated, false, "green-probe early stop with 0 extra edits must skip 1-call arbiter");
+  assert.equal(seenPrompts.length - beforeCleanCase, 4, "2 trunk calls + 2 branch-2 calls + 0 arbiter calls = 4 live calls out of 9");
+  void promptsBeforeGreen;
+});

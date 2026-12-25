@@ -19,6 +19,7 @@
     "reviewPatchedTree?": "boolean: on post-patch trajectory forks of multi-module codebases, replace the replayed trunk conversation at branchAtTurn with a clean-context packet combining applied draft edits and untouched spec/barrel modules",
     "partitionIndex?": "number: optional 0-based orthogonal partition index (0..partitionCount-1) for partitioned post-patch guarantee-owner sweeps",
     "partitionCount?": "number: optional total number of orthogonal post-patch guarantee-owner partitions (1..4)",
+    "falsifyFirst?": "boolean: synthesize and execute an isolated $0 specification-falsification probe suite via run_spec_probes before editing or finishing",
     "verifyCommand?": "string: optional verification command run automatically as a checksum-deduplicated $0 snapshot check in adaptive workspace mode",
     "dryRun?": "boolean: validate arguments and auditWith target without asking a model"
   },
@@ -27,6 +28,7 @@
     "asked": "number: how many requests were made of the model",
     "forgotten": "number: how often the conversation was made shorter by forgetting",
     "summed": "number: how often by summing up",
+    "specProbe?": "string: latest standalone specification-falsification probe script executed via run_spec_probes",
     "files": {
       "changed": [
         "string"

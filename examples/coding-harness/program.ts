@@ -58,6 +58,7 @@ const given = ctx.input.args as {
   reviewPatchedTree?: boolean | string;
   partitionIndex?: string | number;
   partitionCount?: string | number;
+  falsifyFirst?: boolean | string;
   verifyCommand?: string;
   dryRun?: boolean | string;
 };
@@ -92,6 +93,7 @@ const PARTITION_COUNT = given.partitionCount !== undefined && given.partitionCou
 const PARTITION_INDEX = given.partitionIndex !== undefined && given.partitionIndex !== ""
   ? Math.min(PARTITION_COUNT - 1, Math.max(0, Math.floor(Number(given.partitionIndex) || 0)))
   : 0;
+const FALSIFY_FIRST = given.falsifyFirst === true || given.falsifyFirst === "true";
 const GIVEN_VERIFY_CMD = typeof given.verifyCommand === "string" && given.verifyCommand.trim() !== "" ? given.verifyCommand.trim() : undefined;
 const AUDIT_WHEN: "always" | "adaptive" = await (async () => {
   const w = given.auditWhen;
@@ -197,6 +199,53 @@ const sums = () => sumsIn();
 const began = await sums();
 const seenSrc = new Set<string>();
 let opSeq = 0, lastEditSeq = 0, lastPassVerifySeq = 0, lastTurnTokens = 0;
+let falsifyFirstActive = FALSIFY_FIRST && BRANCH_NOTE === undefined;
+let branchActivatedSeq = 0;
+let specProbesRun = 0, lastSpecProbeSeq = 0, lastSpecProbePassed = false, specProbePrompted = false, specProbeRechecks = 0;
+let lastSpecProbeScript = "";
+let cachedCodebaseDir: string | undefined;
+
+async function executeSpecProbeInSandbox(script: string): Promise<{ ok: boolean; exitCode: number; output: string }> {
+  const trimmed = String(script ?? "").trim();
+  if (!trimmed) throw new Error("script must be a non-empty Node.js ESM specification probe.");
+  cachedCodebaseDir ??= (await codebase.shell("pwd")).stdout.trim();
+  const enc = encodeURIComponent(trimmed);
+  const cmd = [
+    `d=$(mktemp -d /tmp/trama-sprobe.XXXXXX)`,
+    `trap 'rm -rf "$d"' EXIT`,
+    `tar --exclude=node_modules --exclude=.git --exclude=logs --exclude=history --exclude=state.json -cf - -C ${qShell(cachedCodebaseDir)} . | tar -xf - -C "$d"`,
+    `if [ ! -e "$d/node_modules" ] && [ -e ${qShell(`${cachedCodebaseDir}/node_modules`)} ]; then ln -s ${qShell(`${cachedCodebaseDir}/node_modules`)} "$d/node_modules"; fi`,
+    `node -e 'require("fs").writeFileSync(process.argv[1], decodeURIComponent(process.argv[2]))' "$d/__trama_spec_probe__.mjs" ${qShell(enc)}`,
+    `cd "$d" && node __trama_spec_probe__.mjs`,
+  ].join(" && ");
+  const ran = await tools.shell(cmd, { timeout: 20_000 });
+  const ok = !ran.timedOut && ran.exitCode === 0;
+  const raw = [ran.stdout.trim(), ran.stderr.trim()].filter(Boolean).join("\n");
+  const clipped = raw.length > 6_000 ? `${raw.slice(0, 3_200)}\n[… ${raw.length - 5_800} chars omitted …]\n${raw.slice(-2_600)}` : raw;
+  const statusTag = ran.timedOut ? "TIMED OUT" : ok ? "ALL SPEC PROBES PASSED" : `SPEC VIOLATION REPRODUCED (exit code ${ran.exitCode})`;
+  return {
+    ok,
+    exitCode: ran.timedOut ? 124 : ran.exitCode,
+    output: `exit code ${ran.timedOut ? 124 : ran.exitCode}\n[${statusTag} — isolated /tmp copy; workspace untouched]\n${clipped || "(no output)"}`,
+  };
+}
+
+const runSpecProbesTool: Tool = {
+  name: "run_spec_probes",
+  description: "Execute a standalone Node.js ESM specification-falsification test script against an isolated /tmp copy of the current codebase (leaving the workspace completely untouched). Import `./src/...` modules relative to the repo root, test every ARCHITECTURE.md guarantee (collecting multiple check failures before `process.exit(1)` so all silent violations surface in one call), and exit 0 iff all guarantees hold.",
+  parameters: {
+    script: "string: standalone Node.js ESM script (`import ... from \"./src/...\"`) exiting 0 when all checked specification guarantees hold and non-zero when any guarantee fails",
+  },
+  run: async ({ script }) => {
+    const clean = String(script ?? "").trim();
+    const res = await executeSpecProbeInSandbox(clean);
+    specProbesRun += 1;
+    lastSpecProbeScript = clean;
+    lastSpecProbePassed = res.ok;
+    lastSpecProbeSeq = ++opSeq;
+    return res.output;
+  },
+};
 const normPath = (p: string) => p.replace(/^\.\//, "").replace(/\/+/g, "/").trim();
 let snapRoot: string | undefined;
 let initialTarSaved = false;
@@ -568,8 +617,10 @@ async function programsAsTools(): Promise<Tool[]> {
   ];
   return CAN_MAKE_TOOLS ? [...useTools, ...makeTools] : useTools;
 }
-// (Before `finish`, which stays the last of the tools.)
+// (Before `finish`, which stays the last of the tools. On forked runs with `BRANCH_NOTE`, `run_spec_probes` is spliced
+// in at `branchAtTurn` so all replayed trunk turns keep `tools` byte-for-byte identical to the recorded trunk journal.)
 if (PROGRAMS) mine.splice(mine.length - 1, 0, ...(await programsAsTools()));
+if (falsifyFirstActive) mine.splice(mine.length - 1, 0, runSpecProbesTool);
 
 // --- Adaptive telemetry, $0 barrel-resolving module graph, & two-tier pre-finish verification ---
 const srcFiles = [...began.keys()].filter((p) => /^src\/.*\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/.test(p)).sort();
@@ -881,16 +932,18 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
   beforeFinish = async (summaryText) => {
     const snapshot = await sums();
     const { changed, made, gone } = await done(snapshot);
-    if (changed.length === 0 && made.length === 0 && gone.length === 0) return undefined;
-
-    // Query exact effective budget headroom (own budget + parent budget + reserves) via ctx.usage().
     const reserveNow = dynamicReserve();
     const headroom = ADAPTIVE ? await adaptiveHeadroom() : undefined;
-    // Free local checks ($0 tests, scratch cleanup) run whenever at least 1 request remains to react;
-    // coverage prompts require >= 2 requests; paid clean-context subprogram audits require the full reserve.
     const zeroCallAudit = (auditCap.calls ?? 10) === 0;
     const canReact = !ADAPTIVE || headroom === undefined || headroom.callsLeft >= 1;
     const canAudit = zeroCallAudit ? canReact : (!ADAPTIVE || headroom === undefined || headroom.callsLeft >= reserveNow.calls);
+
+    if (falsifyFirstActive && specProbesRun === 0 && !specProbePrompted && (headroom === undefined || headroom.callsLeft >= 2)) {
+      specProbePrompted = true;
+      return `Not finished yet (falsify-first gate — 0 model calls spent): call \`run_spec_probes\` once before finishing to execute a consolidated multi-check ESM specification probe testing ARCHITECTURE.md guarantees (multi-step state transitions, savepoint/rollback deep-cloning, update/delete derived-index sync, negative/0/tie-break ordering, epoch/version fences, and hot-path complexity bounds). If all checks exit 0, call finish immediately without speculative edits; if any check fails, fix the root cause in src/ and call finish.`;
+    }
+
+    if (changed.length === 0 && made.length === 0 && gone.length === 0) return undefined;
     if (!canReact) return undefined;
 
     // Tier-1 ($0.00 pure TypeScript structural, test, & module-coverage pre-check in adaptive mode; never consumes AUDITS):
@@ -923,7 +976,23 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
           return `Not finished yet (local pre-check): you modified files since your last passing test/verification command. Run the test suite via shell to verify your latest edits, then call finish again.`;
         }
       }
-      if (!coverageWarned && roomForCoverage && srcFiles.length > 0) {
+      if (falsifyFirstActive && lastSpecProbeScript !== "") {
+        if (lastSpecProbePassed && lastEditSeq <= branchActivatedSeq) {
+          // Green-probe early stop: all specification probes passed on the draft and zero speculative edits were made!
+          return undefined;
+        }
+        if ((!lastSpecProbePassed || lastEditSeq > lastSpecProbeSeq) && specProbeRechecks < 1) {
+          const recheck = await executeSpecProbeInSandbox(lastSpecProbeScript);
+          lastSpecProbePassed = recheck.ok;
+          lastSpecProbeSeq = ++opSeq;
+          if (!recheck.ok) {
+            specProbeRechecks += 1;
+            return `Not finished yet ($0 spec-probe re-check — 0 model calls spent): \`npm test\` passed, but your \`run_spec_probes\` suite still fails:\n\n${recheck.output}\n\nFix the remaining violation in src/ (or mend an inaccurate probe assertion if it contradicts ARCHITECTURE.md) and call finish again.`;
+          }
+        }
+      }
+      const skipCoverageAfterGreenProbes = falsifyFirstActive && lastSpecProbePassed;
+      if (!skipCoverageAfterGreenProbes && !coverageWarned && roomForCoverage && srcFiles.length > 0) {
         const coupled = new Set<string>();
         for (const c of changed) {
           for (const nb of srcNeighbors.get(c) ?? []) if (!seenSrc.has(nb)) coupled.add(nb);
@@ -1564,17 +1633,55 @@ async function buildPatchedReviewContent(directive: string): Promise<string> {
   } else {
     await takeSnippets(orderedResidual, 32_000 + spare, "unchanged");
   }
+
+  let importCheatSheet = "";
+  if (FALSIFY_FIRST) {
+    const sheetLines: string[] = [];
+    for (const tf of testGraphFiles.slice(0, 3)) {
+      const raw = parsedMods.get(tf)?.text ?? await codebase.read(tf).catch(() => "");
+      if (!raw) continue;
+      const imps = raw
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => /^import\b/.test(l))
+        .map((l) => l.replace(/from\s+(['"])\.\.\/src\//g, "from $1./src/"))
+        .slice(0, 12);
+      if (imps.length > 0) sheetLines.push(`// From ${tf} (repo-root specifiers for run_spec_probes):\n${imps.join("\n")}`);
+    }
+    const topBarrels = [...began.keys()]
+      .filter((p) => /^src\/(?:index\.js|s\d+[^/]*\/index\.js)$/.test(p))
+      .sort()
+      .slice(0, 8);
+    for (const bp of topBarrels) {
+      const bText = parsedMods.get(bp)?.text ?? "";
+      if (!bText) continue;
+      const oneLine = bText.split("\n").map((l) => l.trim()).filter((l) => /^export\b/.test(l)).slice(0, 4).join(" ; ");
+      if (oneLine) sheetLines.push(`// ${bp}: ${oneLine.slice(0, 220)}`);
+    }
+    if (sheetLines.length > 0) {
+      importCheatSheet = `[Repo-root ESM import cheat-sheet for \`run_spec_probes\`]\n${sheetLines.join("\n").slice(0, 2_400)}`;
+    }
+  }
+
+  const workflowInstruction = FALSIFY_FIRST
+    ? "Falsify-Before-Patch workflow (mandatory):\n" +
+      "1. On Turn 1, call `run_spec_probes` ONCE with a consolidated standalone ESM script (`import ... from \"./src/...\"`) testing EVERY documented guarantee in ARCHITECTURE.md — including edge cases in ALREADY draft-edited modules as well as untouched guarantee-owner modules! Wrap each independent invariant check in `try { ... } catch (e) { failures.push(\"G_i: \" + e.message); }` and `if (failures.length) { console.error(failures.join(\"\\n\")); process.exit(1); }` so ALL silent defects surface in a single probe execution (test multi-step state transitions, savepoint/rollback deep-cloning, update/delete derived-index sync, negative/0/tie-break ordering, epoch/version fences, and large-N hot-path complexity).\n" +
+      "2. If `run_spec_probes` exits 0 (all genuine specification guarantees hold) and the test suite is green, call `finish` IMMEDIATELY without making speculative edits.\n" +
+      "3. If `run_spec_probes` reproduces 1+ concrete specification failures, batch all root-cause `edit`s across `src/` (plus `read_many` only if an unpreloaded helper is implicated) in Turn 2, then call `finish` (which automatically re-runs both `npm test` and your spec probe script at $0)."
+    : "Check what the visible examples omit: tie each suspected defect to a specific documented guarantee and trace one failing sequence end-to-end (including repeated operations, rollback/restore, negative/boundary values, downstream readers, and nested callee complexity on hot paths). Apply concrete supported fixes directly (you already have preloaded source above, so you can batch `edit` + `read_many` immediately without wasting turns), verify tests pass, and call `finish`.";
+
   return [
     task,
     `[Forked trajectory directive]: ${directive}`,
     ...(partitionNotice ? [partitionNotice] : []),
+    ...(importCheatSheet ? [importCheatSheet] : []),
     architectureContext,
     visibleContext,
     verificationText,
     `[Draft already applied] changed: ${changed.join(", ") || "none"}; added: ${made.join(", ") || "none"}; deleted: ${gone.join(", ") || "none"}`,
     ...(ledgerInfo.text ? [ledgerInfo.text] : []),
     ...(residualHints ? [`[Residual $0 static risk sites on patched tree — inspect untouched coupled modules & draft edits]\n${residualHints}`] : []),
-    "Check what the visible examples omit: tie each suspected defect to a specific documented guarantee and trace one failing sequence end-to-end (including repeated operations, rollback/restore, negative/boundary values, downstream readers, and nested callee complexity on hot paths). Apply concrete supported fixes directly (you already have preloaded source above, so you can batch `edit` + `read_many` immediately without wasting turns), verify tests pass, and call `finish`.",
+    workflowInstruction,
     `[Remaining active modules not preloaded; read only as needed] ${[...draft, ...orderedResidual].filter((p) => !included.has(p)).slice(0, 35).join(", ") || "none"}`,
     `[Current source]\n${snippets.join("\n\n")}`,
   ].filter(Boolean).join("\n\n");
@@ -1617,7 +1724,14 @@ while (finished === undefined) {
   asked += 1;
   if (BRANCH_NOTE !== undefined && !branchNoteSent && asked >= BRANCH_AT_TURN) {
     branchNoteSent = true;
-    if (REVIEW_PATCHED_TREE && ADAPTIVE && codebase === workspace && (!fullSrcPreloaded || PARTITION_COUNT >= 2)) {
+    branchActivatedSeq = opSeq;
+    if (FALSIFY_FIRST && !falsifyFirstActive) {
+      falsifyFirstActive = true;
+      if (!mine.some((t) => t.name === runSpecProbesTool.name)) {
+        mine.splice(mine.length - 1, 0, runSpecProbesTool);
+      }
+    }
+    if (REVIEW_PATCHED_TREE && ADAPTIVE && codebase === workspace && (!fullSrcPreloaded || PARTITION_COUNT >= 2 || FALSIFY_FIRST)) {
       const cleanPacket = await buildPatchedReviewContent(BRANCH_NOTE);
       messages.splice(0, messages.length, { role: "user", content: cleanPacket });
     } else {
@@ -1761,7 +1875,14 @@ while (finished === undefined) {
 }
 
 // What the model says it did — and what was done.
-await ctx.done({ summary: finished, asked, forgotten, summed, files: await done() });
+await ctx.done({
+  summary: finished,
+  asked,
+  forgotten,
+  summed,
+  ...(lastSpecProbeScript !== "" && { specProbe: lastSpecProbeScript.slice(0, 24_000) }),
+  files: await done(),
+});
 } finally {
   if (snapRoot) await codebase.shell(`rm -rf -- ${qShell(snapRoot)}`).catch(() => {});
 }

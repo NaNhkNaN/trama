@@ -189,26 +189,135 @@ async function agentCall(endpoint: "/agent/instruct" | "/agent/generate", body: 
 }
 
 /**
+ * Signed thinking-block integrity cache (`signature -> original JSON.stringify(reply.content)`).
+ * When a programmable or self-modifying harness mutates an assistant reply's `content` in place
+ * (e.g. truncating tool arguments, redacting text, or splicing parts), any provider cryptographic
+ * signature on `thinking` / `redacted_thinking` parts becomes invalid and triggers HTTP 400.
+ * Untouched replies (and replies restored from `ctx.state` in a later process) pass through byte-for-byte unchanged.
+ */
+const MAX_SIGNED_REPLIES = 512;
+const signedReplyContentBySig = new Map<string, string>();
+
+function signaturesOfContent(content: unknown): string[] {
+  if (!Array.isArray(content)) return [];
+  const sigs: string[] = [];
+  for (const part of content) {
+    if (!isOwn(part)) continue;
+    const rec = part as Record<string, unknown>;
+    const sig = typeof rec.thinkingSignature === "string" && rec.thinkingSignature !== ""
+      ? rec.thinkingSignature
+      : typeof rec.signature === "string" && rec.signature !== ""
+        ? rec.signature
+        : rec.type === "redacted_thinking" && typeof rec.data === "string" && rec.data !== ""
+          ? `redacted:${rec.data}`
+          : undefined;
+    if (sig !== undefined) sigs.push(sig);
+  }
+  return sigs;
+}
+
+function isThinkingBlockPart(part: unknown): boolean {
+  if (!isOwn(part)) return false;
+  const rec = part as Record<string, unknown>;
+  return rec.type === "thinking" || rec.type === "redacted_thinking" || "thinkingSignature" in rec;
+}
+
+function hasCorruptedEmptySignature(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  return content.some((part) => {
+    if (!isOwn(part)) return false;
+    const rec = part as Record<string, unknown>;
+    if (rec.type === "thinking" && ("thinkingSignature" in rec || "signature" in rec)) {
+      const s = rec.thinkingSignature ?? rec.signature;
+      return typeof s === "string" && s.trim() === "";
+    }
+    return false;
+  });
+}
+
+function rememberSignedReply<T>(reply: T): T {
+  if (!isOwn(reply)) return reply;
+  const rec = reply as Record<string, unknown>;
+  if (rec.role !== "assistant" || !Array.isArray(rec.content)) return reply;
+  const sigs = signaturesOfContent(rec.content);
+  if (sigs.length === 0) return reply;
+  const snap = JSON.stringify(rec.content);
+  for (const sig of sigs) {
+    if (signedReplyContentBySig.has(sig)) signedReplyContentBySig.delete(sig);
+    signedReplyContentBySig.set(sig, snap);
+    if (signedReplyContentBySig.size > MAX_SIGNED_REPLIES) {
+      const oldest = signedReplyContentBySig.keys().next().value;
+      if (oldest !== undefined) signedReplyContentBySig.delete(oldest);
+    }
+  }
+  return reply;
+}
+
+function sanitizeMutatedThinkingMessages(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
+  let anyChanged = false;
+  const next = messages.map((msg) => {
+    if (!isOwn(msg)) return msg;
+    const rec = msg as Record<string, unknown>;
+    if (rec.role !== "assistant" || !Array.isArray(rec.content)) return msg;
+    const sigs = signaturesOfContent(rec.content);
+    const corruptedEmpty = hasCorruptedEmptySignature(rec.content);
+    if (sigs.length === 0 && !corruptedEmpty) return msg;
+    let mutated = corruptedEmpty;
+    if (!mutated && sigs.length > 0) {
+      let currentSnap: string | undefined;
+      for (const sig of sigs) {
+        const origSnap = signedReplyContentBySig.get(sig);
+        if (origSnap !== undefined) {
+          currentSnap ??= JSON.stringify(rec.content);
+          if (currentSnap !== origSnap) {
+            mutated = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!mutated) return msg;
+    const kept = rec.content.filter((part) => !isThinkingBlockPart(part));
+    anyChanged = true;
+    return {
+      ...rec,
+      content: kept.length > 0 ? kept : [{ type: "text", text: "[thinking omitted]" }],
+    };
+  });
+  return anyChanged ? next : messages;
+}
+
+/**
  * A request to a model as it is sent: of each tool, what it declares. Its
  * function stays here, and waits for nobody: no agent is asked that would
  * call it — the program reads the model's calls in the reply, and runs what
  * it will.
  */
 function asSent(request: ModelRequest): RequestBody<"/agent/complete"> {
-  const tools = isOwn(request) ? (request as { tools?: unknown }).tools : undefined;
-  if (!Array.isArray(tools)) return request;
-  const declared = tools.map((tool: unknown) => {
-    if (!isOwn(tool)) return tool;
-    const { run: _run, ...rest } = tool as Partial<AgentTool>;
-    return rest;
-  });
-  return { ...request, tools: declared };
+  if (!isOwn(request)) return request;
+  const reqObj = request as unknown as Record<string, unknown>;
+  const tools = reqObj.tools;
+  const cleanMessages = sanitizeMutatedThinkingMessages(reqObj.messages);
+  const declared = Array.isArray(tools)
+    ? tools.map((tool: unknown) => {
+        if (!isOwn(tool)) return tool;
+        const { run: _run, ...rest } = tool as Partial<AgentTool>;
+        return rest;
+      })
+    : undefined;
+  if (declared === undefined && cleanMessages === reqObj.messages) return request;
+  return {
+    ...request,
+    ...(cleanMessages !== reqObj.messages && { messages: cleanMessages as ModelRequest["messages"] }),
+    ...(declared !== undefined && { tools: declared }),
+  };
 }
 
 export const agent: Agent = {
   instruct: async (prompt, opts) => agentCall("/agent/instruct", withOptions({ prompt }, opts)),
   generate: async (input) => agentCall("/agent/generate", input),
-  complete: async (request) => call("/agent/complete", asSent(request)),
+  complete: async (request) => rememberSignedReply(await call("/agent/complete", asSent(request))),
 };
 
 export const tools: Tools = {

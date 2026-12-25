@@ -38,6 +38,7 @@ const given = ctx.input.args as {
   falsifyProbes?: boolean | string;
   subDeltaProbes?: boolean | string;
   partitionPostPatch?: boolean | string;
+  falsifyFirst?: boolean | string;
   vetAdditive?: boolean | string;
   testCommand?: string;
   directives?: string[];
@@ -100,6 +101,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
   const useFalsifyProbes = !(given.falsifyProbes === false || given.falsifyProbes === "false");
   const useSubDeltaProbes = !(given.subDeltaProbes === false || given.subDeltaProbes === "false");
   const partitionPostPatch = !(given.partitionPostPatch === false || given.partitionPostPatch === "false");
+  const useFalsifyFirst = given.falsifyFirst === true || given.falsifyFirst === "true";
   const vetAdditive = given.vetAdditive === true || given.vetAdditive === "true";
   const modelOpt = typeof given.model === "string" && given.model.trim() !== "" ? given.model.trim() : undefined;
   const judgeModelOpt = typeof given.judgeModel === "string" && given.judgeModel.trim() !== "" ? given.judgeModel.trim() : modelOpt;
@@ -128,7 +130,13 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     "Branch 3 (Adversarial State-Transition & Complexity Audit): Focus on multi-step state machine interleaves (apply -> update group -> savepoint -> mutate -> rollback -> compact) and large-N asymptotic hot paths. Inspect storage, index, and maintenance layers for shallow reference aliasing, un-restored counters/epochs, or hidden O(N^2) loops, verify with `npm test`, and call finish.",
     "Branch 4 (Minimal Root-Cause & Regression Guard): Verify every caller/callee edge of the modified functions, ensure zero unintended side effects or partial-batch mutations on thrown errors, re-run `npm test`, and call finish.",
   ];
-  const defaultDirectives = forkMode === "post-patch" ? POST_PATCH_DIRECTIVES : EARLY_DIRECTIVES;
+  const FALSIFY_FIRST_DIRECTIVES = [
+    "Adversarial Specification Falsification & Targeted Repair: Visible tests pass on surface cases while silent cross-module defects may remain in untouched OR draft-edited modules. On Turn 1, call `run_spec_probes` ONCE with a consolidated multi-check ESM script (catching each check into a `failures` array before `process.exit(1)` so all violated ARCHITECTURE.md guarantees surface in one run: multi-step state transitions, savepoint/rollback deep-cloning, update/delete derived-index sync, negative/0/tie-break ordering, epoch/version fences, and O(1)/O(log N) hot-path bounds). If all checks exit 0, call `finish` immediately without speculative edits. If checks reproduce concrete violations, batch root-cause `edit`s across `src/` in Turn 2 and call `finish` once both `npm test` and your spec probes pass.",
+    "Secondary Specification Falsification & Cross-Layer Audit: On Turn 1, call `run_spec_probes` with an end-to-end multi-step sequence stress test across downstream readers, rollback/compaction interleaves, and error-path atomicity. Finish immediately if exit 0; otherwise patch the failing modules in `src/` and re-verify.",
+  ];
+  const defaultDirectives = forkMode === "post-patch"
+    ? (useFalsifyFirst ? FALSIFY_FIRST_DIRECTIVES : POST_PATCH_DIRECTIVES)
+    : EARLY_DIRECTIVES;
   const directives = Array.isArray(given.directives) && given.directives.length > 0
     ? given.directives.map((d) => String(d))
     : defaultDirectives;
@@ -186,6 +194,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     replayedModelCalls: number;
     isTrunk: boolean;
     pureAdditiveOverTrunk: boolean;
+    specProbe?: string;
   }
 
   try {
@@ -199,6 +208,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       replayedModelCalls: number,
       trunkSums?: Map<string, string>,
       trunkChanged?: string[],
+      specProbe?: string,
     ): Promise<CandidateEval> => {
       const now = await sumsAt(dir);
       const changed = [...now].filter(([p, s]) => initialSums.has(p) && initialSums.get(p) !== s).map(([p]) => p).sort();
@@ -215,6 +225,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
           return {
             name, dir, status, testOk: false, protectedTouched: true, scratchLeft, sums: now,
             changed, made, gone, replayedModelCalls, isTrunk: name === "branch-1", pureAdditiveOverTrunk: false,
+            ...(specProbe ? { specProbe } : {}),
           };
         }
         testOk = !ran.timedOut && ran.exitCode === 0;
@@ -241,6 +252,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         replayedModelCalls,
         isTrunk: name === "branch-1",
         pureAdditiveOverTrunk,
+        ...(specProbe ? { specProbe } : {}),
       };
     };
 
@@ -347,6 +359,27 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       );
     };
 
+    const runSingleProbeDetailed = async (srcDir: string, probeCode: string, tag: string): Promise<{ ok: boolean; output: string }> => {
+      const box = `${scratchRoot}/pdet-${tag}-${Date.now().toString(36)}`;
+      try {
+        await prepProbeCopy(srcDir, box);
+        const enc = encodeURIComponent(probeCode);
+        const w = await tools.shell(
+          `node -e 'require("fs").writeFileSync(process.argv[1], decodeURIComponent(process.argv[2]))' ${qShell(`${box}/.trama-falsify-probe.mjs`)} ${qShell(enc)}`,
+          { timeout: 5_000 },
+        );
+        if (w.exitCode !== 0) return { ok: false, output: "failed to write probe" };
+        const r = await tools.shell(`cd ${qShell(box)} && node .trama-falsify-probe.mjs`, { timeout: 8_000 });
+        const ok = !r.timedOut && r.exitCode === 0;
+        const msg = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join("\n").slice(0, 900);
+        return { ok, output: ok ? "PASS (exit 0)" : `FAIL (exit ${r.timedOut ? 124 : r.exitCode}): ${msg || "(no output)"}` };
+      } catch (e) {
+        return { ok: false, output: `FAIL: ${String(e).slice(0, 300)}` };
+      } finally {
+        await tools.shell(`rm -rf -- ${qShell(box)}`).catch(() => {});
+      }
+    };
+
     const runProbesOnDir = async (srcDir: string, probes: string[], tag: string): Promise<boolean[]> => {
       if (probes.length === 0) return [];
       const box = `${scratchRoot}/pbox-${tag}-${Date.now().toString(36)}`;
@@ -444,11 +477,23 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             if (rd) { archDoc = rd.slice(0, 12_000); break; }
           }
         }
-        const [diffA, deltaAB, importSheet] = await Promise.all([
+        const [diffA, deltaAB, importSheet, branchProbeEvidence] = await Promise.all([
           candidateDiff(candA, targetDir, initialSums, 9_000),
           candidateDiff(candB, candA.dir, candA.sums, 14_000),
           useFalsifyProbes ? buildPublicImportCheatSheet(candA, candB) : Promise.resolve(""),
+          useFalsifyProbes && candB.specProbe
+            ? Promise.all([
+                runSingleProbeDetailed(candA.dir, candB.specProbe, "bpA"),
+                runSingleProbeDetailed(candB.dir, candB.specProbe, "bpB"),
+              ]).then(([ra, rb]) => ({ ra, rb, code: candB.specProbe! }))
+            : Promise.resolve(undefined),
         ]);
+        const branchProbeBlock = branchProbeEvidence
+          ? `[Branch-synthesized reproducer probe differential ($0 executed — verify against ARCHITECTURE.md that this probe tests only genuine documented guarantees and not invented assumptions)]\n` +
+            `- Candidate A (${candA.name}): ${branchProbeEvidence.ra.output}\n` +
+            `- Candidate B (${candB.name}): ${branchProbeEvidence.rb.output}\n` +
+            `\`\`\`mjs\n${branchProbeEvidence.code.slice(0, 3_200)}\n\`\`\``
+          : "";
         const sys = useFalsifyProbes
           ? "You are a clean-context software patch arbiter with differential falsification. Both Candidate A and Candidate B already pass the visible test suite, so you must test silent cross-module invariants, state-machine/rollback deep-cloning, schema/epoch & falsy/negative/0 edge cases, comparator tie-breaking, and asymptotic complexity. First emit 1-2 self-contained ```probe ... ``` ESM Node.js scripts (run from repo root via `node probe.mjs`, importing `./src/...` and `node:assert/strict`, exiting 0 iff the documented specification holds and throwing on any violation where A and B differ), then state brief reasoning and end with `VERDICT: A` or `VERDICT: B`."
           : "You are a clean-context software patch arbiter. Both Candidate A and Candidate B pass the visible test suite, so you must judge silent cross-module invariants, state-machine/rollback completeness, schema/epoch & negative-number edge cases, asymptotic complexity, and absence of regressions. End your response with `VERDICT: A` or `VERDICT: B`.";
@@ -458,6 +503,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
           ...(importSheet ? [`[Repo-root ESM import specifiers & touched exports for \`\`\`probe\`\`\` scripts]\n${importSheet}`] : []),
           `[Candidate A (${candA.name}: ${candA.changed.length} files changed)]\n${diffA}`,
           `[Delta from Candidate A to Candidate B (${candB.name}); apply this diff to A, not to the original]\n${deltaAB}`,
+          ...(branchProbeBlock ? [branchProbeBlock] : []),
           useFalsifyProbes
             ? `1. Emit 1-2 concise \`\`\`probe\nimport assert from "node:assert/strict";\n...\n\`\`\` ESM falsification scripts targeting the exact documented invariants where Candidate A and Candidate B diverge (only test guarantees genuinely required by the task/architecture; never assume undocumented behavior).\n2. Briefly compare A vs B (<= 5 lines) and end with \`VERDICT: A\` or \`VERDICT: B\` (prefer A if B's extra changes look speculative or risk regressions).`
             : `Compare Candidate A and Candidate B strictly on correctness across silent invariants and edge cases (prefer the candidate that fixes genuine cross-module defects without introducing regressions or partial hacks; if Candidate B's extra changes look speculative or break an invariant Candidate A preserved, choose A). Reply briefly (<= 6 lines) and end with \`VERDICT: A\` or \`VERDICT: B\`.`,
@@ -471,8 +517,19 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             ...(judgeModelOpt !== undefined && { model: judgeModelOpt }),
           });
           const text = reply.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+          const verdictMatch = /VERDICT:\s*([AB])\b/i.exec(text);
+          const arbiterPrefersB = verdictMatch?.[1]?.toUpperCase() === "B";
           if (useFalsifyProbes) {
             const probes = extractProbeSnippets(text);
+            if (
+              arbiterPrefersB &&
+              branchProbeEvidence &&
+              !branchProbeEvidence.ra.ok &&
+              branchProbeEvidence.rb.ok &&
+              probes.length < 3
+            ) {
+              probes.push(branchProbeEvidence.code);
+            }
             probeStats.probesExtracted += probes.length;
             if (probes.length > 0) {
               const pr = await runDifferentialProbes(candA, candB, probes);
@@ -571,11 +628,22 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     const remTotal = usage0.remaining.calls;
     const explicitTrunkCalls = given.trunkCalls !== undefined ? Math.max(1, Math.floor(Number(given.trunkCalls))) : undefined;
     const explicitBranchCalls = given.branchCalls !== undefined ? Math.max(1, Math.floor(Number(given.branchCalls))) : undefined;
+    // Under `falsifyFirst` with < 11 total calls, consolidate to 2 branches (1 deep trunk + 1 >=3-call falsify-then-patch fork + 1 arbiter)
+    // so forks never starve into 2-call blind edits without a post-edit verification turn.
+    const effectiveBranchCount =
+      useFalsifyFirst &&
+      forkMode === "post-patch" &&
+      explicitBranchCalls === undefined &&
+      remTotal !== undefined &&
+      Number.isFinite(remTotal) &&
+      remTotal < 11
+        ? Math.min(branchCount, 2)
+        : branchCount;
     // Conditionally preserve 1 live call for conflicting passing patches when >= 6 total calls are available
-    // (e.g. 7 calls -> 4 trunk + 2 post-patch branch + 1 arbiter; if trunk fails its test gate, release that call to the repair fork).
+    // (e.g. 7 calls -> 4 trunk + 2 post-patch branch + 1 arbiter; 9 calls falsifyFirst -> 5 trunk + 3 fork + 1 arbiter).
     const reserveForConflict = useArbiter &&
       forkMode === "post-patch" &&
-      branchCount >= 2 &&
+      effectiveBranchCount >= 2 &&
       remTotal !== undefined &&
       Number.isFinite(remTotal) &&
       remTotal >= 6 &&
@@ -584,20 +652,29 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     let trunkCalls = explicitTrunkCalls;
     let perBranchCalls = explicitBranchCalls;
     if (trunkCalls === undefined && remTotal !== undefined && Number.isFinite(remTotal)) {
-      if (branchCount === 1 || remTotal <= 3) {
+      if (effectiveBranchCount === 1 || remTotal <= 3) {
         trunkCalls = remTotal;
       } else if (forkMode === "post-patch") {
-        // At 7 calls / 2 branches: 4 trunk + 2 branch-2 + 1 arbiter;
-        // At 9 calls / 3 branches: 4 trunk + 2 branch-2 + 2 branch-3 + 1 arbiter.
-        const postPatchReserve = branchCount >= 3 && remTotal >= 8
-          ? Math.min(2 * (branchCount - 1), Math.max(2, remTotal - 4 - Number(reserveForConflict)))
-          : Math.min(2 * (branchCount - 1), Math.max(1, Math.floor(remTotal * 0.32)));
-        trunkCalls = Math.max(2, remTotal - postPatchReserve - Number(reserveForConflict));
+        if (useFalsifyFirst && effectiveBranchCount === 2) {
+          // Adaptive Trunk-First geometry:
+          //   remTotal=9 -> 5 trunk + 3 fork (+1 arbiter; or 4 fork if trunk finishes in <=4 calls);
+          //   remTotal=8 -> 4 trunk + 3 fork + 1 arbiter;
+          //   remTotal=7 -> 4 trunk + 2 fork + 1 arbiter (or 3 fork if trunk finishes in <=3 calls).
+          const minForkCalls = remTotal >= 8 ? 3 : 2;
+          trunkCalls = Math.max(2, remTotal - minForkCalls - Number(reserveForConflict));
+        } else {
+          // At 7 calls / 2 branches: 4 trunk + 2 branch-2 + 1 arbiter;
+          // At 9 calls / 3 branches: 4 trunk + 2 branch-2 + 2 branch-3 + 1 arbiter.
+          const postPatchReserve = effectiveBranchCount >= 3 && remTotal >= 8
+            ? Math.min(2 * (effectiveBranchCount - 1), Math.max(2, remTotal - 4 - Number(reserveForConflict)))
+            : Math.min(2 * (effectiveBranchCount - 1), Math.max(1, Math.floor(remTotal * 0.32)));
+          trunkCalls = Math.max(2, remTotal - postPatchReserve - Number(reserveForConflict));
+        }
       } else {
-        // Early-fork geometry: split trunk ~ceil((remTotal + 1) / branchCount) (e.g. 4 + 3 at remTotal=7, B=2).
-        trunkCalls = Math.max(2, Math.ceil((remTotal + 1) / branchCount));
+        // Early-fork geometry: split trunk ~ceil((remTotal + 1) / effectiveBranchCount) (e.g. 4 + 3 at remTotal=7, B=2).
+        trunkCalls = Math.max(2, Math.ceil((remTotal + 1) / effectiveBranchCount));
         if (perBranchCalls === undefined) {
-          perBranchCalls = Math.max(1, Math.floor((remTotal - trunkCalls) / (branchCount - 1)));
+          perBranchCalls = Math.max(1, Math.floor((remTotal - trunkCalls) / (effectiveBranchCount - 1)));
         }
       }
     }
@@ -654,16 +731,16 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       ? (explicitForkAfter !== undefined ? Math.min(explicitForkAfter, Math.max(1, trunkModelTurns)) : trunkModelTurns)
       : (explicitForkAfter ?? 1);
     const canFork = !skipAdaptiveFork &&
-      branchCount > 1 &&
+      effectiveBranchCount > 1 &&
       trunkRunId !== undefined &&
       (forkMode === "post-patch" ? trunkModelTurns >= 1 : trunkModelTurns > forkCut);
 
     if (canFork) {
-      for (let b = 2; b <= branchCount; b++) {
+      for (let b = 2; b <= effectiveBranchCount; b++) {
         const uNow = await ctx.usage();
         const remNow = uNow.remaining.calls;
         if (remNow !== undefined && remNow < 1) break;
-        const remainingBranches = branchCount - b + 1;
+        const remainingBranches = effectiveBranchCount - b + 1;
         const judgeReserve = reserveForConflict &&
           trunkEval.testOk &&
           !trunkEval.protectedTouched &&
@@ -684,9 +761,10 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         const useOrthogonalPartition =
           useCleanPostPatchPacket &&
           partitionPostPatch &&
-          branchCount >= 3 &&
+          effectiveBranchCount >= 3 &&
           workerAccepts("partitionCount") &&
           workerAccepts("partitionIndex");
+        const passFalsifyFirst = useFalsifyFirst && forkMode === "post-patch" && workerAccepts("falsifyFirst");
         const forkRes = await runner.runProgram({
           projectDir: workerDir,
           workspaceDir: bDir,
@@ -705,7 +783,8 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             branchNote: directive,
             branchAtTurn: forkCut + 1,
             ...(useCleanPostPatchPacket && { reviewPatchedTree: true }),
-            ...(useOrthogonalPartition && { partitionIndex: b - 2, partitionCount: branchCount - 1 }),
+            ...(useOrthogonalPartition && { partitionIndex: b - 2, partitionCount: effectiveBranchCount - 1 }),
+            ...(passFalsifyFirst && { falsifyFirst: true }),
           },
         });
         const forkHist = await runner.readHistory(workerDir, { runs: 1 });
@@ -713,6 +792,9 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         const forkDig = forkRunId ? await runner.summarizeJournal(workerDir, { run: forkRunId }).catch(() => null) : null;
         const repModels = forkDig?.forkedFrom?.modelCallsReplayed ?? 0;
         totalReplayedModelCalls += repModels;
+        const forkSpecProbe = typeof (forkRes.result as Record<string, unknown> | undefined)?.specProbe === "string"
+          ? String((forkRes.result as Record<string, unknown>).specProbe).trim()
+          : undefined;
         candidates.push(
           await evaluateCandidateDir(
             `branch-${b}`,
@@ -721,6 +803,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             repModels,
             trunkEval.sums,
             [...trunkEval.changed, ...trunkEval.made, ...trunkEval.gone],
+            forkSpecProbe || undefined,
           ),
         );
       }

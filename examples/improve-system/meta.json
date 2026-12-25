@@ -13,6 +13,7 @@
     "architectModel?": "string: optional provider/model override for the architect harness",
     "architectTurns?": "number: max turns per architect pass (defaults to max(45, architectBudget.calls + 20))",
     "architectBudget?": "object: optional { calls?, cost?, tokens? } cap per architect pass",
+    "slimCalls?": "number: optional independent model-call cap for diagnostic/cost-slimming retry passes (defaults to clamp(ceil(0.65 * architectBudget.calls), 10, 14))",
     "runs?": "number: evaluation runs per input (default: 1)",
     "trials?": "number: in-sandbox diagnostic trial passes on shown inputs before heldBack gating (default: 1)",
     "atMost?": "number: max mean cost/token/call multiple allowed vs baseline",
