@@ -241,9 +241,10 @@ cli
   .option("--projects-dir <dir>", "Scoped directory of projects (<dir>/<name>) for this run and everything it starts, while .trama/config.json stays the runner's own")
   .option("--fork <spec>", "Replay an initial prefix of a recorded run from its journal at zero model cost and continue live: <runId>, latest, <runId>@<calls>, or <runId>@m<modelCalls>")
   .option("--fork-loose", "With --fork, match prefix calls by endpoint even when request payloads differ, and switch live on mismatch")
+  .option("--replay-on-repair", "When a run crashes after completing earlier calls, fast-forward the prior attempt's completed journal prefix at zero model cost during repair attempts")
   .option("--no-making", "Give the run no way to make projects, or change them — nor any run it starts: for a run whose program, or the model at work in it, is not to touch what else there is")
   .option("--json", "Say what the run came to as JSON on standard output — its status, its result, its check — and nothing else there: what is said as the run goes is on standard error")
-  .action(command(async (name: string, opts: { timeout?: string; model?: string; arg: string[]; budget: string[]; check?: string; fixWith?: string; atVersion?: string; workspace?: string; projectsDir?: string; fork?: string; forkLoose?: boolean; making: boolean; json?: boolean }) => {
+  .action(command(async (name: string, opts: { timeout?: string; model?: string; arg: string[]; budget: string[]; check?: string; fixWith?: string; atVersion?: string; workspace?: string; projectsDir?: string; fork?: string; forkLoose?: boolean; replayOnRepair?: boolean; making: boolean; json?: boolean }) => {
     let timeout: number | undefined;
     if (opts.timeout !== undefined) {
       timeout = Number(opts.timeout);
@@ -294,7 +295,7 @@ cli
     const asked = withinARun();
     // (With --json, from here on: a run that is not begun — no such project, arguments that do not fit — has no document.)
     const say = opts.json ? theResultAlone() : undefined;
-    const result = await stoppable((signal) => runProgram({ projectDir, ...(scopedProjectsDir !== undefined && { projectsDir: scopedProjectsDir }), ...(forkFrom !== undefined && { forkFrom }), timeout, ...(opts.model !== undefined && { model: opts.model }), args, budget, checkWith: opts.check, ...(opts.fixWith !== undefined && { repairWith: opts.fixWith }), ...(version !== undefined && { version }), ...(workspaceDir !== undefined && { workspaceDir }), ...(opts.making === false && { making: false }), ...(asked && { label: name }), signal }));
+    const result = await stoppable((signal) => runProgram({ projectDir, ...(scopedProjectsDir !== undefined && { projectsDir: scopedProjectsDir }), ...(forkFrom !== undefined && { forkFrom }), ...(opts.replayOnRepair && { replayOnRepair: true }), timeout, ...(opts.model !== undefined && { model: opts.model }), args, budget, checkWith: opts.check, ...(opts.fixWith !== undefined && { repairWith: opts.fixWith }), ...(version !== undefined && { version }), ...(workspaceDir !== undefined && { workspaceDir }), ...(opts.making === false && { making: false }), ...(asked && { label: name }), signal }));
     if (say) await say(result);
     // (Without --json: what the run gave, after what was said as it went — for whoever is looking on.)
     else if (result.status === "done" && result.result !== undefined) console.log(JSON.stringify(result.result, null, 2));

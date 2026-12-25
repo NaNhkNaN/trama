@@ -72,6 +72,8 @@ const runProgramOnce = (options: RunOnceOptions) =>
 
 interface ExecuteOptions extends RunOnceOptions {
   maxRepairAttempts: number;
+  /** Whether repair attempts replay the prior failed attempt's completed prefix at zero model cost before continuing live. */
+  replayOnRepair?: boolean;
   /** Why the run is not fixed where it fails, though it was asked for with fixes: it is not its asker's to have fixed (see `runProgram`). */
   notFixed?: string;
   /** Whether what the agent asked for a fix changes beside the program is tried, and kept, with the fix (see TramaConfig). Kept, unless said otherwise. */
@@ -261,8 +263,42 @@ async function tryFix(options: ExecuteOptions, staged: Staged, fixed: string, at
   const { root: copyRoot, name: itsName, allowed, parts: was } = staged.fix;
   const programIs = () => programParts(stagedProject);
   // If the copy cannot be run at all, or is left unusable, this fix did not work either.
-  // A repair attempt runs the fixed program fresh (not replaying attempt 0's already-consumed prefix).
-  const trial = await runProgramOnce({ ...options, projectDir: stagedProject, attempt, replaying: undefined, initialState: undefined }).catch((err): RunOnceResult => ({
+  // When `replayOnRepair` is enabled and the fixer did not alter sibling project data files, fast-forward the prior
+  // failed attempt's completed call prefix from the run's journal at zero model cost before continuing live.
+  let repairReplay: ReturnType<typeof createReplay> | undefined;
+  let repairInitialState: Record<string, unknown> | undefined;
+  if (options.replayOnRepair === true && options.journal.run && (staged.changed?.length ?? 0) === 0) {
+    try {
+      const prevRec = readRecording(projectDir, options.journal.run);
+      if (prevRec.calls.some((c) => c.answer?.ok === true)) {
+        repairInitialState = prevRec.state;
+        repairReplay = createReplay(prevRec, {
+          place: { from: dirname(projectAt(stagedProject)), to: dirname(projectAt(projectDir)) },
+          liveAfter: true,
+          liveOnMismatch: true,
+          trimFailedTail: true,
+          reapplyWrites: true,
+          onLive: (info) =>
+            options.journal.note("fork-live", {
+              fromRun: prevRec.run,
+              fromAttempt: prevRec.attempt,
+              forRepairAttempt: attempt,
+              ...info,
+            }),
+        });
+      }
+    } catch {
+      repairReplay = undefined;
+      repairInitialState = undefined;
+    }
+  }
+  const trial = await runProgramOnce({
+    ...options,
+    projectDir: stagedProject,
+    attempt,
+    replaying: repairReplay,
+    initialState: repairInitialState,
+  }).catch((err): RunOnceResult => ({
     outcome: null,
     failure: `The repaired program could not be run: ${messageOf(err)}`,
   }));
@@ -1201,6 +1237,9 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
   const { projectDir } = options;
   const targetProjectsDir = options.projectsDir !== undefined ? checkedProjectsDir(options.projectsDir) : currentProjectsDir();
   requireProject(projectDir);
+  if (options.replayOnRepair !== undefined && typeof options.replayOnRepair !== "boolean") {
+    throw new Error("replayOnRepair must be a boolean.");
+  }
   const forkSpec = options.forkFrom !== undefined ? checkedFork(options.forkFrom) : undefined;
   let forkRecording: Recording | undefined;
   let forkSourceProjectDir: string | undefined;
@@ -1325,6 +1364,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     ...(ofVersion !== undefined && { version: ofVersion }),
     timeout,
     maxRepairAttempts,
+    ...(options.replayOnRepair === true && { replayOnRepair: true }),
     repairWith,
     ...(options.model !== undefined && { model: options.model }),
     ...(options.making === false && { making: false }),
@@ -1377,6 +1417,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
       beyond,
       line,
       maxRepairAttempts,
+      ...(options.replayOnRepair === true && { replayOnRepair: true }),
       // (Said where it is why: a run that was to have no fix anyway is one whose fixes were turned off.)
       ...(withheld !== undefined && allowed > 0 && { notFixed: withheld }),
       timeout,

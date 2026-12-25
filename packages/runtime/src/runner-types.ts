@@ -105,6 +105,14 @@ export interface RunOptions {
   version?: number;
   maxRepairAttempts?: number;
   /**
+   * When `true` and a run crashes after completing earlier calls, each repair
+   * attempt replays the prior failed attempt's completed journal prefix at zero
+   * model cost (mirroring prefix writes and switching seamlessly to live
+   * execution at the crash point or at the first modified call via
+   * `liveOnMismatch`).
+   */
+  replayOnRepair?: boolean;
+  /**
    * Per-phase limit in ms on the program's own time, for each run and each
    * repair attempt. Time during which a run the program started with
    * runProgram() is in flight is not counted: that

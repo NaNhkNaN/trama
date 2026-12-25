@@ -1128,6 +1128,108 @@ async function shorten(characters: number): Promise<void> {
 let architectureContext = "", visibleContext = "";
 const fullSrcPreloaded = compactSrcContents.size > 0 && compactSrcContents.size === srcFiles.length && totalCompactSrcChars <= PRELOAD_SRC_CHAR_CAP;
 
+/**
+ * $0 deterministic static risk-hint scanner over src/ (harvested from Trial 31 zero-hint evolution):
+ * flags structural code patterns that frequently harbor silent, documented-but-untested defects
+ * (falsy `||` coercion on numeric/string values, comparators without full tie-breaks, shallow copies
+ * in snapshot/restore/clone paths, nested scans on hot paths, swallowed errors, and epoch/version fences).
+ */
+function riskHints(
+  maxChars = 3_600,
+  textOverrides?: ReadonlyMap<string, string>,
+): { text: string; totalSites: number } {
+  const LOOP = /\b(?:for|while)\s*\(|\.(?:forEach|map|reduce|filter|some|every|flatMap)\s*\(/;
+  const SCAN = /\.(?:indexOf|lastIndexOf|includes|find|findIndex|findLast|filter|some|every|sort|reduce|splice|slice)\s*\(|Object\.(?:keys|values|entries)\s*\(|\[\s*\.\.\.|Math\.(?:min|max)\s*\(\s*\.\.\.|Array\.from\s*\(/;
+  const COPYCTX = /snapshot|savepoint|rollback|restore|clone|checkpoint|copy|fork|undo|revert/i;
+  const FENCE = /\b(?:epoch|generation|schemaVersion|version|fence|term)\b/i;
+  const cats: Array<[string, string[]]> = [
+    ["falsy/default coercion (0, '', negative or NaN values swallowed by `||` / `!x`; prefer `??` / explicit undefined checks)", []],
+    ["comparator without full tie-break (equal keys, negative numbers, stable/deterministic order)", []],
+    ["shallow copy in snapshot/restore/clone path (nested objects/Maps/arrays may stay aliased; counters/epochs may not be restored)", []],
+    ["scan/copy inside a loop or hot path (possible O(N) or O(N^2) vs documented complexity)", []],
+    ["swallowed error / partial mutation before a possible throw (atomicity & rollback on failure)", []],
+    ["version/epoch/generation fence sites (check every producer and reader applies the fence)", []],
+  ];
+  const perFileCat = 3;
+  let totalSites = 0;
+  const candidatePaths = new Set<string>([
+    ...parsedMods.keys(),
+    ...compactSrcContents.keys(),
+    ...(textOverrides?.keys() ?? []),
+  ]);
+  for (const path of [...candidatePaths].sort()) {
+    if (!path.startsWith("src/")) continue;
+    const srcText = textOverrides?.get(path) ?? parsedMods.get(path)?.text ?? compactSrcContents.get(path);
+    if (!srcText) continue;
+    const lines = srcText.split("\n");
+    const counts = cats.map(() => 0);
+    const loopDepths: number[] = [];
+    let depth = 0, copyUntil = -1;
+    const add = (c: number, i: number, raw: string) => {
+      totalSites += 1;
+      if (counts[c] >= perFileCat) return;
+      counts[c] += 1;
+      cats[c][1].push(`${path}:${i + 1}: ${raw.trim().slice(0, 110)}`);
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const t = raw.trim();
+      const code = t.replace(/\/\/.*$/, "");
+      if (t.startsWith("//") || t.startsWith("*") || t.startsWith("/*") || t === "") continue;
+      while (loopDepths.length > 0 && depth < loopDepths[loopDepths.length - 1]) loopDepths.pop();
+      const inLoop = loopDepths.length > 0;
+      if (
+        /(?:^|[^|])\|\|\s*(?:-?\d|\[\]|\{\}|""|''|fallback\w*|default\w*|def\b)/i.test(code) ||
+        /(?:return|=|\()\s*[\w$.]*\b(?:val|value|weight|score|delta|offset|limit|count|amount|qty|size|index|idx|seq|price|ts|time|epoch|version|priority|rank|bonus)\b\s*\|\|\s*[\w$.]+/i.test(code) ||
+        (/\b(?:if|while)\s*\(\s*!\s*[\w$.]+\s*\)/.test(code) &&
+          !/\b(?:Map|Set)\b/.test(code) &&
+          /\b(?:id|count|n|num|value|amount|qty|size|index|idx|seq|offset|limit|price|ts|time|epoch|version|priority|rank|score|delta|weight)\b/i.test(code))
+      ) {
+        add(0, i, raw);
+      }
+      if (/\.sort\s*\(/.test(code) && /=>/.test(code) && !/\|\||\?|localeCompare|\bcompare\w*\(|\)\s*=>\s*\{/.test(code)) add(1, i, raw);
+      if (/\.sort\s*\(\s*\)/.test(code)) add(1, i, raw);
+      if (COPYCTX.test(code) && /(?:function\b|=>\s*\{?\s*$|^\s*(?:async\s+)?[\w$]+\s*\([^)]*\)\s*\{|\bconst\s+[\w$]+\s*=)/.test(code)) copyUntil = i + 8;
+      if (
+        i <= copyUntil &&
+        /\{\s*\.\.\.[\w$.]+|Object\.assign\s*\(\s*\{\}|\.slice\s*\(\s*\)|\[\s*\.\.\.[\w$.]+\s*\]|new\s+(?:Map|Set)\s*\(\s*[\w$.]+\s*\)|\.entries\s*\(\)\s*\)/.test(code) &&
+        !/structuredClone|JSON\.parse/.test(code)
+      ) {
+        add(2, i, raw);
+      }
+      if ((inLoop && SCAN.test(code) && !LOOP.test(code.replace(SCAN, ""))) || (inLoop && LOOP.test(code) && SCAN.test(code))) add(3, i, raw);
+      else if (/Math\.(?:min|max)\s*\(\s*\.\.\./.test(code)) add(3, i, raw);
+      if (/catch\s*(?:\([^)]*\))?\s*\{\s*(?:\}|\/\/|return\b[^;]*;?\s*\})/.test(code)) add(4, i, raw);
+      if (FENCE.test(code) && /(?:===|!==|==|!=|<|>|\+\+|\+=|=\s)/.test(code) && !/^\s*(?:import|export\s+\{)/.test(code)) add(5, i, raw);
+      for (const ch of code) {
+        if (ch === "{") depth += 1;
+        else if (ch === "}") depth -= 1;
+      }
+      if (LOOP.test(code) && /[{(]\s*$|=>\s*$|\(\s*$/.test(code)) loopDepths.push(depth);
+      else if (LOOP.test(code) && /\{/.test(code) && !/\}\s*\)?;?\s*$/.test(code)) loopDepths.push(depth);
+    }
+  }
+  const out: string[] = [];
+  let used = 0;
+  for (const [title, items] of cats) {
+    if (items.length === 0) continue;
+    const head = `- ${title}:`;
+    const budgetLeft = maxChars - used - head.length;
+    if (budgetLeft < 120) break;
+    const keep: string[] = [];
+    let n = 0;
+    for (const it of items.slice(0, 7)) {
+      if (n + it.length + 6 > budgetLeft) break;
+      keep.push(`    ${it}`);
+      n += it.length + 5;
+    }
+    if (keep.length === 0) continue;
+    out.push(`${head}\n${keep.join("\n")}`);
+    used += head.length + n;
+  }
+  return { text: out.length === 0 ? "" : out.join("\n"), totalSites };
+}
+
 async function buildInitialTurnContent(): Promise<string> {
   if (!ADAPTIVE || codebase !== workspace || !began.has("package.json")) return task;
   const sections: string[] = [task];
@@ -1151,7 +1253,7 @@ async function buildInitialTurnContent(): Promise<string> {
         archDocText = docText;
         seenSrc.add(docName);
         architectureContext = `[${docName}]\n${cutTo(docText, 14_000)}`;
-        sections.push(`[${docName}]\n${cutTo(docText, 6_500)}`);
+        sections.push(`[${docName}]\n${cutTo(docText, 12_000)}`);
         break;
       } catch { /* unreadable doc */ }
     }
@@ -1186,7 +1288,7 @@ async function buildInitialTurnContent(): Promise<string> {
       sections.push(visibleContext);
     }
   }
-  if (parsedMods.size > 0) {
+  if (parsedMods.size > 0 || compactSrcContents.size > 0) {
     linkedSrcFiles = rankActiveBarrelSlice(`${task}\n${initialTestOutput}\n${visibleTestText}`, archDocText);
   }
   // Size-guarded src/ preload: preload full src/ when compact (<= 40 files and <= 48,000 chars total);
@@ -1240,6 +1342,17 @@ async function buildInitialTurnContent(): Promise<string> {
   } else if (srcFiles.length > 0) {
     sections.push(`[Large codebase notice: src/ has ${srcFiles.length} modules — full source preload skipped to preserve context and token budget. Use \`search\` and batched \`read_many\` (or helper programs) to inspect only the relevant call-graph slice and interacting modules.]`);
   }
+  if (parsedMods.size > 0 || compactSrcContents.size > 0) {
+    try {
+      const hints = riskHints(3_600).text;
+      if (hints) {
+        sections.push(
+          `[$0 static risk hints — heuristic leads, not verdicts; verify against specification]\n` +
+          `Visible tests often expose only 1-2 surface symptoms while 2-4 independent silent defects remain across coupled modules (state transitions, rollback/restore deep cloning, tie-break & negative ordering, 0/empty falsy coercion, derived index sync, epoch/version fences, and complexity bounds). Audit each specification invariant against its owning module and check these sites:\n${hints}`,
+        );
+      }
+    } catch { /* ignore heuristic scan error */ }
+  }
   return sections.join("\n\n");
 }
 
@@ -1289,6 +1402,15 @@ async function buildPatchedReviewContent(directive: string): Promise<string> {
     return budget;
   }
   const draft = touched.filter(eligible);
+  const liveOverrides = new Map<string, string>();
+  for (const p of draft) {
+    const liveText = await codebase.read(p).catch(() => undefined);
+    if (liveText !== undefined) liveOverrides.set(p, liveText);
+  }
+  let residualHints = "";
+  if (parsedMods.size > 0 || liveOverrides.size > 0) {
+    try { residualHints = riskHints(2_800, liveOverrides).text; } catch { residualHints = ""; }
+  }
   const spare = await takeSnippets(draft, 21_000, "draft edit");
   await takeSnippets(residual, 29_000 + spare, "unchanged");
   return [
@@ -1298,7 +1420,8 @@ async function buildPatchedReviewContent(directive: string): Promise<string> {
     visibleContext,
     verificationText,
     `[Draft already applied] changed: ${changed.join(", ") || "none"}; added: ${made.join(", ") || "none"}; deleted: ${gone.join(", ") || "none"}`,
-    "Check what the visible examples omit: tie each suspected defect to a specific documented guarantee and trace one failing sequence end-to-end (including repeated operations, rollback/restore, negative/boundary values, downstream readers, and nested callee complexity on hot paths). Prioritize untouched coupled implementations and multi-operation interleaves. Batch any missing reads and apply concrete supported fixes directly rather than ending the final call with a plan.",
+    ...(residualHints ? [`[Residual $0 static risk sites on patched tree — inspect untouched coupled modules & draft edits]\n${residualHints}`] : []),
+    "Check what the visible examples omit: tie each suspected defect to a specific documented guarantee and trace one failing sequence end-to-end (including repeated operations, rollback/restore, negative/boundary values, downstream readers, and nested callee complexity on hot paths). Where helpful, run a single `node --input-type=module -e ...` shell probe (without modifying `test/`) to falsify suspect invariants, apply concrete supported fixes directly, re-run tests, and call `finish`.",
     `[Remaining active modules not preloaded; read only as needed] ${[...draft, ...residual].filter((p) => !included.has(p)).slice(0, 35).join(", ") || "none"}`,
     `[Current source]\n${snippets.join("\n\n")}`,
   ].filter(Boolean).join("\n\n");

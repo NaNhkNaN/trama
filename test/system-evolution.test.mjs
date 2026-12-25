@@ -2133,3 +2133,195 @@ await ctx.done({ y: Number(ctx.input.args?.x ?? 0) * 2 });
   assert.equal(seenPrompts.length, 2, "atMostCost violation on pass 1 must trigger retryPass inside trials loop");
   assert.match(seenPrompts[1], /exceeds atMostCost=1\.35× ceiling/);
 });
+
+test("coding-harness emits $0 static risk hints and branch-harness executes $0 differential falsification probes to override wrong static verdicts and vet speculative additive edits", async (t) => {
+  const { createServer } = await import("node:http");
+  const requests = [];
+  let mode = "falsify_conflict";
+  const provider = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const parsed = JSON.parse(raw);
+      requests.push(parsed);
+      const msgs = parsed.messages ?? [];
+      const assistantCount = msgs.filter((m) => m.role === "assistant").length;
+      const flatText = msgs
+        .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")))
+        .join("\n");
+
+      const sendText = (text) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (choices, usage) =>
+          res.write(`data: ${JSON.stringify({ id: "cmpl-stagef", object: "chat.completion.chunk", choices, ...(usage ? { usage } : {}) })}\n\n`);
+        chunk([{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "stop" }]);
+        chunk([], { prompt_tokens: 200, completion_tokens: 60, total_tokens: 260 });
+        res.end("data: [DONE]\n\n");
+      };
+
+      const sendTool = (name, argsObj, callId = `tc-${requests.length}`) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunk = (choices, usage) =>
+          res.write(`data: ${JSON.stringify({ id: "cmpl-stagef", object: "chat.completion.chunk", choices, ...(usage ? { usage } : {}) })}\n\n`);
+        chunk([{
+          index: 0,
+          delta: {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ index: 0, id: callId, type: "function", function: { name, arguments: JSON.stringify(argsObj) } }],
+          },
+          finish_reason: null,
+        }]);
+        chunk([{ index: 0, delta: {}, finish_reason: "tool_calls" }]);
+        chunk([], { prompt_tokens: 200, completion_tokens: 50, total_tokens: 250 });
+        res.end("data: [DONE]\n\n");
+      };
+
+      // Clean-context arbiter with differential falsification probe!
+      if (flatText.includes("clean-context software patch arbiter")) {
+        if (mode === "falsify_conflict") {
+          // Deliberately emit `VERDICT: A` in prose, WHILE emitting a valid ```probe``` that falsifies A (0 falsy bug!) and passes on B (`??`)!
+          // Empirical execution of the probe must override the wrong static guess and select B!
+          return sendText([
+            "```probe",
+            'import assert from "node:assert/strict";',
+            'import { normalizeWeight } from "./src/core/index.js";',
+            "assert.equal(normalizeWeight(0, 10), 0);",
+            "assert.equal(normalizeWeight(-4, 10), -4);",
+            "```",
+            "Static guess leans conservative.",
+            "VERDICT: A",
+          ].join("\n"));
+        }
+        // `vet_speculative_additive`: branch-2 added a broken extra edit in `src/extra/guard.js` that breaks negative inputs!
+        return sendText([
+          "```probe",
+          'import assert from "node:assert/strict";',
+          'import { clampDelta } from "./src/extra/guard.js";',
+          "assert.equal(clampDelta(-5), -5);",
+          "```",
+          "VERDICT: B",
+        ].join("\n"));
+      }
+
+      const isPostPatchFork = flatText.includes("[Forked trajectory directive]:");
+      if (!isPostPatchFork) {
+        if (assistantCount === 0) {
+          return sendTool("edit", {
+            path: "src/core/weights.js",
+            find: "return (val || fallback) + 1;",
+            replace: mode === "falsify_conflict" ? "return val || fallback;" : "return val ?? fallback;",
+          });
+        }
+        return sendTool("finish", { summary: "Fixed visible off-by-one in normalizeWeight." });
+      }
+
+      // Post-patch branch-2
+      if (assistantCount === 2) {
+        if (mode === "falsify_conflict") {
+          return sendTool("edit", {
+            path: "src/core/weights.js",
+            find: "return val || fallback;",
+            replace: "return val ?? fallback;",
+          });
+        }
+        return sendTool("edit", {
+          path: "src/extra/guard.js",
+          find: "export function clampDelta(d) { return d; }",
+          replace: "export function clampDelta(d) { return d < 0 ? 0 : d; }",
+        });
+      }
+      return sendTool("finish", { summary: "Completed post-patch edit." });
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "fake-small", cost: { input: 0.2, output: 0.4, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "fake-small", maxRepairAttempts: 0 }));
+
+  const projectsRoot = join(it.agentDir, ".trama", "projects");
+  const at = (name) => join(projectsRoot, name);
+  cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("coding-harness"), { recursive: true });
+  cpSync(join(REPO_ROOT, "examples", "branch-harness"), at("branch-harness"), { recursive: true });
+
+  const makeFalsifyRepo = () => {
+    const repo = makeTempDir("trama-falsify-repo-");
+    t.after(() => cleanupTempDir(repo));
+    mkdirSync(join(repo, "src", "core"), { recursive: true });
+    mkdirSync(join(repo, "src", "extra"), { recursive: true });
+    mkdirSync(join(repo, "test"), { recursive: true });
+    writeJson(join(repo, "package.json"), { name: "falsify-demo", type: "module", scripts: { test: "node test/run.mjs" } });
+    writeFileSync(
+      join(repo, "ARCHITECTURE.md"),
+      "# Invariants\n- normalizeWeight(val, fallback) returns val whenever val is defined (including 0 and negative numbers), using fallback only when val is null/undefined.\n- clampDelta(d) preserves signed negative deltas.\n"
+    );
+    writeFileSync(join(repo, "src", "core", "index.js"), `export * from "./weights.js";\n`);
+    writeFileSync(
+      join(repo, "src", "core", "weights.js"),
+      `export function normalizeWeight(val, fallback = 5) {\n  return (val || fallback) + 1;\n}\n`
+    );
+    writeFileSync(
+      join(repo, "src", "extra", "guard.js"),
+      `export function clampDelta(d) { return d; }\n`
+    );
+    // Visible test ONLY tests positive non-zero val=7 -> passes on BOTH `val || fallback` (branch-1) and `val ?? fallback` (branch-2)!
+    writeFileSync(
+      join(repo, "test", "run.mjs"),
+      `import assert from "node:assert/strict";\nimport { normalizeWeight } from "../src/core/index.js";\nassert.equal(normalizeWeight(7, 5), 7);\n`
+    );
+    return repo;
+  };
+
+  // Case 1: Both branches pass `npm test`; Turn 1 surfaces `$0` riskHints (`||` coercion), and executable differential probe selects `branch-2` (`val ?? fallback`) despite `VERDICT: A`!
+  const repo1 = makeFalsifyRepo();
+  const { result: res1 } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo1,
+        budget: { calls: 7 },
+        args: { task: "Fix normalizeWeight per ARCHITECTURE.md.", worker: "coding-harness", branches: 2 },
+        timeout: 90_000,
+      })
+    )
+  );
+  assert.equal(res1.status, "done", res1.reason);
+  assert.equal(res1.result.arbitrated, true);
+  assert.equal(res1.result.winner, "branch-2", "executable falsification probe must override wrong static VERDICT: A and select branch-2");
+  assert.deepEqual(res1.result.probeArbitration, { probesExtracted: 1, decisiveProbes: 1, scoreA: 0, scoreB: 1 });
+  assert.match(JSON.stringify(requests[0].messages), /static risk hints/);
+  assert.match(readFileSync(join(repo1, "src", "core", "weights.js"), "utf-8"), /\?\?/);
+
+  // Case 2: With `vetAdditive: true`, a speculative `pureAdditiveOverTrunk` extra-file edit in `branch-2` is falsified by the probe so clean `branch-1` wins!
+  mode = "vet_speculative_additive";
+  requests.length = 0;
+  const repo2 = makeFalsifyRepo();
+  const { result: res2 } = await withEnv(it.env, () =>
+    quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: repo2,
+        budget: { calls: 7 },
+        args: { task: "Fix normalizeWeight without breaking clampDelta.", worker: "coding-harness", branches: 2, vetAdditive: true },
+        timeout: 90_000,
+      })
+    )
+  );
+  assert.equal(res2.status, "done", res2.reason);
+  assert.equal(res2.result.arbitrated, true);
+  assert.equal(res2.result.winner, "branch-1", "vetAdditive + differential probe must reject speculative branch-2 regression in extra module");
+  assert.deepEqual(res2.result.probeArbitration, { probesExtracted: 1, decisiveProbes: 1, scoreA: 1, scoreB: 0 });
+  assert.match(readFileSync(join(repo2, "src", "extra", "guard.js"), "utf-8"), /return d;/);
+});

@@ -858,3 +858,113 @@ test("liveAfter prefix replay hands off cleanly before a parent budget-spent mod
   assert.throws(() => dryReplay.take("/ctx/usage", {}));
   assert.match(dryReplay.state.left?.why ?? "", /no answer for it: the run ended before it was answered/);
 });
+
+test("replayOnRepair fast-forwards completed prefix calls and checkpoints at zero model cost during crash repair, falls back live on mismatch, and produces deterministically replayable journals", async (t) => {
+  const { readFileSync } = await import("node:fs");
+  const { summarizeJournal } = await import("../packages/runtime/dist/index.js");
+
+  const PIPELINE_BROKEN = `import { agent, ctx, tools } from "@trama-dev/runtime";
+const step1 = await agent.instruct("stage-1-plan");
+ctx.state.plan = step1;
+await ctx.checkpoint();
+await tools.write("stage1.txt", step1);
+const step2 = await agent.instruct("stage-2-transform:" + step1);
+// Crash at stage 3 before fixing!
+const crashPayload: any = undefined;
+const bad = crashPayload.mustExist.trim();
+const step3 = await agent.instruct("stage-3-finalize:" + step2 + ":" + bad);
+await ctx.done({ plan: String(ctx.state.plan), out: step3, saved: await tools.read("stage1.txt") });
+`;
+
+  const PIPELINE_FIXED = PIPELINE_BROKEN.replace(
+    "const crashPayload: any = undefined;\nconst bad = crashPayload.mustExist.trim();",
+    'const bad = "ok";',
+  );
+
+  // 1. Without `replayOnRepair` under tight `{ calls: 4 }` budget:
+  //    attempt 0 uses 2 calls (`stage-1-plan`, `stage-2-transform`), fixer uses 1 call (= 3), and attempt 1 re-runs from scratch -> hits 4-call budget cap at stage 2!
+  const pScratch = project(t, PIPELINE_BROKEN);
+  let scratchAskCalls = 0;
+  const originalAsk = llm.ask;
+  const originalRepair = llm.repair;
+  t.after(() => {
+    llm.ask = originalAsk;
+    llm.repair = originalRepair;
+  });
+
+  llm.ask = async (prompt, call) => {
+    scratchAskCalls += 1;
+    call.used?.({ model: "fake/plain", input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.01 });
+    return `ans(${prompt})`;
+  };
+  llm.repair = async (_prompt, call) => {
+    call.used?.({ model: "fake/plain", input: 150, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.01 });
+    return PIPELINE_FIXED;
+  };
+
+  const scratchRes = await runProgram({
+    projectDir: pScratch,
+    maxRepairAttempts: 1,
+    replayOnRepair: false,
+    budget: { calls: 4 },
+    timeout: 30_000,
+  });
+  assert.equal(scratchRes.status, "failed", "from-scratch repair must exhaust tight 4-call budget re-running prefix stages");
+  assert.match(scratchRes.reason ?? "", /budget is spent/i);
+
+  // 2. With `replayOnRepair: true` under the exact same `{ calls: 4 }` budget:
+  //    attempt 0 uses 2 calls, fixer uses 1 call (= 3), attempt 1 replays stages 1-2 + checkpoint + tools.write at $0 (0 calls), and runs stage 3 live (= 4 calls total)!
+  const pReplay = project(t, PIPELINE_BROKEN);
+  let replayAskCalls = 0;
+  llm.ask = async (prompt, call) => {
+    replayAskCalls += 1;
+    call.used?.({ model: "fake/plain", input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.01 });
+    return `ans(${prompt})`;
+  };
+  const replayFixRes = await runProgram({
+    projectDir: pReplay,
+    maxRepairAttempts: 1,
+    replayOnRepair: true,
+    budget: { calls: 4 },
+    timeout: 30_000,
+  });
+  assert.equal(replayFixRes.status, "done", replayFixRes.reason);
+  assert.equal(replayAskCalls, 3, "stages 1 and 2 must not re-invoke the LLM during repair attempt 1 (2 prefix + 1 suffix = 3 ask calls)");
+  assert.deepEqual(replayFixRes.result, {
+    plan: "ans(stage-1-plan)",
+    out: "ans(stage-3-finalize:ans(stage-2-transform:ans(stage-1-plan)):ok)",
+    saved: "ans(stage-1-plan)",
+  });
+  assert.equal(readFileSync(join(pReplay, "stage1.txt"), "utf-8"), "ans(stage-1-plan)");
+
+  const dig = await summarizeJournal(pReplay);
+  assert.equal(dig?.forkedFrom?.modelCallsReplayed, 2);
+  const dryCheck = await replay(pReplay);
+  assert.equal(dryCheck.same, true, JSON.stringify(dryCheck));
+
+  // 3. When the repair modifies an earlier call (`stage-2-transform-v2`), `liveOnMismatch` seamlessly drops to live execution at stage 2 without throwing `LeftTheRecord`!
+  const pDiverge = project(t, PIPELINE_BROKEN);
+  let divergeAskCalls = 0;
+  llm.ask = async (prompt, call) => {
+    divergeAskCalls += 1;
+    call.used?.({ model: "fake/plain", input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.01 });
+    return `ans(${prompt})`;
+  };
+  llm.repair = async (_prompt, call) => {
+    call.used?.({ model: "fake/plain", input: 150, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.01 });
+    return PIPELINE_FIXED.replace("stage-2-transform:", "stage-2-transform-v2:");
+  };
+  const divergeRes = await runProgram({
+    projectDir: pDiverge,
+    maxRepairAttempts: 1,
+    replayOnRepair: true,
+    budget: { calls: 5 },
+    timeout: 30_000,
+  });
+  assert.equal(divergeRes.status, "done", divergeRes.reason);
+  assert.equal(divergeAskCalls, 4, "stage 1 replays at $0 while modified stage 2 and stage 3 run live (2 initial + 2 live = 4 ask calls)");
+  const divDig = await summarizeJournal(pDiverge);
+  assert.equal(divDig?.forkedFrom?.modelCallsReplayed, 1);
+  assert.equal(divDig?.forkedFrom?.diverged, true);
+  assert.equal((await replay(pDiverge)).same, true);
+});

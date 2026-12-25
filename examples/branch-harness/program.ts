@@ -35,6 +35,8 @@ const given = ctx.input.args as {
   judgeWith?: string;
   judgeModel?: string;
   arbiter?: boolean | string;
+  falsifyProbes?: boolean | string;
+  vetAdditive?: boolean | string;
   testCommand?: string;
   directives?: string[];
   protectedPaths?: string[];
@@ -93,6 +95,8 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
   const rawForkWhen = typeof given.forkWhen === "string" ? given.forkWhen.trim().toLowerCase() : "";
   const forkWhen: "always" | "adaptive" = rawForkWhen === "adaptive" ? "adaptive" : "always";
   const useArbiter = !(given.arbiter === false || given.arbiter === "false");
+  const useFalsifyProbes = !(given.falsifyProbes === false || given.falsifyProbes === "false");
+  const vetAdditive = given.vetAdditive === true || given.vetAdditive === "true";
   const modelOpt = typeof given.model === "string" && given.model.trim() !== "" ? given.model.trim() : undefined;
   const judgeModelOpt = typeof given.judgeModel === "string" && given.judgeModel.trim() !== "" ? given.judgeModel.trim() : modelOpt;
   const baseTurns = given.turns !== undefined ? Math.max(2, Math.floor(Number(given.turns) || 10)) : undefined;
@@ -271,11 +275,110 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       return parts.join("\n\n") || "(binary or empty diff)";
     };
 
+    let probeStats = { probesExtracted: 0, decisiveProbes: 0, scoreA: 0, scoreB: 0 };
+
+    const extractProbeSnippets = (replyText: string): string[] => {
+      const blocks: string[] = [];
+      const fenceRe = /```(?:probe|mjs|js|javascript)\s*\n([\s\S]*?)```/gi;
+      let m: RegExpExecArray | null;
+      while ((m = fenceRe.exec(replyText)) !== null) {
+        const body = m[1].trim();
+        if (body.length >= 20 && body.length <= 6_000 && /\bimport\b/.test(body)) {
+          blocks.push(body);
+          if (blocks.length >= 3) break;
+        }
+      }
+      return blocks;
+    };
+
+    const buildPublicImportCheatSheet = async (candA: CandidateEval, candB: CandidateEval): Promise<string> => {
+      const lines: string[] = [];
+      const testFiles = [...initialSums.keys()]
+        .filter((p) => /^(?:test|tests)\/.*\.(?:test|spec)\.(?:[cm]?js|[cm]?ts)$/.test(p))
+        .sort()
+        .slice(0, 3);
+      for (const tf of testFiles) {
+        const raw = await workspace.read(tf).catch(() => "");
+        if (!raw) continue;
+        const imps = raw
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => /^import\b/.test(l))
+          .map((l) => l.replace(/from\s+(['"])\.\.\/src\//g, "from $1./src/"))
+          .slice(0, 12);
+        if (imps.length > 0) lines.push(`// From ${tf} (adjusted to repo-root ./src/... specifiers):\n${imps.join("\n")}`);
+      }
+      const touchedSrc = [...new Set([...candA.changed, ...candA.made, ...candB.changed, ...candB.made])]
+        .filter((p) => /^src\/.*\.(?:[cm]?js|[cm]?ts)$/.test(p))
+        .slice(0, 12);
+      for (const sp of touchedSrc) {
+        const raw = await tools.shell(`head -n 160 -- ${qShell(`${candB.dir}/${sp}`)}`, { timeout: 5_000 }).then((r) => r.stdout, () => "");
+        if (!raw) continue;
+        const exps = raw
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => /^export\s+(?:async\s+)?(?:function|class|const)\b/.test(l))
+          .map((l) => l.replace(/\{[\s\S]*$/, "").trim().slice(0, 120))
+          .slice(0, 6);
+        if (exps.length > 0) lines.push(`// ${sp}: ${exps.join(" | ")}`);
+      }
+      return lines.join("\n").slice(0, 2_600);
+    };
+
+    const runDifferentialProbes = async (
+      candA: CandidateEval,
+      candB: CandidateEval,
+      probes: string[],
+    ): Promise<{ decisive: number; scoreA: number; scoreB: number }> => {
+      if (probes.length === 0) return { decisive: 0, scoreA: 0, scoreB: 0 };
+      const probeBase = `${scratchRoot}/probes-${Date.now().toString(36)}`;
+      let decisive = 0, scoreA = 0, scoreB = 0;
+      try {
+        const prepCopy = async (srcDir: string, dstDir: string) => {
+          await tools.shell(
+            `mkdir -p -- ${qShell(dstDir)} && tar --exclude=node_modules --exclude=.git -cf - -C ${qShell(srcDir)} . | tar -xf - -C ${qShell(dstDir)}`,
+            { timeout: 30_000 },
+          );
+          await tools.shell(
+            `if [ ! -e ${qShell(`${dstDir}/node_modules`)} ] && [ -e ${qShell(`${targetDir}/node_modules`)} ]; then ln -s ${qShell(`${targetDir}/node_modules`)} ${qShell(`${dstDir}/node_modules`)}; fi`,
+            { timeout: 10_000 },
+          );
+        };
+        for (let i = 0; i < probes.length; i++) {
+          const dirA = `${probeBase}/A-${i}`;
+          const dirB = `${probeBase}/B-${i}`;
+          await Promise.all([prepCopy(candA.dir, dirA), prepCopy(candB.dir, dirB)]);
+          const enc = encodeURIComponent(probes[i]);
+          const runOne = async (d: string): Promise<boolean> => {
+            const w = await tools.shell(
+              `node -e 'require("fs").writeFileSync(process.argv[1], decodeURIComponent(process.argv[2]))' ${qShell(`${d}/.trama-falsify-probe.mjs`)} ${qShell(enc)}`,
+              { timeout: 5_000 },
+            );
+            if (w.exitCode !== 0) return false;
+            const r = await tools.shell(`cd ${qShell(d)} && node .trama-falsify-probe.mjs`, { timeout: 6_000 });
+            return !r.timedOut && r.exitCode === 0;
+          };
+          const [okA, okB] = await Promise.all([runOne(dirA), runOne(dirB)]);
+          if (okA !== okB) {
+            decisive += 1;
+            if (okA) scoreA += 1;
+            else scoreB += 1;
+          }
+        }
+      } catch {
+        // Ignore probe sandbox errors and defer to static tie-breaker.
+      } finally {
+        await tools.shell(`rm -rf -- ${qShell(probeBase)}`).catch(() => {});
+      }
+      return { decisive, scoreA, scoreB };
+    };
+
     /**
-     * Clean-context pairwise diff arbitration when two passing candidates have conflicting edits:
-     * 1. If `judgeWith` is configured and >= 2 calls remain (or 1 call/cand), run `judgeWith` on each candidate;
+     * Clean-context pairwise diff & executable falsification arbitration when two passing candidates diverge:
+     * 1. If `judgeWith` is configured and >= 2 calls remain, run `judgeWith` on each candidate;
      * 2. Otherwise, if `useArbiter` and >= 1 model call + >= 12,000 tokens remain, ask a single clean-context
-     *    `agent.complete({ tools: [] })` arbiter to compare `diff(initial -> A)` + `diff(A -> B)` against ARCHITECTURE.md & task.
+     *    `agent.complete({ tools: [] })` arbiter to emit 1-3 differential falsification probes (` ```probe ... ``` `)
+     *    plus a tie-breaking `VERDICT: A | B`, then execute the probes at $0.00 against isolated copies of A and B!
      */
     const arbitrateConflict = async (candA: CandidateEval, candB: CandidateEval): Promise<{ chosen: CandidateEval; usedArbiter: boolean }> => {
       const u = await ctx.usage();
@@ -315,40 +418,63 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
         for (const doc of ["ARCHITECTURE.md", "README.md"]) {
           if (initialSums.has(doc)) {
             const rd = await workspace.read(doc).catch(() => "");
-            if (rd) { archDoc = rd.slice(0, 6_000); break; }
+            if (rd) { archDoc = rd.slice(0, 12_000); break; }
           }
         }
-        const [diffA, deltaAB] = await Promise.all([
+        const [diffA, deltaAB, importSheet] = await Promise.all([
           candidateDiff(candA, targetDir, initialSums, 9_000),
           candidateDiff(candB, candA.dir, candA.sums, 14_000),
+          useFalsifyProbes ? buildPublicImportCheatSheet(candA, candB) : Promise.resolve(""),
         ]);
-        const sys = "You are a clean-context software patch arbiter. Both Candidate A and Candidate B pass the visible test suite, so you must judge silent cross-module invariants, state-machine/rollback completeness, schema/epoch & negative-number edge cases, asymptotic complexity, and absence of regressions. End your response with `VERDICT: A` or `VERDICT: B`.";
+        const sys = useFalsifyProbes
+          ? "You are a clean-context software patch arbiter with differential falsification. Both Candidate A and Candidate B already pass the visible test suite, so you must test silent cross-module invariants, state-machine/rollback deep-cloning, schema/epoch & falsy/negative/0 edge cases, comparator tie-breaking, and asymptotic complexity. First emit 1-2 self-contained ```probe ... ``` ESM Node.js scripts (run from repo root via `node probe.mjs`, importing `./src/...` and `node:assert/strict`, exiting 0 iff the documented specification holds and throwing on any violation where A and B differ), then state brief reasoning and end with `VERDICT: A` or `VERDICT: B`."
+          : "You are a clean-context software patch arbiter. Both Candidate A and Candidate B pass the visible test suite, so you must judge silent cross-module invariants, state-machine/rollback completeness, schema/epoch & negative-number edge cases, asymptotic complexity, and absence of regressions. End your response with `VERDICT: A` or `VERDICT: B`.";
         const ask = [
           `[Task]\n${task}`,
           ...(archDoc ? [`[Architecture & Invariants]\n${archDoc}`] : []),
+          ...(importSheet ? [`[Repo-root ESM import specifiers & touched exports for \`\`\`probe\`\`\` scripts]\n${importSheet}`] : []),
           `[Candidate A (${candA.name}: ${candA.changed.length} files changed)]\n${diffA}`,
           `[Delta from Candidate A to Candidate B (${candB.name}); apply this diff to A, not to the original]\n${deltaAB}`,
-          `Compare Candidate A and Candidate B strictly on correctness across silent invariants and edge cases (prefer the candidate that fixes genuine cross-module defects without introducing regressions or partial hacks; if Candidate B's extra changes look speculative or break an invariant Candidate A preserved, choose A). Reply briefly (<= 6 lines) and end with \`VERDICT: A\` or \`VERDICT: B\`.`,
+          useFalsifyProbes
+            ? `1. Emit 1-2 concise \`\`\`probe\nimport assert from "node:assert/strict";\n...\n\`\`\` ESM falsification scripts targeting the exact documented invariants where Candidate A and Candidate B diverge (only test guarantees genuinely required by the task/architecture; never assume undocumented behavior).\n2. Briefly compare A vs B (<= 5 lines) and end with \`VERDICT: A\` or \`VERDICT: B\` (prefer A if B's extra changes look speculative or risk regressions).`
+            : `Compare Candidate A and Candidate B strictly on correctness across silent invariants and edge cases (prefer the candidate that fixes genuine cross-module defects without introducing regressions or partial hacks; if Candidate B's extra changes look speculative or break an invariant Candidate A preserved, choose A). Reply briefly (<= 6 lines) and end with \`VERDICT: A\` or \`VERDICT: B\`.`,
         ].join("\n\n");
         try {
           const reply = await agent.complete({
             system: sys,
             messages: [{ role: "user", content: ask }],
             tools: [],
-            maxTokens: 900,
+            maxTokens: useFalsifyProbes ? 1_500 : 900,
             ...(judgeModelOpt !== undefined && { model: judgeModelOpt }),
           });
           const text = reply.content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n");
+          if (useFalsifyProbes) {
+            const probes = extractProbeSnippets(text);
+            probeStats.probesExtracted += probes.length;
+            if (probes.length > 0) {
+              const pr = await runDifferentialProbes(candA, candB, probes);
+              probeStats.decisiveProbes += pr.decisive;
+              probeStats.scoreA += pr.scoreA;
+              probeStats.scoreB += pr.scoreB;
+              if (pr.scoreA !== pr.scoreB) {
+                return { chosen: pr.scoreB > pr.scoreA ? candB : candA, usedArbiter: true };
+              }
+            }
+          }
           const m = /VERDICT:\s*([AB])\b/i.exec(text);
           if (m) {
             return { chosen: m[1].toUpperCase() === "B" ? candB : candA, usedArbiter: true };
           }
         } catch {
-          // Budget spent or provider error: fall through to conservative trunk preference.
+          // Budget spent or provider error: fall through to conservative 0-call fallback.
         }
       }
 
-      // Conservative 0-call fallback: when conflicting edits cannot be arbitrated, prefer pure-additive/clean `done` or the deeper trunk (`candA`) so unverified shallow edits never clobber a completed trunk patch.
+      // Conservative 0-call fallback (only reached when no arbiter call could run):
+      // promote pure-additive supersets that kept 100% of trunk's edited files intact, or clean `done` over unfinished trunk.
+      if (candA.isTrunk && candB.pureAdditiveOverTrunk) {
+        return { chosen: candB, usedArbiter: false };
+      }
       if (candB.status === "done" && candA.status !== "done" && !candB.scratchLeft) {
         return { chosen: candB, usedArbiter: false };
       }
@@ -430,7 +556,6 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       !trunkEval.protectedTouched &&
       !trunkEval.scratchLeft &&
       trunkEval.changed.length > 0 &&
-      allRepoSrc.length <= 12 &&
       unseenRepoSrc.length === 0;
 
     // Determine fork cut point:
@@ -520,7 +645,14 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     if (cleanEdited.length >= 2) {
       const primary = cleanEdited[0];
       const secondary = cleanEdited[1];
-      if (!sameEdits(primary, secondary) && !(secondary.testOk && secondary.pureAdditiveOverTrunk)) {
+      const remForUnionCheck = (await ctx.usage()).remaining.calls;
+      const arbiterCanVetAdditive =
+        vetAdditive &&
+        primary.testOk &&
+        secondary.testOk &&
+        useArbiter &&
+        (remForUnionCheck === undefined || remForUnionCheck >= 1);
+      if (!sameEdits(primary, secondary) && !(secondary.testOk && secondary.pureAdditiveOverTrunk) && !arbiterCanVetAdditive) {
         const primarySet = new Set([...primary.changed, ...primary.made, ...primary.gone]);
         const conflicting = [...secondary.changed, ...secondary.made, ...secondary.gone].some((p) => primarySet.has(p) && primary.sums.get(p) !== secondary.sums.get(p));
         const extraCleanFiles = secondary.changed.filter((p) => p.startsWith("src/") && !primarySet.has(p));
@@ -564,8 +696,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       for (let i = 1; i < validPassing.length; i++) {
         const challenger = validPassing[i];
         if (sameEdits(current, challenger)) continue;
-        if (current.isTrunk && challenger.pureAdditiveOverTrunk) {
-          // Challenger preserved 100% of trunk's edited files byte-for-byte and cleanly patched extra coupled src/ module(s) while passing tests.
+        if (!vetAdditive && current.isTrunk && challenger.pureAdditiveOverTrunk) {
           current = challenger;
           continue;
         }
@@ -596,6 +727,7 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       replayedModelCalls: totalReplayedModelCalls,
       merged: Boolean(mergedCand !== undefined && best?.name === mergedCand.name),
       arbitrated,
+      ...(probeStats.probesExtracted > 0 && { probeArbitration: probeStats }),
       filesChanged: best ? [...best.changed, ...best.made].sort() : [],
     });
   } finally {

@@ -541,7 +541,15 @@ export function summarizeJournalRecords(
         modelCallsReplayed: Number(forkLiveRec?.modelCallsReplayed ?? 0),
         ...(forkLiveRec?.divergedAt !== undefined && { diverged: true }),
       }
-    : undefined;
+    : forkLiveRec && typeof forkLiveRec.fromRun === "string"
+      ? {
+          run: forkLiveRec.fromRun,
+          attempt: Number(forkLiveRec.fromAttempt) || 0,
+          replayedCalls: Number(forkLiveRec.replayedCalls ?? 0),
+          modelCallsReplayed: Number(forkLiveRec.modelCallsReplayed ?? 0),
+          ...(forkLiveRec.divergedAt !== undefined && { diverged: true }),
+        }
+      : undefined;
 
   const toolsPerTurn = assistantTurns > 0 ? Number((totalToolCalls / assistantTurns).toFixed(2)) : 0;
   return {

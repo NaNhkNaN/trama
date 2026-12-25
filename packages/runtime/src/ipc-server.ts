@@ -455,7 +455,7 @@ function buildRoutes({ ctx, agent, tools, workspace, workspaceAt, run, make, rep
     "/run/program": route(
       {
         projectDir: "string", projectsDir: "optional string", forkFrom: "optional object", args: "optional object", version: "optional number",
-        timeout: "optional number", maxRepairAttempts: "optional number", model: "optional string",
+        timeout: "optional number", maxRepairAttempts: "optional number", replayOnRepair: "optional boolean", model: "optional string",
         id: "optional string", label: "optional string", workspaceDir: "optional string", workspaceMark: "optional string", env: "optional object",
         budget: "optional object", reserve: "optional object", repairWith: "optional string", checkWith: "optional string", making: "optional boolean",
       },

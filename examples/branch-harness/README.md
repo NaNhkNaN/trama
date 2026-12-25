@@ -8,7 +8,7 @@ Prefix-replayed trajectory forking harness built on Runtime Stage 3 (`RunOptions
 Settlement uses a three-stage arbiter:
 - `$0` test & protected-file gate + `$0` non-conflicting disjoint-file patch union (`branch-1+branch-2`);
 - Pure additive post-patch superset promotion when `branch-2` preserves 100% of `branch-1`'s edited files byte-for-byte and cleanly patches additional coupled `src/` modules;
-- Clean-context incremental delta-diff arbitration (`judgeWith` subprogram or `1`-call `agent.complete` comparing `diff(initial -> A)` + `diff(A -> B)`) when two passing branches have conflicting edits and `>= 1` call remains (releasing the reserved arbiter call to the repair fork if the trunk failed its test gate, and falling back safely to the trunk when `0` calls remain).
+- Clean-context incremental delta-diff & executable differential-falsification arbitration (`judgeWith` subprogram or `1`-call `agent.complete` comparing `diff(initial -> A)` + `diff(A -> B)` and executing `1–2` generated ` ```probe ... ``` ` ESM invariant scripts at `$0.00` on isolated copies of A and B) whenever two passing branches diverge and `>= 1` call remains (releasing the reserved arbiter call to the repair fork if the trunk failed its test gate, and falling back to `$0` pure-additive superset or trunk when `0` calls remain).
 
 ```bash
 trama examples coding-harness

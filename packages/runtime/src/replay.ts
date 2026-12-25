@@ -312,6 +312,7 @@ export interface CreateReplayOptions {
   untilModelCall?: number;
   liveAfter?: boolean;
   liveOnMismatch?: boolean;
+  trimFailedTail?: boolean;
   reapplyWrites?: boolean;
   onLive?: (info: ForkLiveInfo) => void;
 }
@@ -322,19 +323,25 @@ const isParentBudgetRefusal = (call: RecordedCall): boolean =>
   !call.answer.ok &&
   /The budget is spent:/i.test(call.answer.error);
 
+const isFailedCall = (call: RecordedCall): boolean =>
+  call.answer !== undefined && !call.answer.ok;
+
 function sliceRecordingPrefix(
   calls: RecordedCall[],
   untilCall?: number,
   untilModelCall?: number,
   liveAfter = false,
+  trimFailedTail = false,
 ): RecordedCall[] {
   let limit = calls.length;
   if (liveAfter) {
-    // Strip trailing calls that were still in-flight when the parent run ended (`answeredAt === Infinity`)
-    // or a terminal parent-budget-refused model call so a fresh-budget fork hands off cleanly to live execution.
+    // Strip trailing calls that were still in-flight (`answeredAt === Infinity`) / unanswerable when the parent run ended,
+    // a terminal parent-budget-refused model call, or (during `replayOnRepair`) trailing failed calls right before the crash.
     while (
       limit > 0 &&
-      (calls[limit - 1].unanswerable === UNANSWERED_AT_END || isParentBudgetRefusal(calls[limit - 1]))
+      (calls[limit - 1].unanswerable !== undefined ||
+        isParentBudgetRefusal(calls[limit - 1]) ||
+        (trimFailedTail && isFailedCall(calls[limit - 1])))
     ) {
       limit -= 1;
     }
@@ -379,7 +386,7 @@ function sliceRecordingPrefix(
 export function createReplay(recording: Recording, options: CreateReplayOptions = {}): Replay {
   const liveAfter = options.liveAfter === true;
   const sliced = (options.untilCall !== undefined || options.untilModelCall !== undefined || liveAfter)
-    ? sliceRecordingPrefix(recording.calls, options.untilCall, options.untilModelCall, liveAfter)
+    ? sliceRecordingPrefix(recording.calls, options.untilCall, options.untilModelCall, liveAfter, options.trimFailedTail === true)
     : [...recording.calls];
   const pending = [...sliced];
   const reapplyWrites = liveAfter && options.reapplyWrites !== false;
