@@ -2730,3 +2730,194 @@ test("falsify-first post-patch forking preserves byte-exact trunk prefix replay,
   assert.equal(seenPrompts.length - beforeCleanCase, 4, "2 trunk calls + 2 branch-2 calls + 0 arbiter calls = 4 live calls out of 9");
   void promptsBeforeGreen;
 });
+
+test("improve-system provides quarantined in-pass micro-trials, forks orthogonal architect branches at zero diagnosis-prefix cost, and gates continuous gains under pareto scoreMode", async (t) => {
+  let archTurnCalls = 0;
+  const seenArchMessages = [];
+  const provider = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      archTurnCalls += 1;
+      const parsed = JSON.parse(body);
+      const flat = JSON.stringify(parsed.messages ?? []);
+      seenArchMessages.push(flat);
+      const replyText = flat.includes("META-EVOLUTION ORTHOGONAL BRANCH 2") ? "PLAN:pareto-win" : "PLAN:branch1-weak";
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const send = (choices, usage) =>
+        res.write(`data: ${JSON.stringify({ id: `m-${archTurnCalls}`, object: "chat.completion.chunk", created: 1, model: parsed.model, choices, ...(usage && { usage }) })}\n\n`);
+      send([{ index: 0, delta: { role: "assistant", content: replyText }, finish_reason: null }]);
+      send([{ index: 0, delta: {}, finish_reason: "stop" }]);
+      send([], { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 });
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise((resolve) => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+
+  const it = await user(t);
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
+        api: "openai-completions",
+        apiKey: "k",
+        models: [{ id: "arch-model", cost: { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0 } }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ provider: "fake", model: "arch-model", maxRepairAttempts: 0 }));
+  const at = (name) => join(it.agentDir, ".trama", "projects", name);
+
+  // Target project `scorer`: baseline scores 1.0 on item A and 0.2 on item B (mean 0.60, ok 1/2).
+  // Branch 1 writes a regressive version (0.4 on both -> mean 0.40, ok 0/2).
+  // Branch 2 (forked after Turn 1 read-only inspection!) tests a broken contract first via `--validate` ($0, 0 quota),
+  // fixes it to score 0.8 on item A and 0.8 on item B on shown (mean 0.80 > 0.60, ok 0/2: 1-ticket discrete wobble!)
+  // and 1.0 on heldBack H1 + 0.8 on heldBack H2 (mean 0.90 > 0.60, ok 1/2 == 1/2!).
+  createProjectFixture(at("scorer"), {
+    programSource: `
+      import { ctx } from "@trama-dev/runtime";
+      const { item } = ctx.input.args as { item?: string };
+      if (!item) { await ctx.done({ val: 1 }); }
+      else {
+        const table: Record<string, number> = { A: 1.0, B: 0.2, H1: 1.0, H2: 0.2 };
+        await ctx.done({ val: table[item] ?? 0 });
+      }
+    `,
+    metaInput: { prompt: "scorer", args: {} },
+  });
+  writeJson(join(at("scorer"), "meta.json"), {
+    ...readJson(join(at("scorer"), "meta.json")),
+    description: "Scores items across multiple sub-checks.",
+    parameters: { "item?": "string" },
+    returns: { val: "number" },
+  });
+
+  const judgeLog = join(it.agentDir, "judge-calls.jsonl");
+  writeFileSync(judgeLog, "");
+  createProjectFixture(at("multi-judge"), {
+    programSource: `
+      import { appendFileSync } from "node:fs";
+      import { ctx } from "@trama-dev/runtime";
+      const { result, args } = ctx.input.args as any;
+      appendFileSync(${JSON.stringify(judgeLog)}, JSON.stringify({ item: args?.item }) + "\\n");
+      const score = Number(result?.val ?? 0);
+      await ctx.done({ ok: score >= 0.999, score, notes: "subtest=" + score.toFixed(2) });
+    `,
+  });
+
+  const trialReportLog = join(it.agentDir, "micro-trial-reports.json");
+  createProjectFixture(at("forking-architect"), {
+    programSource: `
+      import { writeFileSync } from "node:fs";
+      import { agent, ctx, workspace } from "@trama-dev/runtime";
+      const { task, branchNote, branchAtTurn } = ctx.input.args as { task?: string; branchNote?: string; branchAtTurn?: number };
+      if (!task) { await ctx.done({ summary: "dry" }); }
+      else {
+        // Turn 1: pure read-only codebase inspection (replayed at $0 by Branch 2 via forkFrom!)
+        const src = await workspace.read("scorer/program.ts");
+        const r1 = await agent.complete({ messages: [{ role: "user", content: "Inspect baseline (" + src.length + " chars)" }] });
+        const note = branchAtTurn === 2 && branchNote ? branchNote : "PRIMARY BRANCH 1";
+        // Turn 2: diverges on branchNote!
+        const r2 = await agent.complete({
+          messages: [
+            { role: "user", content: "Inspect baseline (" + src.length + " chars)" },
+            r1,
+            { role: "user", content: note },
+          ],
+        });
+        const plan = r2.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+        const scriptMatch = /("[^"\\n]+trial-system\\.mjs")/.exec(task);
+        const trialCmd = scriptMatch ? scriptMatch[1] : "";
+        if (plan.includes("pareto-win")) {
+          // 1. First test a broken standalone program ($0 --validate must catch it with 0 quota consumed!)
+          await workspace.write(
+            "scorer/program.ts",
+            'import { ctx } from "@trama-dev/runtime";\\nconst { item } = ctx.input.args as { item?: string };\\nif (!item) await ctx.fail("missing dry-run guard");\\nawait ctx.done({ val: 0.8 });\\n',
+          );
+          const badVal = await workspace.shell("node " + trialCmd + " --validate");
+          // 2. Fix standalone guard and run live micro-trial (requesting out-of-range item 99 to verify heldBack is unreachable!)
+          await workspace.write(
+            "scorer/program.ts",
+            'import { ctx } from "@trama-dev/runtime";\\nconst { item } = ctx.input.args as { item?: string };\\nif (!item) { await ctx.done({ val: 1 }); } else {\\n  const table: Record<string, number> = { A: 0.8, B: 0.8, H1: 1.0, H2: 0.8 };\\n  await ctx.done({ val: table[item] ?? 0 });\\n}\\n',
+          );
+          const liveTrial1 = await workspace.shell("node " + trialCmd + " 2 99");
+          const liveTrial2 = await workspace.shell("node " + trialCmd + " 1");
+          writeFileSync(${JSON.stringify(trialReportLog)}, JSON.stringify({
+            badExit: badVal.exitCode,
+            badOut: badVal.stdout,
+            t1Exit: liveTrial1.exitCode,
+            t1Out: liveTrial1.stdout,
+            t2Exit: liveTrial2.exitCode,
+            t2Out: liveTrial2.stdout,
+          }));
+          await ctx.done({ summary: "pareto multi-subtest improvement verified via micro-trial" });
+        } else {
+          await workspace.write(
+            "scorer/program.ts",
+            'import { ctx } from "@trama-dev/runtime";\\nconst { item } = ctx.input.args as { item?: string };\\nif (!item) { await ctx.done({ val: 1 }); } else { await ctx.done({ val: 0.4 }); }\\n',
+          );
+          await ctx.done({ summary: "weak branch-1 edit" });
+        }
+      }
+    `,
+    metaInput: { prompt: "forking-architect", args: {} },
+  });
+  writeJson(join(at("forking-architect"), "meta.json"), {
+    ...readJson(join(at("forking-architect"), "meta.json")),
+    description: "Two-turn architect supporting branchNote and branchAtTurn.",
+    parameters: { "task?": "string", "turns?": "number", "branchNote?": "string", "branchAtTurn?": "number" },
+    returns: { summary: "string" },
+  });
+
+  cpSync(join(REPO_ROOT, "examples", "improve-system"), at("improve-system"), { recursive: true });
+
+  // 1. Under default `scoreMode: "strict"`, shown ok dropping 1/2 -> 0/2 rejects despite 0.60 -> 0.80 shown & 0.60 -> 0.90 heldBack.
+  const commonArgs = {
+    project: "scorer",
+    check: "multi-judge",
+    architect: "forking-architect",
+    architectBranches: 2,
+    trialSample: 1,
+    maxMicroTrials: 1,
+    minScoreDelta: 0.1,
+    trials: 0,
+    inputs: [{ item: "A" }, { item: "B" }],
+    heldBack: [{ item: "H1" }, { item: "H2" }],
+  };
+  const { result: strictRes } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("improve-system"), timeout: 120_000, args: { ...commonArgs, scoreMode: "strict" } })),
+  );
+  assert.equal(strictRes.status, "done", strictRes.reason);
+  assert.equal(strictRes.result.kept, false);
+  assert.equal(strictRes.result.branchesExplored, 2);
+  // Turn 1 of Branch 2 was replayed from Branch 1 at $0 -> 2 calls on Branch 1 + 1 live call on Branch 2 = 3 total LLM calls (NOT 4)!
+  assert.equal(archTurnCalls, 3, "Branch 2 must replay Turn-1 read-only diagnosis at $0 via forkFrom (3 total LLM calls instead of 4)");
+
+  // Verify micro-trial quarantine & quota enforcement!
+  const mt = JSON.parse(readFileSync(trialReportLog, "utf-8"));
+  assert.equal(mt.badExit, 1);
+  assert.match(mt.badOut, /STANDALONE VALIDATION FAILED \(\$0 check, 0\/1 trial quota used\)/);
+  assert.equal(mt.t1Exit, 0);
+  assert.match(mt.t1Out, /Shown Task #2.*\{"item":"B"\}/);
+  assert.match(mt.t1Out, /Sampled mean score: 0\.2000 -> 0\.8000/);
+  assert.equal(mt.t1Out.includes("H1") || mt.t1Out.includes("H2"), false, "micro-trial must never expose heldBack inputs");
+  assert.equal(mt.t2Exit, 1, "second live micro-trial must be refused once maxMicroTrials=1 is spent");
+  assert.match(mt.t2Out, /Live micro-trial quota reached \(1\/1 used/);
+
+  // Verify heldBack was queried ONLY once for baseline + once for winning branch (never during micro-trials and never for losing branch-1!)
+  const judgeItemsStrict = readFileSync(judgeLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l).item);
+  assert.equal(judgeItemsStrict.filter((x) => x === "H1").length, 2, "H1 evaluated once on baseline and once on tournament winner only");
+  assert.equal(judgeItemsStrict.filter((x) => x === "H2").length, 2, "H2 evaluated once on baseline and once on tournament winner only");
+
+  // 2. Under `scoreMode: "pareto"`, Branch 2 wins the shown tournament (0.80 > 0.40) and promotes cleanly (heldBack 0.60 -> 0.90, ok 1/2 -> 1/2)!
+  archTurnCalls = 0;
+  const { result: paretoRes } = await withEnv(it.env, () =>
+    quietly(() => runProgram({ projectDir: at("improve-system"), timeout: 120_000, args: { ...commonArgs, scoreMode: "pareto" } })),
+  );
+  assert.equal(paretoRes.status, "done", paretoRes.reason);
+  assert.equal(paretoRes.result.kept, true, paretoRes.result.why);
+  assert.equal(paretoRes.result.winningBranch, "branch-2");
+  assert.equal(paretoRes.result.after.score, 0.9);
+  assert.equal(archTurnCalls, 3, "forkFrom diagnosis prefix replay remains exact on second run");
+});
