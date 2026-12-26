@@ -1382,14 +1382,19 @@ test("a call has the user's extensions where it asks for them — the user's own
 
 test("an extension that does not answer when it is told its session is over is not waited for beyond a while", async (t) => {
   const fake = await furnished(t);
-  fake.put(fake.agentDir, "extensions/hello.ts", 'export default function (pi) { pi.on("session_shutdown", () => new Promise(() => {})); }\n');
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let onShutdown;
+  const shuttingDown = new Promise((resolve) => { onShutdown = resolve; });
+  // (Real time passes while pi and the fake model work; mock setTimeout as session_shutdown begins so real-clock jitter cannot race the 5,000 ms timer.)
+  globalThis.__tramaShuttingDown = () => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    onShutdown();
+  };
+  t.after(() => { delete globalThis.__tramaShuttingDown; });
+  fake.put(fake.agentDir, "extensions/hello.ts", 'export default function (pi) { pi.on("session_shutdown", () => { globalThis.__tramaShuttingDown?.(); return new Promise(() => {}); }); }\n');
   const answer = fake.ask("say hello", { extensions: true });
   let settled = false;
   answer.then(() => { settled = true; }, () => { settled = true; });
-  // (Real time passes while pi and the fake model work; the mocked clock is only what the wait for the extension goes by.)
-  const { setTimeout: later } = await import("node:timers/promises");
-  for (let waited = 0; waited < 200 && fake.requests.length === 0; waited++) await later(25, undefined, { ref: true }).catch(() => {});
+  await shuttingDown;
   await new Promise((resolve) => setImmediate(resolve));
   t.mock.timers.tick(4_999);
   await new Promise((resolve) => setImmediate(resolve));

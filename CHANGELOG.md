@@ -2,6 +2,12 @@
 
 Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together under one version. (Through 0.8.0 there was a third with them, `@trama-dev/session`: see what 0.9.0 removed.)
 
+## Unreleased
+
+### Internal
+
+- Synchronize `t.mock.timers` activation with `session_shutdown` in `test/agent.test.mjs` ("an extension that does not answer when it is told its session is over…") so real-clock `performance.now()` jitter during request teardown on busy CI runners cannot race the mocked 5,000 ms timer.
+
 ## 0.13.0 — 2026-12-26
 
 ### Added
