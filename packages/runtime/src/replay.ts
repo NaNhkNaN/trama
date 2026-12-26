@@ -58,6 +58,10 @@ export interface Recording {
   workspace?: string;
   /** The version the run was of, where it was of one that was named and not of the program as it was. */
   version?: number;
+  /** Whether the recorded run was granted project-making capability (`ctx.making`). */
+  making?: boolean;
+  /** Whether the recorded run was started as a child of another run (`head.parent != null`). */
+  hasParent?: boolean;
   /** Parent directory where this attempt actually ran when recorded inside a staging copy (e.g., during repair). */
   attemptPlace?: string;
   /** The state the attempt began from. */
@@ -203,6 +207,8 @@ export function readRecording(projectDir: string, run?: string): Recording {
     ...(isJsonObject(head.args) && { args: head.args }),
     ...(typeof head.workspace === "string" && { workspace: head.workspace }),
     ...(typeof head.version === "number" && { version: head.version }),
+    ...(typeof head.making === "boolean" && { making: head.making }),
+    ...(head.parent != null && { hasParent: true }),
     ...(was !== undefined && was !== home && { attemptPlace: was }),
     state,
     // (An end that was too large to keep whole is not one another can be held against: the record then does not say.)

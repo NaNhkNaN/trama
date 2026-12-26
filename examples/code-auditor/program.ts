@@ -45,15 +45,24 @@ async function audit(): Promise<void> {
     text.length > most ? `${text.slice(0, most)}\n[… ${text.length - most} characters more: ask for less]` : text;
   const quoted = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
 
-  // Snapshot workspace so no probe can leave a mutation or scratch file behind.
+  // Lazily snapshot workspace immediately before the first `probe_shell` command so read-only / 0-probe audits never overwrite concurrent external edits.
   const FIND = `find . -type f -not -path '*/node_modules/*' -not -path '*/.git/*'`;
-  const snap = (await sh("mktemp -d /tmp/auditor-snap-XXXXXX")).stdout.trim();
-  await sh(`tar --exclude=node_modules --exclude=.git -cf ${quoted(`${snap}/ws.tar`)} . 2>/dev/null; true`, 300_000);
   const sumsNow = async () => (await sh(`${FIND} -exec cksum {} + | sort -k3`, 300_000)).stdout;
-  const before = await sumsNow();
-  const beforePaths = new Set(before.split("\n").filter(Boolean).map((line) => line.split(" ").slice(2).join(" ")));
+  let snap: string | undefined;
+  let before = "";
+  let beforePaths = new Set<string>();
+  let probeInFlight = false;
+
+  async function ensureSnapshot(): Promise<void> {
+    if (snap !== undefined) return;
+    snap = (await sh("mktemp -d /tmp/auditor-snap-XXXXXX")).stdout.trim();
+    await sh(`tar --exclude=node_modules --exclude=.git -cf ${quoted(`${snap}/ws.tar`)} . 2>/dev/null; true`, 300_000);
+    before = await sumsNow();
+    beforePaths = new Set(before.split("\n").filter(Boolean).map((line) => line.split(" ").slice(2).join(" ")));
+  }
 
   async function restore(): Promise<string | undefined> {
+    if (snap === undefined) return undefined;
     const now = await sumsNow();
     if (now === before) return undefined;
     const nowPaths = now.split("\n").filter(Boolean).map((line) => line.split(" ").slice(2).join(" "));
@@ -149,10 +158,13 @@ How to audit efficiently:
       description: "Run a read-only probe command in the workspace (node -e probe, /tmp script, npm test, git diff). Any accidental workspace change is automatically reverted.",
       parameters: { command: "string", "seconds?": "number: timeout in seconds (default 45, max 300)" },
       run: async ({ command, seconds }: { command: string; seconds?: number }) => {
+        await ensureSnapshot();
         probesRun += 1;
+        probeInFlight = true;
         const s = Math.min(300, Math.max(1, Number(seconds) || 45));
         const ran = await sh(command, s * 1000);
         const back = await restore();
+        probeInFlight = false;
         return `${cut(`exit code ${ran.exitCode}${ran.timedOut ? " (stopped: out of time)" : ""}\n${ran.stdout}${ran.stderr ? `\n[stderr]\n${ran.stderr}` : ""}`)}${back ? `\n\n[${back}]` : ""}`;
       },
     },
@@ -232,15 +244,26 @@ How to audit efficiently:
       }
     }
   } finally {
-    await restore().catch(() => undefined);
-    await sh(`rm -rf ${quoted(snap)}`).catch(() => undefined);
+    if (probeInFlight && snap !== undefined) {
+      await restore().catch(() => undefined);
+    }
+    if (snap !== undefined) {
+      await sh(`rm -rf ${quoted(snap)}`).catch(() => undefined);
+    }
   }
 
-  const given = verdict ?? { approved: true, findings: [] };
-  const approved = given.approved || given.findings.length === 0;
+  // Fail closed when no structured verdict tool call was submitted during a non-dryRun audit.
+  const given = verdict ?? {
+    approved: false,
+    findings: ["Audit incomplete: auditor ended without submitting a structured verdict."],
+  };
+  const approved = given.approved;
+  const findings = approved
+    ? given.findings.map((f) => `(note) ${f}`)
+    : (given.findings.length > 0 ? given.findings : ["Auditor rejected changes without listing specific findings."]);
   await ctx.done({
     approved,
-    findings: approved ? given.findings.map((f) => `(note) ${f}`) : given.findings,
+    findings,
     probesRun,
   });
 }

@@ -546,6 +546,7 @@ async function programsAsTools(): Promise<Tool[]> {
           const ran = await runner.runProgram({
             projectDir: dir,
             maxRepairAttempts: 0,
+            making: CAN_MAKE_TOOLS,
             reserve: dynamicReserve(),
             ...said({ args, version, model, budget, checkWith: check, workspaceDir: targetWhere, timeout: seconds === undefined ? undefined : seconds * 1000 }),
           });
@@ -666,58 +667,85 @@ const parseNamePairs = (clause: string): Array<[string, string]> =>
     .filter(([n]) => /^[\w$]+$/.test(n));
 
 if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= BARREL_GRAPH_LIMIT) {
-  const isCompactCount = srcFiles.length <= SOURCE_COVERAGE_LIMIT;
+  const byteSizeOf = (p: string): number => Number(began.get(p)?.split(" ")[1] ?? 0);
+  const totalSrcBytes = srcFiles.reduce((sum, p) => sum + byteSizeOf(p), 0);
+  // Cap full-text IPC reads at <= 384 KiB across src/ so large multi-megabyte repositories do not bloat the JSONL journal
+  // or V8 heap with full file contents; above 384 KiB, extract only import/export header lines in a single compact shell pass.
+  const INLINE_GRAPH_BYTE_CAP = 384_000;
+  const isCompactCount = srcFiles.length <= SOURCE_COVERAGE_LIMIT && totalSrcBytes <= INLINE_GRAPH_BYTE_CAP;
   const lineOwners = new Map<string, string | null>();
   const toScan = [...srcFiles, ...testGraphFiles];
-  for (let i = 0; i < toScan.length; i += 16) {
-    const batch = toScan.slice(i, i + 16);
-    const loaded = await Promise.all(batch.map(async (p) => {
-      try { return { path: p, text: await codebase.read(p) }; }
-      catch { return undefined; }
-    }));
-    for (const item of loaded) {
-      if (!item) continue;
-      const { path, text } = item;
-      const isSrc = path.startsWith("src/");
-      if (isSrc && isCompactCount) {
-        compactSrcContents.set(path, text);
-        totalCompactSrcChars += text.length;
-        for (const raw of text.split("\n")) {
-          const line = raw.trim();
-          if (line.length < 22 || line.startsWith("//") || line.startsWith("*") || line.startsWith("import ")) continue;
-          lineOwners.set(line, lineOwners.has(line) ? null : path);
+
+  const parseModDeclarations = (path: string, text: string, retainFullText: boolean) => {
+    const mod: ParsedMod = { text: retainFullText ? text : "", exports: new Set(), stars: [], aliases: new Map(), imports: [] };
+    for (const m of text.matchAll(/^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:function\s*\*?|class|const|let|var|interface|type|enum)\s+([\w$]+)/gm)) {
+      mod.exports.add(m[1]);
+    }
+    if (/^\s*export\s+default\b/m.test(text)) mod.exports.add("default");
+    for (const m of text.matchAll(/^\s*export\s+(?:type\s+)?(\{[^}]*\}|\*(?:\s+as\s+[\w$]+)?)(?:\s*from\s*["']([^"']+)["'])?/gm)) {
+      const target = m[2] ? resolveRel(path, m[2]) : undefined;
+      if (m[1] === "*" && target) mod.stars.push(target);
+      else if (m[1].startsWith("* as ")) mod.exports.add(m[1].replace(/^\*\s+as\s+/, "").trim());
+      else if (m[1].startsWith("{")) {
+        for (const [origName, alias] of parseNamePairs(m[1].slice(1, -1))) {
+          if (target) mod.aliases.set(alias, { target, name: origName });
+          else mod.exports.add(alias);
         }
       }
-      const mod: ParsedMod = { text, exports: new Set(), stars: [], aliases: new Map(), imports: [] };
-      for (const m of text.matchAll(/^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:function\s*\*?|class|const|let|var|interface|type|enum)\s+([\w$]+)/gm)) {
-        mod.exports.add(m[1]);
-      }
-      if (/^\s*export\s+default\b/m.test(text)) mod.exports.add("default");
-      for (const m of text.matchAll(/^\s*export\s+(?:type\s+)?(\{[^}]*\}|\*(?:\s+as\s+[\w$]+)?)(?:\s*from\s*["']([^"']+)["'])?/gm)) {
-        const target = m[2] ? resolveRel(path, m[2]) : undefined;
-        if (m[1] === "*" && target) mod.stars.push(target);
-        else if (m[1].startsWith("* as ")) mod.exports.add(m[1].replace(/^\*\s+as\s+/, "").trim());
-        else if (m[1].startsWith("{")) {
-          for (const [origName, alias] of parseNamePairs(m[1].slice(1, -1))) {
-            if (target) mod.aliases.set(alias, { target, name: origName });
-            else mod.exports.add(alias);
+    }
+    for (const m of text.matchAll(/^\s*import\s+(?:type\s+)?((?:[\w$]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[\w$]+)?)\s*from\s*["']([^"']+)["']/gm)) {
+      const target = resolveRel(path, m[2]);
+      if (!target) continue;
+      const clause = m[1].trim();
+      const braces = clause.match(/\{([^}]*)\}/);
+      const names = braces ? parseNamePairs(braces[1]).map(([n]) => n) : [];
+      if (/^[\w$]/.test(clause)) names.unshift("default");
+      mod.imports.push({ target, names });
+    }
+    for (const m of text.matchAll(/\b(?:require|import)\(\s*["'](\.[^"']+)["']\s*\)|^\s*import\s*["'](\.[^"']+)["']/gm)) {
+      const target = resolveRel(path, m[1] ?? m[2]);
+      if (target) mod.imports.push({ target, names: [] });
+    }
+    parsedMods.set(path, mod);
+  };
+
+  if (totalSrcBytes <= INLINE_GRAPH_BYTE_CAP) {
+    for (let i = 0; i < toScan.length; i += 16) {
+      const batch = toScan.slice(i, i + 16);
+      const loaded = await Promise.all(batch.map(async (p) => {
+        try { return { path: p, text: await codebase.read(p) }; }
+        catch { return undefined; }
+      }));
+      for (const item of loaded) {
+        if (!item) continue;
+        const { path, text } = item;
+        const isSrc = path.startsWith("src/");
+        if (isSrc && isCompactCount) {
+          compactSrcContents.set(path, text);
+          totalCompactSrcChars += text.length;
+          for (const raw of text.split("\n")) {
+            const line = raw.trim();
+            if (line.length < 22 || line.startsWith("//") || line.startsWith("*") || line.startsWith("import ")) continue;
+            lineOwners.set(line, lineOwners.has(line) ? null : path);
           }
         }
+        parseModDeclarations(path, text, true);
       }
-      for (const m of text.matchAll(/^\s*import\s+(?:type\s+)?((?:[\w$]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[\w$]+)?)\s*from\s*["']([^"']+)["']/gm)) {
-        const target = resolveRel(path, m[2]);
-        if (!target) continue;
-        const clause = m[1].trim();
-        const braces = clause.match(/\{([^}]*)\}/);
-        const names = braces ? parseNamePairs(braces[1]).map(([n]) => n) : [];
-        if (/^[\w$]/.test(clause)) names.unshift("default");
-        mod.imports.push({ target, names });
-      }
-      for (const m of text.matchAll(/\b(?:require|import)\(\s*["'](\.[^"']+)["']\s*\)|^\s*import\s*["'](\.[^"']+)["']/gm)) {
-        const target = resolveRel(path, m[1] ?? m[2]);
-        if (target) mod.imports.push({ target, names: [] });
-      }
-      parsedMods.set(path, mod);
+    }
+  } else {
+    // Large-repo lightweight declaration scan: extract only import/export lines in one shell call (bounded stdout, no full-file journal bloat).
+    const scanScript = `const fs=require("fs"),out={};for(const p of process.argv.slice(1)){try{const fd=fs.openSync(p,"r"),b=Buffer.alloc(32768),n=fs.readSync(fd,b,0,b.length,0);fs.closeSync(fd);const lines=b.subarray(0,n).toString("utf8").split(/\\r?\\n/).filter(l=>/^\\s*(?:import|export)\\b|\\b(?:require|import)\\s*\\(\\s*["']\\./.test(l)).slice(0,80);if(lines.length)out[p]=lines.join("\\n");}catch{}}process.stdout.write(JSON.stringify(out));`;
+    const scanned = await codebase.shell(
+      `node -e ${qShell(scanScript)} ${toScan.map(qShell).join(" ")}`,
+      { timeout: 15_000 },
+    );
+    if (scanned.exitCode === 0 && scanned.stdout.trim()) {
+      try {
+        const declMap = JSON.parse(scanned.stdout) as Record<string, string>;
+        for (const [path, snippet] of Object.entries(declMap)) {
+          parseModDeclarations(path, snippet, false);
+        }
+      } catch { /* fallback to empty graph */ }
     }
   }
 
@@ -1050,6 +1078,11 @@ if (AUDIT_WITH !== undefined || ADAPTIVE) {
       ? verdict.findings.filter((f): f is string => typeof f === "string" && f.trim() !== "")
       : typeof verdict.notes === "string" && verdict.notes.trim() !== "" ? [verdict.notes.trim()] : [];
     const ok = verdict.approved !== undefined ? Boolean(verdict.approved) : verdict.ok !== undefined ? Boolean(verdict.ok) : true;
+    const onlyIncomplete = !ok && findings.length > 0 && findings.every((f) => /^Audit incomplete:/i.test(f));
+    if (onlyIncomplete) {
+      // Sub-auditor ran out of its isolated call/turn budget without identifying a concrete defect: degrade gracefully without deadlocking finish.
+      return undefined;
+    }
     if (ok || findings.length === 0) {
       approvedAt = mark;
       return undefined;
@@ -1502,7 +1535,7 @@ async function buildInitialTurnContent(): Promise<string> {
     for (const f of [...firstPass, ...secondPass]) {
       if (snippets.length >= 10) break;
       const mod = parsedMods.get(f);
-      if (!mod || mod.text.length > 5_500 || snippetChars + mod.text.length + 40 > 15_000) continue;
+      if (!mod || mod.text === "" || mod.text.length > 5_500 || snippetChars + mod.text.length + 40 > 15_000) continue;
       seenSrc.add(f);
       snippets.push(`===== ${f}\n${mod.text}`);
       snippetChars += mod.text.length + 40;

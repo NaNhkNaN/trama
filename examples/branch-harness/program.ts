@@ -809,8 +809,9 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       }
     }
 
-    if (candidates.every((c) => c.status === "failed" && c.changed.length + c.made.length + c.gone.length === 0)) {
-      await ctx.fail(trunkRes.reason ?? "All trajectory branches failed without producing workspace edits.");
+    // If every trajectory branch explicitly failed without passing an independent test suite, fail cleanly without touching the caller's workspace.
+    if (candidates.every((c) => c.status !== "done" && (!c.testOk || verifyCmd === undefined))) {
+      await ctx.fail(trunkRes.reason ?? "All trajectory branches failed without passing verification.");
     }
 
     // --- Stage A: $0 Patch Composition (`Trunk ⊕ Δ_2 ⊕ Δ_3` for post-patch; Disjoint-File Union for early-fork) ---
@@ -940,8 +941,11 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
     if (mergedCand !== undefined) {
       best = mergedCand;
     } else if (validPassing.length === 0) {
-      const fallbackPool = candidates.filter((c) => !c.protectedTouched && (c.changed.length + c.made.length + c.gone.length) > 0);
-      best = fallbackPool[0] ?? trunkEval;
+      if (verifyCmd !== undefined) {
+        await ctx.fail(trunkRes.reason ?? `No trajectory branch passed verification command: ${verifyCmd}`);
+      }
+      const fallbackPool = candidates.filter((c) => c.status === "done" && !c.protectedTouched && !c.scratchLeft && (c.changed.length + c.made.length + c.gone.length) > 0);
+      best = fallbackPool[0];
     } else if (validPassing.length === 1) {
       best = validPassing[0];
     } else {

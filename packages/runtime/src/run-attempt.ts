@@ -80,6 +80,8 @@ export interface RunOnceOptions {
   meter?: Meter;
   /** How a project is made or changed where the run's program asks for that (see Making). Without it, nothing is. */
   making?: Making;
+  /** Explicit `ctx.making` capability flag seen by the program (e.g. preserving recorded `ctx.making` during dry-run replay while keeping live `making` disabled). */
+  makingCapable?: boolean;
   /** What no making of the run's reaches (see Beyond). */
   beyond?: Beyond;
   /** The run's own project, and those of the runs it is part of (see Line). */
@@ -410,13 +412,14 @@ export async function runAttempt(
   try {
     const { child, exited } = await withTempDir("trama-init-", async (initDir) => {
       const port = await listen(server);
+      const makingFlag = options.makingCapable ?? Boolean(options.making);
       const initFile = writeInitFile(initDir, {
         token,
         ...(isDryReplay && { replaying: true }),
         input: ctx.input,
         state,
         hasWorkspace: Boolean(workspaceDir),
-        making: Boolean(options.making),
+        making: makingFlag,
         resumed: ctx.resumed,
         yieldReason: ctx.yieldReason,
       });
@@ -427,6 +430,7 @@ export async function runAttempt(
         port,
         key,
         dir: tramaDir(),
+        ...(!makingFlag && { making: false }),
         ...(options.projectsDir !== undefined && { projects: options.projectsDir }),
         ...(isDryReplay && { replaying: true }),
       }, "runner.json");

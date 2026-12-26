@@ -375,3 +375,97 @@ test("coding-harness auditWhen='adaptive' enforces local coverage/test pre-check
   assert.equal(run3.result.summary, "cleanly probed and audited");
   assert.equal(auditCalls, 4, "Clean-Context Audit #1 must always execute when budget and turns permit");
 });
+
+test("code-auditor preserves concurrent external edits on 0 probes and fails closed without a verdict; improve-by-check quarantines holdout-only baselines and counts quarantined heldBack usage under atMost", async (t) => {
+  let concurrentFile = "";
+  const it = await user(t, (req, sse) => {
+    const flat = JSON.stringify(req.messages ?? []);
+    if (flat.includes("worker's account of its change") && concurrentFile) {
+      writeFileSync(concurrentFile, "changed-by-external-editor");
+      writeFileSync(`${concurrentFile}.new`, "new-external-editor-file");
+      sse.says({ role: "assistant", content: "I ran out of turns without calling verdict." }, "stop");
+      sse.done();
+      return;
+    }
+    sse.says({ role: "assistant", content: "ok" }, "stop");
+    sse.done();
+  });
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ maxRepairAttempts: 0, provider: "fake", model: "plain" }));
+
+  await withEnv(it.env, async () => {
+    const { projectsDir } = await import("../packages/runtime/dist/index.js");
+    const at = (n) => join(projectsDir(), n);
+    mkdirSync(projectsDir(), { recursive: true });
+
+    // 1. `code-auditor`: 0-probe runs (budget 0 and budget 1 without `probe_shell`) must NEVER clobber concurrent external files, and must fail closed (`approved: false`) when no `verdict` tool call occurred!
+    cpSync(join(REPO_ROOT, "examples", "code-auditor"), at("code-auditor"), { recursive: true });
+    concurrentFile = join(it.cwd, "editor-work.txt");
+    writeFileSync(concurrentFile, "initial");
+    const { result: aud0 } = await quietly(() =>
+      runProgram({ projectDir: at("code-auditor"), workspaceDir: it.cwd, budget: { calls: 0 }, timeout: 30_000, args: { dryRun: false } }),
+    );
+    assert.equal(aud0.status, "done");
+    assert.equal(aud0.result.approved, false, "non-dryRun audit with 0 calls and no verdict must fail closed");
+    assert.equal(readFileSync(concurrentFile, "utf-8"), "initial");
+
+    const { result: aud1 } = await quietly(() =>
+      runProgram({ projectDir: at("code-auditor"), workspaceDir: it.cwd, budget: { calls: 1 }, timeout: 30_000, args: { dryRun: false } }),
+    );
+    assert.equal(aud1.status, "done");
+    assert.equal(aud1.result.approved, false, "audit ending without structured verdict tool call must fail closed");
+    assert.equal(aud1.result.probesRun, 0);
+    assert.equal(readFileSync(concurrentFile, "utf-8"), "changed-by-external-editor", "0-probe audit must not overwrite concurrent external edit");
+    assert.equal(existsSync(`${concurrentFile}.new`), true, "0-probe audit must not delete concurrent external file");
+
+    // 2. `improve-by-check` with `inputs: []` (`holdout-only`) and `tell: "traces"` must not leak `heldBack` payloads into the target project's `logs/journal`!
+    const prolog = `import { ctx, agent } from "@trama-dev/runtime";\n`;
+    createProjectFixture(at("judge"), {
+      programSource: `${prolog}const ok = (ctx.input.args as any).result?.ok === true; await ctx.done({ ok, score: ok ? 1 : 0 });\n`,
+    });
+    createProjectFixture(at("holder"), {
+      programSource: `${prolog}await ctx.done({ ok: true });\n`,
+    });
+    createProjectFixture(at("noop-writer"), {
+      programSource: `${prolog}await ctx.done({ unwritable: "skip" });\n`,
+    });
+    cpSync(join(REPO_ROOT, "examples", "improve-by-check"), at("loop-holdout-only"), { recursive: true });
+    const { result: holdOnlyRes } = await quietly(() =>
+      runProgram({
+        projectDir: at("loop-holdout-only"),
+        timeout: 60_000,
+        args: { project: "holder", check: "judge", inputs: [], heldBack: [{ kind: "secret-holdout-token-77" }], tell: "traces", write: "noop-writer" },
+      }),
+    );
+    assert.equal(holdOnlyRes.status, "done", holdOnlyRes.reason);
+    assert.deepEqual(holdOnlyRes.result.before, { ok: 1, of: 1, score: 1 });
+    const holderJournalDir = join(at("holder"), "logs", "journal");
+    const leakedInJournal = existsSync(holderJournalDir) &&
+      readdirSync(holderJournalDir).some((f) => readFileSync(join(holderJournalDir, f), "utf-8").includes("secret-holdout-token-77"));
+    assert.equal(leakedInJournal, false, "holdout-only baseline under tell='traces' must never write heldBack arguments to target logs/journal");
+
+    // 3. `improve-by-check` `atMost` must include quarantined `heldBack` usage under `tell: "traces"`!
+    const makeProg = (largeCalls) =>
+      `${prolog}const kind = (ctx.input.args as any).kind; if (kind) { for (let i = 0; i < (kind === "large" ? ${largeCalls} : 1); i++) { await agent.complete({ messages: [{ role: "user", content: String(kind) }] }); } } await ctx.done({ ok: kind !== "large" || ${largeCalls === 3} });\n`;
+    createProjectFixture(at("priced-target"), { programSource: makeProg(1) });
+    createProjectFixture(at("dear-author"), { programSource: `${prolog}await ctx.done({ program: ${JSON.stringify(makeProg(3))} });\n` });
+    cpSync(join(REPO_ROOT, "examples", "improve-by-check"), at("loop-atmost"), { recursive: true });
+    const { result: atMostRes } = await quietly(() =>
+      runProgram({
+        projectDir: at("loop-atmost"),
+        timeout: 90_000,
+        args: {
+          project: "priced-target",
+          check: "judge",
+          inputs: [{ kind: "small" }],
+          heldBack: [{ kind: "large" }],
+          tell: "traces",
+          atMost: 1.1,
+          write: "dear-author",
+        },
+      }),
+    );
+    assert.equal(atMostRes.status, "done", atMostRes.reason);
+    assert.equal(atMostRes.result.kept, false, `candidate using 2.0x mean usage across shown+heldBack must fail atMost=1.1, got ${JSON.stringify(atMostRes.result)}`);
+    assert.ok(atMostRes.result.uses > 1.1, `expected uses > 1.1, got ${atMostRes.result.uses}`);
+  });
+});

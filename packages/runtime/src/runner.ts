@@ -979,6 +979,7 @@ async function replayOf(recording: Recording, options: Omit<ReplayOptions, "run"
       argsOverride: recording.args,
       ...(says && { says }),
       workspaceDir: recording.workspace,
+      makingCapable: recording.making ?? (recording.hasParent !== true),
       depth: 0,
       // (What the program prints is shown as a replay's: it is not the output of a run, nor of the program that asked for it.)
       label: "replay",
@@ -1393,7 +1394,7 @@ async function runProject(options: RunOptions, depth: number, askedFor?: AskedFo
     ...(effectiveReplayOnRepair === true && { replayOnRepair: true }),
     repairWith,
     ...(options.model !== undefined && { model: options.model }),
-    ...(options.making === false && { making: false }),
+    making: making !== undefined,
     budget,
     ...(reserve !== undefined && { reserve }),
     ...(forkRecording !== undefined && forkSpec !== undefined && {

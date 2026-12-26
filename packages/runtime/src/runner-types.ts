@@ -70,7 +70,12 @@ export interface ForkOptions {
   loose?: boolean;
   /** Switch seamlessly to live execution at the first call that diverges from the recording instead of failing. */
   liveOnMismatch?: boolean;
-  /** Mirror recorded `/workspace/write` and `/tools/write` calls in the replayed prefix onto the live branch workspace/project (default `true`). */
+  /**
+   * Mirror recorded structured `/workspace/write` and `/tools/write` calls in the replayed prefix onto the live
+   * branch workspace/project (default `true`). Note: recorded `/workspace/shell` and `/tools/shell` commands are
+   * intentionally NOT re-executed during prefix replay (to preserve determinism and avoid unintended external side
+   * effects); if a prefix mutates disk via shell commands, copy the post-prefix workspace directory or use `write`.
+   */
   reapplyWrites?: boolean;
 }
 

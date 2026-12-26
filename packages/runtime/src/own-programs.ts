@@ -13,6 +13,7 @@ import {
 } from "./project.js";
 import { bringUpProgram, whyMetaNotReplaceable, whyNotReplaceable } from "./staging.js";
 import { claimWaitedFor } from "./claim.js";
+import { canMakeWithinRun, withinARun } from "./bridge-client.js";
 import { isJsonObject } from "./serializable.js";
 import { messageOf } from "./errors.js";
 
@@ -145,6 +146,9 @@ export function ensureOwnProgram(
   projectsDirOrSay?: string | ((line: string) => void),
   say: (line: string) => void = () => {},
 ): string {
+  if (withinARun() && !canMakeWithinRun()) {
+    throw new Error("This run has no way to make projects, or change them: it was started with making: false.");
+  }
   const customDir = typeof projectsDirOrSay === "string" ? projectsDirOrSay : undefined;
   const logger = typeof projectsDirOrSay === "function" ? projectsDirOrSay : say;
   return withProjectsDir(customDir, () => ownProgram(name, logger));

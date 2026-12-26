@@ -653,6 +653,10 @@ export function createIPCServer(backends: IpcBackends): Server {
         call = route.offTheRecord ? OFF_THE_RECORD : byKey ? backends.journal.asked(req.url!, asRecorded(body)) : backends.journal.call(req.url!, asRecorded(body));
         let result: unknown;
         const replay = backends.replaying;
+        // Once a pure dry-run replay has left its record, no concurrent or trailing call may fall through to a live handler while the child is stopping.
+        if (replay !== undefined && !replay.liveAfter && replay.state.left !== undefined) {
+          throw new LeftTheRecord();
+        }
         const replayActive = replay !== undefined && replay.active();
         // (A replay answers the program's calls from a record. What the run's key asks is none of them — it came of
         // a command, which a replay does not run — so there is nothing to answer it from, and nothing is carried out.)

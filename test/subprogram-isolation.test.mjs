@@ -301,3 +301,98 @@ test("coding-harness separates programs='use' from 'make', runs asymmetric audit
   assert.equal(auditCalls, 2);
   assert.equal(requests.filter((r) => r.model === "sonnet-reviewer").length, 2);
 });
+
+test("programs='use' enforces making: false on run_program children, ensureOwnProgram refuses making: false runs, and built-in roles exclude .gitignored/sensitive files", async (t) => {
+  let step = 0;
+  const it = await user(t, (req, sse) => {
+    step += 1;
+    const flat = JSON.stringify(req.messages ?? []);
+    if (flat.includes("Update the program") || flat.includes("Fix the broken program")) {
+      sse.says({ role: "assistant", content: "NO PROGRAM: test dry stop" }, "stop");
+      sse.done();
+      return;
+    }
+    if (step === 1) sse.calls("run_program", { name: "sub-check" });
+    else sse.calls("finish", { summary: "checked subprogram capability" });
+    sse.done();
+  });
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ maxRepairAttempts: 0, provider: "fake", model: "plain" }));
+
+  await withEnv(it.env, async () => {
+    const { cpSync, existsSync, mkdirSync } = await import("node:fs");
+    const { ensureOwnProgram } = await import("../packages/runtime/dist/index.js");
+    const at = (n) => join(projectsDir(), n);
+    mkdirSync(projectsDir(), { recursive: true });
+
+    // 1. Even when coding-harness itself starts with default `making: true`, `programs: "use"` must pass `making: false` to `run_program` children!
+    cpSync(EXAMPLE, at("harness-use"), { recursive: true });
+    createProjectFixture(at("sub-check"), {
+      programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ nestedCanMake: ctx.making });\n`,
+    });
+    const useRes = await captureConsole("log", () =>
+      runProgram({
+        projectDir: at("harness-use"),
+        workspaceDir: it.cwd,
+        budget: { calls: 6 },
+        timeout: 45_000,
+        args: { task: "Check subprogram", turns: 3, programs: "use" },
+      }),
+    );
+    assert.equal(useRes.result.status, "done", useRes.result.reason);
+    const subToolReply = it.requests[1]?.messages?.filter((m) => m.role === "tool").map((m) => m.content).join("\n") ?? "";
+    assert.match(subToolReply, /"nestedCanMake":false/, `expected nestedCanMake:false under programs="use", got ${subToolReply}`);
+
+    // 2. `ensureOwnProgram` must fail inside a `making: false` run without materializing `program-writer`!
+    createProjectFixture(at("cap-probe"), {
+      programSource: `import { ctx } from "@trama-dev/runtime";\nimport { ensureOwnProgram } from "@trama-dev/runtime/runner";\nlet blocked = false;\ntry { ensureOwnProgram("program-writer"); } catch { blocked = true; }\nawait ctx.done({ making: ctx.making, blocked });\n`,
+    });
+    assert.equal(existsSync(at("program-writer")), false);
+    const capRes = await captureConsole("log", () =>
+      runProgram({ projectDir: at("cap-probe"), making: false, maxRepairAttempts: 0 }),
+    );
+    assert.deepEqual(capRes.result, { status: "done", result: { making: false, blocked: true } });
+    assert.equal(existsSync(at("program-writer")), false, "making: false run must not materialize own programs");
+
+    // 3. Built-in `program-writer` and `program-fixer` must exclude `.gitignore`d files (`auth.json`, `custom-ignored.txt`) and sensitive files (`api_token.json`), while keeping legitimate data files (`rates.json`)!
+    const writerDir = ensureOwnProgram("program-writer");
+    const fixerDir = ensureOwnProgram("program-fixer");
+    const sampleWs = makeTempDir("trama-writer-ignore-");
+    t.after(() => cleanupTempDir(sampleWs));
+    createProjectFixture(sampleWs, { programSource: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done();\n` });
+    writeFileSync(join(sampleWs, ".gitignore"), "auth.json\ncustom-ignored.txt\n");
+    writeFileSync(join(sampleWs, "auth.json"), JSON.stringify({ marker: "SECRET_GITIGNORED_AUTH_1" }));
+    writeFileSync(join(sampleWs, "custom-ignored.txt"), "SECRET_GITIGNORED_CUSTOM_2");
+    writeFileSync(join(sampleWs, "api_token.json"), JSON.stringify({ token: "SECRET_SENSITIVE_NAME_3" }));
+    writeFileSync(join(sampleWs, "rates.json"), JSON.stringify({ tier: "PUBLIC_RATES_OK_4" }));
+
+    const beforeWriter = it.requests.length;
+    await captureConsole("log", () =>
+      runProgram({
+        projectDir: writerDir,
+        workspaceDir: sampleWs,
+        budget: { calls: 1, tokens: 35_000 },
+        args: { prompt: "Update the program", program: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done();\n` },
+      }),
+    );
+    const writerPrompt = JSON.stringify(it.requests[beforeWriter] ?? {});
+    assert.equal(writerPrompt.includes("SECRET_GITIGNORED_AUTH_1"), false, "program-writer must not inline .gitignored auth.json");
+    assert.equal(writerPrompt.includes("SECRET_GITIGNORED_CUSTOM_2"), false, "program-writer must not inline .gitignored custom-ignored.txt");
+    assert.equal(writerPrompt.includes("SECRET_SENSITIVE_NAME_3"), false, "program-writer must not inline sensitive api_token.json");
+    assert.equal(writerPrompt.includes("PUBLIC_RATES_OK_4"), true, "program-writer should still inline non-ignored rates.json");
+
+    const beforeFixer = it.requests.length;
+    await captureConsole("log", () =>
+      runProgram({
+        projectDir: fixerDir,
+        workspaceDir: sampleWs,
+        budget: { calls: 1, tokens: 35_000 },
+        args: { error: "Fix the broken program", program: `import { ctx } from "@trama-dev/runtime";\nawait ctx.done();\n` },
+      }),
+    );
+    const fixerPrompt = JSON.stringify(it.requests[beforeFixer] ?? {});
+    assert.equal(fixerPrompt.includes("SECRET_GITIGNORED_AUTH_1"), false, "program-fixer must not inline .gitignored auth.json");
+    assert.equal(fixerPrompt.includes("SECRET_GITIGNORED_CUSTOM_2"), false, "program-fixer must not inline .gitignored custom-ignored.txt");
+    assert.equal(fixerPrompt.includes("SECRET_SENSITIVE_NAME_3"), false, "program-fixer must not inline sensitive api_token.json");
+    assert.equal(fixerPrompt.includes("PUBLIC_RATES_OK_4"), true, "program-fixer should still inline non-ignored rates.json");
+  });
+});

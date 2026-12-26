@@ -282,6 +282,26 @@ export function parentBridge(): Bridge | null {
 /** Whether this process is of a run: its program, or what the run started — so that what it asks of trama is asked of that run's runner. */
 export const withinARun = (): boolean => parentBridge() !== null;
 
+/** Whether the run this process belongs to has project-making capability (`making: true`), or `true` when outside a run. */
+export function canMakeWithinRun(): boolean {
+  const { TRAMA_PORT: port, TRAMA_INIT: initPath, TRAMA_RUNNER: runnerFile } = process.env;
+  if (port && initPath) {
+    try {
+      return openBridge(port, initPath).init.making === true;
+    } catch { /* fall through to runner file */ }
+  }
+  if (runnerFile) {
+    try {
+      const said: unknown = JSON.parse(readFileSync(runnerFile, "utf-8"));
+      const { v, making } = (said !== null && typeof said === "object" ? said : {}) as Record<string, unknown>;
+      if (v === RUNNER_FILE_VERSION) return making !== false;
+    } catch {
+      return false;
+    }
+  }
+  return !withinARun();
+}
+
 /**
  * Refuse what would change something and is no move of a runner's, where
  * this process is of a run. In a run trama changes nothing but by the

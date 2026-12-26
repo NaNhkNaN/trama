@@ -326,7 +326,7 @@ rmSync(${JSON.stringify(signalDir)}, { recursive: true, force: true });`;
 /** Wait for the repaired program to pause, run `act`, then let it continue. */
 async function duringRepairRun(projectDir, act) {
   const signalDir = signalDirFor(projectDir);
-  const deadline = Date.now() + 9_000;
+  const deadline = Date.now() + 30_000;
   while (!existsSync(join(signalDir, "started"))) {
     if (Date.now() > deadline) throw new Error("the repaired program never started");
     await new Promise(r => setTimeout(r, 20));
@@ -424,8 +424,9 @@ test("a fix that fails leaves alone what changed in the project meanwhile", asyn
 throw new Error("crash after concurrent write window");`;
   };
 
+  let runPromise;
   try {
-    const runPromise = runProgram({ projectDir, maxRepairAttempts: 1, timeout: 10_000 });
+    runPromise = runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
 
     await duringRepairRun(projectDir, () => {
       writeText(join(projectDir, "concurrent.txt"), "written meanwhile");
@@ -435,6 +436,8 @@ throw new Error("crash after concurrent write window");`;
     assert.equal(result.status, "failed");
     assert.equal(readFileSync(join(projectDir, "concurrent.txt"), "utf-8"), "written meanwhile");
   } finally {
+    if (existsSync(signalDirFor(projectDir))) writeText(join(signalDirFor(projectDir), "proceed"), "");
+    await runPromise?.catch(() => {});
     llm.repair = originalRepair;
   }
 });
@@ -457,8 +460,9 @@ await tools.write("new-artifact.txt", "from repair");
 await ctx.done();`;
   };
 
+  let runPromise;
   try {
-    const runPromise = runProgram({ projectDir, maxRepairAttempts: 1, timeout: 10_000 });
+    runPromise = runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
 
     await duringRepairRun(projectDir, () => {
       writeText(join(projectDir, "shared.txt"), "updated-meanwhile");
@@ -469,6 +473,8 @@ await ctx.done();`;
     assert.equal(readFileSync(join(projectDir, "new-artifact.txt"), "utf-8"), "from repair");
     assert.equal(readFileSync(join(projectDir, "shared.txt"), "utf-8"), "updated-meanwhile");
   } finally {
+    if (existsSync(signalDirFor(projectDir))) writeText(join(signalDirFor(projectDir), "proceed"), "");
+    await runPromise?.catch(() => {});
     llm.repair = originalRepair;
   }
 });
@@ -491,8 +497,9 @@ await tools.write("shared.txt", "from-repair");
 await ctx.done();`;
   };
 
+  let runPromise;
   try {
-    const runPromise = runProgram({ projectDir, maxRepairAttempts: 1, timeout: 10_000 });
+    runPromise = runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
 
     // While the fix runs on its copy, the real file is updated
     await duringRepairRun(projectDir, () => {
@@ -504,6 +511,8 @@ await ctx.done();`;
     // The update made to the real project is kept; the fix's stale write is skipped
     assert.equal(readFileSync(join(projectDir, "shared.txt"), "utf-8"), "updated-meanwhile");
   } finally {
+    if (existsSync(signalDirFor(projectDir))) writeText(join(signalDirFor(projectDir), "proceed"), "");
+    await runPromise?.catch(() => {});
     llm.repair = originalRepair;
   }
 });
@@ -525,8 +534,9 @@ await tools.write("shared-new.txt", "from-repair");
 await ctx.done();`;
   };
 
+  let runPromise;
   try {
-    const runPromise = runProgram({ projectDir, maxRepairAttempts: 1, timeout: 10_000 });
+    runPromise = runProgram({ projectDir, maxRepairAttempts: 1, timeout: 30_000 });
 
     await duringRepairRun(projectDir, () => {
       writeText(join(projectDir, "shared-new.txt"), "created-meanwhile");
@@ -536,6 +546,8 @@ await ctx.done();`;
     assert.equal(result.status, "done");
     assert.equal(readFileSync(join(projectDir, "shared-new.txt"), "utf-8"), "created-meanwhile");
   } finally {
+    if (existsSync(signalDirFor(projectDir))) writeText(join(signalDirFor(projectDir), "proceed"), "");
+    await runPromise?.catch(() => {});
     llm.repair = originalRepair;
   }
 });

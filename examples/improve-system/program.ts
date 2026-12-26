@@ -10,8 +10,10 @@
 // the top `shown` candidate, and promotes atomically to the live `projectsDir()`
 // only if a single physically quarantined `heldBack` evaluation improves.
 
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -74,7 +76,7 @@ interface LineageNote {
   shownAfter: Tally;
 }
 
-const MICRO_TRIAL_CLIENT_SOURCE = (sockPath: string) => `#!/usr/bin/env node
+const MICRO_TRIAL_CLIENT_SOURCE = (sockPath: string, token: string) => `#!/usr/bin/env node
 import { createConnection } from "node:net";
 
 const argv = process.argv.slice(2);
@@ -94,7 +96,7 @@ for (const raw of argv) {
   }
 }
 
-const payload = JSON.stringify({ mode, items }) + "\\n";
+const payload = JSON.stringify({ token: ${JSON.stringify(token)}, mode, items }) + "\\n";
 const replyRaw = await new Promise((resolve, reject) => {
   const sock = createConnection(${JSON.stringify(sockPath)});
   let buf = "";
@@ -300,6 +302,35 @@ if (given.project === undefined && given.check === undefined) {
   };
   const sharedNodeModules = findNodeModules(liveTargetDir) ?? findNodeModules(liveRoot);
 
+  const RESERVED_PROJ_ENTRIES = new Set(["program.ts", "meta.json", "history", "logs", "state.json", "node_modules"]);
+
+  /** Compute a deterministic fingerprint of all non-reserved auxiliary files/subdirectories inside a project directory. */
+  const auxTreeDigest = (projDir: string): string => {
+    const hash = createHash("sha256");
+    const walk = (relDir: string) => {
+      const absDir = relDir === "" ? projDir : join(projDir, relDir);
+      const entries = readdirSync(absDir).sort();
+      for (const ent of entries) {
+        if (relDir === "" && (RESERVED_PROJ_ENTRIES.has(ent) || ent.startsWith(".trama-"))) continue;
+        const rel = relDir === "" ? ent : `${relDir}/${ent}`;
+        const abs = join(projDir, rel);
+        const st = lstatSync(abs);
+        if (st.isSymbolicLink()) {
+          hash.update(`L:${rel}:${readlinkSync(abs)}\0`);
+        } else if (st.isDirectory()) {
+          hash.update(`D:${rel}\0`);
+          walk(rel);
+        } else if (st.isFile()) {
+          hash.update(`F:${rel}:${st.mode & 0o111}:${st.size}:`);
+          hash.update(readFileSync(abs));
+          hash.update("\0");
+        }
+      }
+    };
+    if (existsSync(projDir)) walk("");
+    return hash.digest("hex");
+  };
+
   /** Copy a project cleanly into a sandbox namespace without run history, journals, or state residue. */
   const copyCleanProject = (srcDir: string, dstDir: string) => {
     mkdirSync(dstDir, { recursive: true });
@@ -351,10 +382,20 @@ if (given.project === undefined && given.check === undefined) {
   const scratchRoot = mkdtempSync(join(tmpdir(), "trama-sys-evolve-"));
   // Short /tmp socket directory (<= 18 bytes) avoids the 104-byte macOS/BSD Unix domain socket sun_path limit.
   const shortSockDir = mkdtempSync("/tmp/ts-");
-  try { chmodSync(shortSockDir, 0o755); } catch { /* ignore */ }
+  try { chmodSync(shortSockDir, 0o700); } catch { /* ignore */ }
   const trialSockPath = join(shortSockDir, "s");
+  const trialToken = randomBytes(24).toString("hex");
   let trialServer: ReturnType<typeof createServer> | undefined;
+  const trialConns = new Set<Socket>();
+  let cleanedUp = false;
   const cleanupAll = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    process.removeListener("exit", cleanupAll);
+    for (const c of trialConns) {
+      try { c.destroy(); } catch { /* ignore */ }
+    }
+    trialConns.clear();
     if (trialServer) {
       try { trialServer.close(); } catch { /* ignore */ }
       trialServer = undefined;
@@ -362,6 +403,8 @@ if (given.project === undefined && given.check === undefined) {
     rmSync(shortSockDir, { recursive: true, force: true });
     rmSync(scratchRoot, { recursive: true, force: true });
   };
+  // Ensure synchronous process.exit() inside ctx.fail() / ctx.done() never leaks /tmp staging directories.
+  process.once("exit", cleanupAll);
 
   try {
     const baseBox = join(scratchRoot, "base");
@@ -412,6 +455,18 @@ if (given.project === undefined && given.check === undefined) {
       return dstNs;
     };
 
+    const baseEntryMeta = JSON.parse(readFileSync(join(baseNs, project, "meta.json"), "utf-8"));
+    const unlockedOrigCompanions = new Set<string>();
+    for (const cname of companions) {
+      if (cname === project || !existsSync(join(baseNs, cname, "meta.json"))) continue;
+      try {
+        const bcm = JSON.parse(readFileSync(join(baseNs, cname, "meta.json"), "utf-8"));
+        if (bcm.model !== undefined && bcm.model !== baseEntryMeta.model) {
+          unlockedOrigCompanions.add(cname);
+        }
+      } catch { /* ignore */ }
+    }
+
     /** Evaluate a staged namespace on a list of inputs, isolating every run in its own throwaway namespace & workspace copy. */
     const evaluateSet = async (sourceNs: string, list: InputObj[], captureTraces: boolean): Promise<{ items: EvalItem[]; tally: Tally }> => {
       const items: EvalItem[] = [];
@@ -449,9 +504,26 @@ if (given.project === undefined && given.check === undefined) {
             let childRuns: ChildRunDigest[] | undefined;
             const dig = (captureTraces || lockEntryModel) ? await summarizeJournal(evalProjDir) : null;
             if (dig) {
-              directModels = Object.keys(dig.models).filter((m) => m !== "unknown");
+              const observedModels = new Set(Object.keys(dig.models).filter((m) => m !== "unknown"));
+              const nonCheckChildren = dig.children.filter((ch) => ch.purpose !== "check");
+              if (lockEntryModel) {
+                const checkedChildDirs = new Set<string>();
+                for (const ch of nonCheckChildren) {
+                  if (unlockedOrigCompanions.has(ch.project)) continue;
+                  const childDir = join(evalNs, ch.project);
+                  if (checkedChildDirs.has(childDir) || !existsSync(childDir)) continue;
+                  checkedChildDirs.add(childDir);
+                  const cDig = await summarizeJournal(childDir).catch(() => null);
+                  if (cDig) {
+                    for (const cm of Object.keys(cDig.models)) {
+                      if (cm !== "unknown") observedModels.add(cm);
+                    }
+                  }
+                }
+              }
+              directModels = [...observedModels];
               if (captureTraces) {
-                childRuns = dig.children.filter((ch) => ch.purpose !== "check");
+                childRuns = nonCheckChildren;
                 const subLines: string[] = [];
                 const seenChildren = new Set<string>();
                 for (const ch of childRuns) {
@@ -580,7 +652,6 @@ if (given.project === undefined && given.check === undefined) {
       return lines.join("\n");
     };
 
-    const baseEntryMeta = JSON.parse(readFileSync(join(baseNs, project, "meta.json"), "utf-8"));
     const lockedEntrySpec = (() => {
       if (typeof runModel === "string" && runModel.trim() !== "") return runModel.trim();
       if (baseEntryMeta.provider && baseEntryMeta.model) return `${baseEntryMeta.provider}/${baseEntryMeta.model}`;
@@ -671,6 +742,15 @@ if (given.project === undefined && given.check === undefined) {
         }
         const bdir = join(baseNs, name);
         if (!existsSync(bdir)) {
+          if (existsSync(join(liveRoot, name))) {
+            return {
+              valid: false,
+              error: `Created companion project "${name}" collides with an existing project in live projectsDir outside this system's companions (choose a different companion name or include "${name}" in companions).`,
+              created,
+              updated,
+              deleted,
+            };
+          }
           if (lockEntryModel && baseEntryMeta.model !== undefined && cmeta.model !== undefined && cmeta.model !== baseEntryMeta.model) {
             return {
               valid: false,
@@ -683,6 +763,7 @@ if (given.project === undefined && given.check === undefined) {
           created.push(name);
         } else {
           const progChanged = readFileSync(join(cdir, "program.ts"), "utf-8") !== readFileSync(join(bdir, "program.ts"), "utf-8");
+          const auxChanged = auxTreeDigest(cdir) !== auxTreeDigest(bdir);
           const bmeta = JSON.parse(readFileSync(join(bdir, "meta.json"), "utf-8"));
           if (
             lockEntryModel &&
@@ -702,7 +783,7 @@ if (given.project === undefined && given.check === undefined) {
             { provider: cmeta.provider, model: cmeta.model, budget: cmeta.budget, args: cmeta.input?.args ?? {}, parameters: cmeta.parameters },
             { provider: bmeta.provider, model: bmeta.model, budget: bmeta.budget, args: bmeta.input?.args ?? {}, parameters: bmeta.parameters },
           );
-          if (progChanged || metaChanged) {
+          if (progChanged || metaChanged || auxChanged) {
             if (frozenSet.has(name)) {
               return {
                 valid: false,
@@ -724,7 +805,11 @@ if (given.project === undefined && given.check === undefined) {
      * runs each project with its `meta.json` `input.args` and NO `workspaceDir`, requiring `status === "done"` and a
      * valid `returns` payload unless validation hands off on a child `runProgram` / project-making call).
      */
-    const checkStandaloneValidationIn = async (targetNs: string, tree: { created: string[]; updated: string[] }): Promise<string | undefined> => {
+    const checkStandaloneValidationIn = async (
+      targetNs: string,
+      tree: { created: string[]; updated: string[] },
+      zeroCallOnly = false,
+    ): Promise<string | undefined> => {
       const targets = [...tree.created, ...tree.updated];
       for (const tname of targets) {
         const valBox = mkdtempSync(join(scratchRoot, "preval-"));
@@ -738,7 +823,7 @@ if (given.project === undefined && given.check === undefined) {
           const res = await runProgram({
             projectDir: tdir,
             projectsDir: valNs,
-            budget: { calls: 2 },
+            budget: { calls: zeroCallOnly ? 0 : 2 },
             making: false,
             maxRepairAttempts: 0,
             args: valArgs,
@@ -748,6 +833,9 @@ if (given.project === undefined && given.check === undefined) {
             const vDig = await summarizeJournal(tdir).catch(() => null);
             const handedOffToChild = (vDig?.children?.length ?? 0) > 0;
             if (!handedOffToChild) {
+              if (zeroCallOnly && /0 of 0 calls to a model made/i.test(res.reason ?? "")) {
+                return `Project "${tname}" attempted a live model call during $0 --validate (with default meta.json input.args=${JSON.stringify(valArgs)} and NO workspace). Add a dryRun or empty-args guard so standalone validation exits cleanly via ctx.done(...) at $0 without calling a model.`;
+              }
               return `Project "${tname}" failed standalone validation (when run with default meta.json input.args=${JSON.stringify(valArgs)} and NO workspace, as Trama's addVersion/createProject requires during promotion): ${briefFailure(res.reason ?? res.status)}. Ensure "${tname}" returns cleanly via ctx.done(...) matching its declared returns contract (e.g. a no-arg / dry-run guard) before accessing workspace or calling ctx.fail when required runtime arguments are absent.`;
             }
           }
@@ -835,7 +923,7 @@ if (given.project === undefined && given.check === undefined) {
 
       // --- Socket-Quarantined In-Pass Micro-Trial Bridge (`inputs` ONLY; `heldBack` is physically absent!) ---
       const trialScriptPath = join(scratchRoot, "trial-system.mjs");
-      writeFileSync(trialScriptPath, MICRO_TRIAL_CLIENT_SOURCE(trialSockPath), { mode: 0o755 });
+      writeFileSync(trialScriptPath, MICRO_TRIAL_CLIENT_SOURCE(trialSockPath, trialToken), { mode: 0o700 });
 
       const activeBranchCtx = { ns: candNs, label: "branch-1", trialsUsed: 0 };
       const microTrialTotals = { runs: 0, validations: 0, evaluatedTasks: 0 };
@@ -872,7 +960,8 @@ if (given.project === undefined && given.check === undefined) {
               report: `[trial-system] NO CHANGES DETECTED ($0 check, ${activeBranchCtx.trialsUsed}/${maxMicroTrials} trial quota used): staged projects are identical to baseline.`,
             };
           }
-          const standaloneErr = await checkStandaloneValidationIn(snapNs, tree);
+          const isValidateOnly = req.mode === "validate" || trialSample === 0 || maxMicroTrials === 0 || inputs.length === 0;
+          const standaloneErr = await checkStandaloneValidationIn(snapNs, tree, isValidateOnly);
           if (standaloneErr !== undefined) {
             microTrialTotals.validations += 1;
             return {
@@ -880,7 +969,7 @@ if (given.project === undefined && given.check === undefined) {
               report: `[trial-system] STANDALONE VALIDATION FAILED ($0 check, 0/${maxMicroTrials} trial quota used):\n${standaloneErr}`,
             };
           }
-          if (req.mode === "validate" || trialSample === 0 || maxMicroTrials === 0 || inputs.length === 0) {
+          if (isValidateOnly) {
             microTrialTotals.validations += 1;
             return {
               ok: true,
@@ -966,10 +1055,16 @@ if (given.project === undefined && given.check === undefined) {
       };
 
       trialServer = createServer({ allowHalfOpen: true }, (conn) => {
+        trialConns.add(conn);
+        conn.on("close", () => trialConns.delete(conn));
         let buf = "";
         conn.setEncoding("utf8");
         conn.on("data", (chunk) => {
           buf += chunk;
+          if (buf.length > 65_536) {
+            conn.destroy();
+            return;
+          }
           const nl = buf.indexOf("\n");
           if (nl < 0) return;
           const line = buf.slice(0, nl).trim();
@@ -978,7 +1073,14 @@ if (given.project === undefined && given.check === undefined) {
             let resp: { ok: boolean; report: string };
             try {
               const parsed = line ? JSON.parse(line) : {};
-              resp = await handleMicroTrialRequest(isObj(parsed) ? parsed : {});
+              const givenToken = isObj(parsed) && typeof parsed.token === "string" ? parsed.token : "";
+              const tokenOk = givenToken.length === trialToken.length &&
+                timingSafeEqual(Buffer.from(givenToken, "utf8"), Buffer.from(trialToken, "utf8"));
+              if (!tokenOk) {
+                resp = { ok: false, report: "[trial-system] error: unauthorized socket client." };
+              } else {
+                resp = await handleMicroTrialRequest(isObj(parsed) ? parsed : {});
+              }
             } catch (err) {
               resp = { ok: false, report: `[trial-system] error: ${(err as Error)?.message ?? String(err)}` };
             }
@@ -995,7 +1097,8 @@ if (given.project === undefined && given.check === undefined) {
         trialServer!.once("error", rej);
         trialServer!.listen(trialSockPath, () => res());
       });
-      try { chmodSync(trialSockPath, 0o666); } catch { /* ignore */ }
+      trialServer.unref();
+      try { chmodSync(trialSockPath, 0o600); } catch { /* ignore */ }
 
       const buildArchitectPrompt = (manifestNs: string, extraDiagnostic?: string): string => {
         const toolAttr = formatToolAttribution(manifestNs, shownBase.items, reservedHelpers);
@@ -1443,6 +1546,7 @@ if (given.project === undefined && given.check === undefined) {
           shownCand ??= await evaluateSet(candNs, inputs, false);
           const holdBase = heldBack.length > 0 ? await evaluateSet(baseNs, heldBack, false) : shownBase;
           const holdCand = heldBack.length > 0 ? await evaluateSet(candNs, heldBack, false) : shownCand;
+          const holdModelViolation = detectDirectModelViolation(holdCand.items);
 
           const baseAll = [...shownBase.items, ...(heldBack.length > 0 ? holdBase.items : [])];
           const candAll = [...shownCand.items, ...(heldBack.length > 0 ? holdCand.items : [])];
@@ -1491,12 +1595,14 @@ if (given.project === undefined && given.check === undefined) {
 
           const changeSummary = `created=[${checkTree.created.join(", ")}], updated=[${checkTree.updated.join(", ")}]${checkTree.deleted.length > 0 ? `, deleted=[${checkTree.deleted.join(", ")}]` : ""}`;
 
-          if (!betterDeciding || !noShownRegression || overPrice) {
-            const outcomeTag = overPrice
-              ? "exceeded_usage_cap"
-              : !noShownRegression
-                ? "regressed_on_shown"
-                : "did_not_generalize_on_heldBack";
+          if (holdModelViolation !== undefined || !betterDeciding || !noShownRegression || overPrice) {
+            const outcomeTag = holdModelViolation !== undefined
+              ? "model_lock_violation"
+              : overPrice
+                ? "exceeded_usage_cap"
+                : !noShownRegression
+                  ? "regressed_on_shown"
+                  : "did_not_generalize_on_heldBack";
             keptState.tried = [
               ...priorTried,
               {
@@ -1506,13 +1612,15 @@ if (given.project === undefined && given.check === undefined) {
                 outcome: outcomeTag,
               },
             ];
-            const reason = overDollarCap
-              ? `Candidate exceeded atMostCost=${atMostCost}× cost limit ($${candDollar.toFixed(4)} vs baseline $${baseDollar.toFixed(4)}).`
-              : overUsageCap
-                ? `Candidate exceeded atMost=${atMost}× usage limit (${candUse.toFixed(4)} vs baseline ${baseUse.toFixed(4)}).`
-                : !noShownRegression
-                  ? `Candidate regressed on shown inputs (${shownCand.tally.ok}/${shownCand.tally.of} score ${shownCand.tally.score} vs ${shownBase.tally.ok}/${shownBase.tally.of} score ${shownBase.tally.score}).`
-                  : `Candidate did not beat baseline on deciding ${heldBack.length > 0 ? "heldBack" : "shown"} set (${holdCand.tally.ok}/${holdCand.tally.of} score ${holdCand.tally.score} vs ${holdBase.tally.ok}/${holdBase.tally.of} score ${holdBase.tally.score}).`;
+            const reason = holdModelViolation !== undefined
+              ? holdModelViolation
+              : overDollarCap
+                ? `Candidate exceeded atMostCost=${atMostCost}× cost limit ($${candDollar.toFixed(4)} vs baseline $${baseDollar.toFixed(4)}).`
+                : overUsageCap
+                  ? `Candidate exceeded atMost=${atMost}× usage limit (${candUse.toFixed(4)} vs baseline ${baseUse.toFixed(4)}).`
+                  : !noShownRegression
+                    ? `Candidate regressed on shown inputs (${shownCand.tally.ok}/${shownCand.tally.of} score ${shownCand.tally.score} vs ${shownBase.tally.ok}/${shownBase.tally.of} score ${shownBase.tally.score}).`
+                    : `Candidate did not beat baseline on deciding ${heldBack.length > 0 ? "heldBack" : "shown"} set (${holdCand.tally.ok}/${holdCand.tally.of} score ${holdCand.tally.score} vs ${holdBase.tally.ok}/${holdBase.tally.of} score ${holdBase.tally.score}).`;
             await ctx.done({
               kept: false,
               before: holdBase.tally,
@@ -1586,11 +1694,10 @@ if (given.project === undefined && given.check === undefined) {
 
               // Snapshot exact pre-promotion state of every updated live project for deterministic byte-exact rollback
               const updatedBackupRoot = join(scratchRoot, "updated-backups");
-              const RESERVED_PROJ_ENTRIES = new Set(["program.ts", "meta.json", "history", "logs", "state.json", "node_modules"]);
               const syncAuxEntries = (srcProjDir: string, dstProjDir: string) => {
                 for (const ent of readdirSync(dstProjDir)) {
                   if (RESERVED_PROJ_ENTRIES.has(ent) || ent.startsWith(".trama-")) continue;
-                  if (!existsSync(join(srcProjDir, ent))) rmSync(join(dstProjDir, ent), { recursive: true, force: true });
+                  rmSync(join(dstProjDir, ent), { recursive: true, force: true });
                 }
                 for (const ent of readdirSync(srcProjDir)) {
                   if (RESERVED_PROJ_ENTRIES.has(ent) || ent.startsWith(".trama-")) continue;
@@ -1652,17 +1759,20 @@ if (given.project === undefined && given.check === undefined) {
                   const rawArgs = isObj(cmeta.input?.args) ? cmeta.input.args : undefined;
                   const createArgs = cAcceptsDry && rawArgs?.dryRun === undefined ? { ...(rawArgs ?? {}), dryRun: true } : rawArgs;
                   const targetCreatedDir = join(liveRoot, cname);
-                  undoStack.push(async () => {
-                    if (existsSync(targetCreatedDir)) {
-                      try { await deleteProject(cname); } catch { rmSync(targetCreatedDir, { recursive: true, force: true }); }
-                    }
-                  });
+                  if (existsSync(targetCreatedDir)) {
+                    throw new Error(`Project "${cname}" already exists.`);
+                  }
                   await createProject(cname, String(cmeta.description ?? cmeta.input?.prompt ?? `Companion project ${cname}`), {
                     program: prog,
                     ...(typeof cmeta.description === "string" && { description: cmeta.description }),
                     ...(isObj(cmeta.parameters) && { parameters: cmeta.parameters }),
                     ...(cmeta.returns !== undefined && { returns: cmeta.returns }),
                     ...(createArgs !== undefined && { args: createArgs }),
+                  });
+                  undoStack.push(async () => {
+                    if (existsSync(targetCreatedDir)) {
+                      try { await deleteProject(cname); } catch { rmSync(targetCreatedDir, { recursive: true, force: true }); }
+                    }
                   });
                   if (cAcceptsDry && rawArgs?.dryRun === undefined) {
                     await setForProject(cname, "args.dryRun", undefined);

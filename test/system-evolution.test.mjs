@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   deleteProject, describeProject, describeProjects, ensureOwnProgram, projectsDir, readHistory, replayProgram, runProgram, summarizeJournal,
@@ -2920,4 +2920,196 @@ test("improve-system provides quarantined in-pass micro-trials, forks orthogonal
   assert.equal(paretoRes.result.winningBranch, "branch-2");
   assert.equal(paretoRes.result.after.score, 0.9);
   assert.equal(archTurnCalls, 3, "forkFrom diagnosis prefix replay remains exact on second run");
+});
+
+test("improve-system guards live companion collisions, frozen/nested auxiliary files, heldBack lockEntryModel, $0 --validate, socket auth, and ctx.fail temp cleanup; branch-harness rejects all-failed branches; coding-harness bounds large-repo adaptive journals", async (t) => {
+  const it = await user(t, (req, sse) => {
+    sse.calls("finish", { summary: "done" });
+    sse.done();
+  });
+  const cost = { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 };
+  it.put(it.agentDir, "models.json", JSON.stringify({
+    providers: {
+      fake: {
+        baseUrl: `http://127.0.0.1:${it.port}/v1`,
+        api: "openai-completions",
+        apiKey: "none",
+        models: [{ id: "plain", cost }, { id: "second", cost }],
+      },
+    },
+  }));
+  it.put(it.agentDir, ".trama/config.json", JSON.stringify({ maxRepairAttempts: 0, provider: "fake", model: "plain" }));
+
+  const isolatedTmp = makeTempDir("trama-sys-tmp-");
+  t.after(() => cleanupTempDir(isolatedTmp));
+
+  await withEnv({ ...it.env, TMPDIR: isolatedTmp }, async () => {
+    const at = (n) => join(projectsDir(), n);
+    mkdirSync(projectsDir(), { recursive: true });
+    const rt = `import { ctx } from "@trama-dev/runtime";\n`;
+    cpSync(join(REPO_ROOT, "examples", "improve-system"), at("improve-system"), { recursive: true });
+    createProjectFixture(at("judge"), {
+      programSource: `${rt}const ok = (ctx.input.args as any).result?.ok === true; await ctx.done({ ok, score: ok ? 1 : 0 });\n`,
+    });
+
+    // 1. Companion collision (`B1`): creating a staged companion named "helper" when live "helper" already exists outside `companions` must NEVER delete live "helper"!
+    createProjectFixture(at("helper"), { programSource: `${rt}await ctx.done({ result: "original-user-helper" });\n` });
+    writeFileSync(join(at("helper"), "rule.txt"), "original");
+    createProjectFixture(at("entry-col"), { programSource: `${rt}await ctx.done({ ok: false });\n` });
+    createProjectFixture(at("arch-col"), {
+      programSource: `${rt}import { workspace } from "@trama-dev/runtime";\nimport { createProject } from "@trama-dev/runtime/runner";\nawait createProject("helper", "colliding fixture", { program: ${JSON.stringify(`${rt}await ctx.done({ result: "new" });\n`)} });\nawait workspace.write("entry-col/program.ts", ${JSON.stringify(`${rt}await ctx.done({ ok: true });\n`)});\nawait ctx.done({ summary: "collision" });\n`,
+    });
+    const { result: colRes } = await quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        timeout: 90_000,
+        args: { project: "entry-col", check: "judge", architect: "arch-col", inputs: [{ id: 1 }], heldBack: [{ id: 2 }], trials: 0, allowPrune: false },
+      }),
+    );
+    assert.equal(colRes.status, "done");
+    assert.equal(colRes.result.kept, false);
+    assert.equal(existsSync(at("helper")), true, "pre-existing live helper project must never be deleted on name collision");
+    assert.equal(readFileSync(join(at("helper"), "rule.txt"), "utf-8"), "original");
+
+    // 2. Frozen auxiliary file (`B2`): modifying `helper/rule.txt` when `frozenProjects: ["helper"]` must be rejected!
+    createProjectFixture(at("entry-frz"), { programSource: `${rt}await ctx.done({ ok: false });\n` });
+    const frzEntryNext = `${rt}import { readFileSync } from "node:fs";\nimport { resolveProject } from "@trama-dev/runtime/runner";\nawait ctx.done({ ok: readFileSync(resolveProject("helper") + "/rule.txt", "utf8") === "updated" });\n`;
+    createProjectFixture(at("arch-frz"), {
+      programSource: `${rt}import { workspace } from "@trama-dev/runtime";\nawait workspace.write("helper/rule.txt", "updated");\nawait workspace.write("entry-frz/program.ts", ${JSON.stringify(frzEntryNext)});\nawait ctx.done({ summary: "frozen aux edit" });\n`,
+    });
+    const { result: frzRes } = await quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        timeout: 90_000,
+        args: {
+          project: "entry-frz",
+          check: "judge",
+          architect: "arch-frz",
+          companions: ["helper"],
+          frozenProjects: ["helper"],
+          inputs: [{ id: 1 }],
+          heldBack: [{ id: 2 }],
+          trials: 0,
+        },
+      }),
+    );
+    assert.equal(frzRes.status, "done");
+    assert.equal(frzRes.result.kept, false, "modifying an auxiliary file in a frozen project must be rejected");
+    assert.match(frzRes.result.why, /frozen/i);
+
+    // 3. Nested auxiliary file deletion (`B3`): deleting `entry-nest/lib/old.txt` while keeping `entry-nest/lib/keep.txt` must remove `lib/old.txt` in live `entry-nest` upon promotion!
+    createProjectFixture(at("entry-nest"), { programSource: `${rt}await ctx.done({ ok: false });\n` });
+    mkdirSync(join(at("entry-nest"), "lib"), { recursive: true });
+    writeFileSync(join(at("entry-nest"), "lib", "old.txt"), "stale");
+    writeFileSync(join(at("entry-nest"), "lib", "keep.txt"), "keep");
+    const nestEntryNext = `${rt}import { existsSync } from "node:fs";\nawait ctx.done({ ok: !existsSync("lib/old.txt") && existsSync("lib/keep.txt") });\n`;
+    createProjectFixture(at("arch-nest"), {
+      programSource: `${rt}import { unlinkSync } from "node:fs";\nimport { workspace } from "@trama-dev/runtime";\nimport { resolveProject } from "@trama-dev/runtime/runner";\nunlinkSync(resolveProject("entry-nest") + "/lib/old.txt");\nawait workspace.write("entry-nest/program.ts", ${JSON.stringify(nestEntryNext)});\nawait ctx.done({ summary: "removed nested old.txt" });\n`,
+    });
+    const { result: nestRes } = await quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        timeout: 90_000,
+        args: { project: "entry-nest", check: "judge", architect: "arch-nest", inputs: [{ id: 1 }], heldBack: [{ id: 2 }], trials: 0 },
+      }),
+    );
+    assert.equal(nestRes.status, "done");
+    assert.equal(nestRes.result.kept, true, nestRes.result.why);
+    const { result: liveNestRun } = await quietly(() => runProgram({ projectDir: at("entry-nest"), timeout: 15_000, args: { id: 2 } }));
+    assert.deepEqual(liveNestRun, { status: "done", result: { ok: true } }, "live promoted project must reflect nested file deletion");
+
+    // 4. `lockEntryModel: true` on `heldBack` (`B4`), `$0 --validate` 0-call enforcement (`B6`), and socket token auth (`B7`)!
+    const preflightLog = join(it.agentDir, "preflight-gate.json");
+    createProjectFixture(at("entry-lock"), { programSource: `${rt}await ctx.done({ ok: false });\n` });
+    const lockEvolved = `import { ctx, agent } from "@trama-dev/runtime";\nconst work = (ctx.input.args as any).work;\nif (!work) { await agent.complete({ messages: [{ role: "user", content: "preflight-attempt" }], model: "fake/plain" }); }\nif (work === "large") { await agent.complete({ messages: [{ role: "user", content: "large-job" }], model: "fake/second" }); }\nawait ctx.done({ ok: true });\n`;
+    const lockEvolvedGuarded = `import { ctx, agent } from "@trama-dev/runtime";\nconst work = (ctx.input.args as any).work;\nif (work === "large") { await agent.complete({ messages: [{ role: "user", content: "large-job" }], model: "fake/second" }); }\nawait ctx.done({ ok: true });\n`;
+    createProjectFixture(at("arch-lock"), {
+      programSource: `${rt}import { lstatSync, readFileSync, writeFileSync } from "node:fs";\nimport { createConnection } from "node:net";\nimport { workspace } from "@trama-dev/runtime";\nconst task = String((ctx.input.args as any).task ?? "");\nconst m = /("[^"\\n]+trial-system\\.mjs")/.exec(task);\nif (!m) throw new Error("missing trial-system path");\nconst scriptFile = JSON.parse(m[1]);\nconst srcText = readFileSync(scriptFile, "utf8");\nconst sockMatch = /createConnection\\(("[^"]+")\\)/.exec(srcText);\nconst sockPath = sockMatch ? JSON.parse(sockMatch[1]) : "";\nconst sockMode = sockPath ? (lstatSync(sockPath).mode & 0o777) : -1;\nconst unauth = await new Promise((resolve) => {\n  const c = createConnection(sockPath, () => c.write(JSON.stringify({ mode: "validate", items: [] }) + "\\n"));\n  let b = ""; c.setEncoding("utf8"); c.on("data", (d) => { b += d; }); c.on("end", () => resolve(b));\n});\nawait workspace.write("entry-lock/program.ts", ${JSON.stringify(lockEvolved)});\nconst unguardedVal = await workspace.shell("node " + m[1] + " --validate");\nawait workspace.write("entry-lock/program.ts", ${JSON.stringify(lockEvolvedGuarded)});\nconst guardedVal = await workspace.shell("node " + m[1] + " --validate");\nwriteFileSync(${JSON.stringify(preflightLog)}, JSON.stringify({ sockMode, unauth, unguardedVal, guardedVal }));\nawait ctx.done({ summary: "tested validate and holdout model switch" });\n`,
+    });
+    const reqsBeforeLock = it.requests.length;
+    const { result: lockRes } = await quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        timeout: 120_000,
+        args: {
+          project: "entry-lock",
+          check: "judge",
+          architect: "arch-lock",
+          inputs: [{ work: "small" }],
+          heldBack: [{ work: "large" }],
+          runModel: "fake/plain",
+          lockEntryModel: true,
+          maxMicroTrials: 0,
+          trialSample: 0,
+          trials: 0,
+        },
+      }),
+    );
+    const pf = JSON.parse(readFileSync(preflightLog, "utf-8"));
+    assert.equal(pf.sockMode, 0o600, `micro-trial socket must have 0600 permissions, got 0o${pf.sockMode.toString(8)}`);
+    assert.match(pf.unauth, /unauthorized socket client/);
+    assert.equal(pf.unguardedVal.exitCode, 1, "$0 --validate must reject candidate that tries to call a model on empty args");
+    assert.equal(pf.guardedVal.exitCode, 0);
+    const lockReqs = it.requests.slice(reqsBeforeLock).map((r) => [r.model, r.messages?.at(-1)?.content]);
+    assert.equal(lockReqs.some(([, c]) => c === "preflight-attempt"), false, "$0 --validate must never emit live model requests");
+    assert.equal(lockRes.status, "done");
+    assert.equal(lockRes.result.kept, false, "switching model on heldBack must be blocked by lockEntryModel=true");
+    assert.match(lockRes.result.why, /lockEntryModel/i);
+
+    // 5. Missing `from` template (`B5`): early `ctx.fail` must clean up `/tmp/trama-sys-evolve-*`!
+    const { result: missingRes } = await quietly(() =>
+      runProgram({
+        projectDir: at("improve-system"),
+        timeout: 20_000,
+        args: { project: "entry-lock", check: "judge", architect: "arch-lock", inputs: [{ id: 1 }], from: join(isolatedTmp, "does-not-exist") },
+      }),
+    );
+    assert.equal(missingRes.status, "failed");
+    const leakedSysDirs = readdirSync(isolatedTmp).filter((x) => x.startsWith("trama-sys-"));
+    assert.deepEqual(leakedSysDirs, [], "ctx.fail must not leave /tmp/trama-sys-evolve-* directories behind");
+
+    // 6. `branch-harness` (`C2`): all-failing branches must fail cleanly without overwriting caller's workspace!
+    cpSync(join(REPO_ROOT, "examples", "branch-harness"), at("branch-harness"), { recursive: true });
+    createProjectFixture(at("failing-worker"), {
+      programSource: `${rt}import { workspace } from "@trama-dev/runtime";\nawait workspace.write("a.txt", "corrupted-by-failed-branch");\nawait ctx.fail("invalid change");\n`,
+    });
+    const bhWs = makeTempDir("trama-bh-fail-ws-");
+    t.after(() => cleanupTempDir(bhWs));
+    writeFileSync(join(bhWs, "a.txt"), "clean-base");
+    const { result: bhFailRes } = await quietly(() =>
+      runProgram({
+        projectDir: at("branch-harness"),
+        workspaceDir: bhWs,
+        budget: { calls: 2 },
+        timeout: 30_000,
+        args: { worker: "failing-worker", task: "offline", branches: 1, testCommand: "false", arbiter: false },
+      }),
+    );
+    assert.equal(bhFailRes.status, "failed", "branch-harness must fail when every branch and testCommand fail");
+    assert.equal(readFileSync(join(bhWs, "a.txt"), "utf-8"), "clean-base", "failed branch must not overwrite caller workspace");
+
+    // 7. `coding-harness` (`C6`): `auditWhen: "adaptive"` on a 96 x 256 KiB (24 MiB) synthetic repo must keep single-run journal bounded (< 256 KiB)!
+    const hugeWs = makeTempDir("trama-huge-adaptive-ws-");
+    t.after(() => cleanupTempDir(hugeWs));
+    mkdirSync(join(hugeWs, "src"), { recursive: true });
+    writeJson(join(hugeWs, "package.json"), { type: "module" });
+    const pad256k = ("//" + "a".repeat(125) + "\n").repeat(8 * 256);
+    for (let i = 0; i < 96; i++) {
+      writeFileSync(join(hugeWs, "src", `m${i}.js`), `export const x${i} = ${i};\n${pad256k}`);
+    }
+    cpSync(join(REPO_ROOT, "examples", "coding-harness"), at("huge-engine"), { recursive: true });
+    const { result: hugeRun } = await quietly(() =>
+      runProgram({
+        projectDir: at("huge-engine"),
+        workspaceDir: hugeWs,
+        budget: { calls: 1 },
+        timeout: 60_000,
+        args: { task: "quick inspect", auditWhen: "adaptive", turns: 1 },
+      }),
+    );
+    assert.equal(hugeRun.status, "done", hugeRun.reason);
+    const jDir = join(at("huge-engine"), "logs", "journal");
+    const journalBytes = readdirSync(jDir).reduce((s, f) => s + statSync(join(jDir, f)).size, 0);
+    assert.ok(journalBytes < 262_144, `expected bounded <256 KiB journal on 24 MiB synthetic repo, got ${journalBytes} bytes`);
+  });
 });

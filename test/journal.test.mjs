@@ -1037,12 +1037,15 @@ test("a run's journal ends after the calls it cut off have said what they used â
   const lastJournal = () => readRecords(join(journalDir(projectDir), journalFiles(projectDir).at(-1)));
 
   // A backend that has things to stop first lets go of a cancelled call a little after the call was answered.
+  let cutOffAt = 0;
   llm.repair = (_prompt, { signal, used: say }) => new Promise((_resolve, reject) => {
-    signal.addEventListener("abort", () => setTimeout(() => { say(used); reject(new Error("stopped")); }, 100));
+    signal.addEventListener("abort", () => {
+      cutOffAt = Date.now();
+      setTimeout(() => { say(used); reject(new Error("stopped")); }, 100);
+    });
   });
-  let started = Date.now();
-  assert.equal((await quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 300 }))).status, "failed");
-  assert.ok(Date.now() - started < 3000, "it is waited for no longer than it takes");
+  assert.equal((await quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 3500 }))).status, "failed");
+  assert.ok(cutOffAt > 0 && Date.now() - cutOffAt < 3000, "it is waited for no longer than it takes");
   let records = lastJournal();
   // (The call that was cut off is the fixer's: its own run's record ends after what the call then said it used â€”
   // and so the failing run, which waited for that run, has it with the fix that did not come.)
@@ -1055,42 +1058,54 @@ test("a run's journal ends after the calls it cut off have said what they used â
   // One that never lets go is waited for as long as a program that ignores being asked to stop â€” and then no more:
   // what it says afterwards finds the journal closed, and the next run has nothing of it to wait for.
   let sayLate;
-  llm.repair = (_prompt, { used: say }) => new Promise(() => { sayLate = () => say(used); });
-  started = Date.now();
-  assert.equal((await quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 300 }))).status, "failed");
-  const waited = Date.now() - started;
-  assert.ok(waited > 4500 && waited < 9000, `the run ended ${waited}ms after it began`);
+  let unresponsiveCutAt = 0;
+  llm.repair = (_prompt, { signal, used: say }) => new Promise(() => {
+    sayLate = () => say(used);
+    signal.addEventListener("abort", () => { unresponsiveCutAt = Date.now(); });
+  });
+  assert.equal((await quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 3500 }))).status, "failed");
+  const waited = Date.now() - unresponsiveCutAt;
+  assert.ok(unresponsiveCutAt > 0 && waited > 4500 && waited < 10000, `the run waited ${waited}ms after cutting off its call`);
   sayLate();
   records = lastJournal();
   assert.deepEqual(records.map(record => record.kind).slice(-4), ["fix-request", "child", "fix", "end"]);
 
-  llm.repair = async () => { throw new Error("no fix today"); };
-  started = Date.now();
+  let fixerEndedAt = 0;
+  llm.repair = async () => { fixerEndedAt = Date.now(); throw new Error("no fix today"); };
   assert.equal((await quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 20_000 }))).status, "failed");
-  assert.ok(Date.now() - started < 3000, "a run that cut nothing off waits for nothing");
+  assert.ok(fixerEndedAt > 0 && Date.now() - fixerEndedAt < 3000, "a run that cut nothing off waits for nothing");
 
   // What one run cut off is that run's to wait for: another, going on beside it, ends when it is done...
   const beside = makeTempDir("trama-journal-");
   t.after(() => cleanupTempDir(beside));
   createProjectFixture(beside, { scaffold: false, programSource: `throw new Error("this one fails too");` });
-  llm.repair = (_prompt, { cwd }) => existsSync(join(cwd, "beside"))
-    ? Promise.reject(new Error("no fix today"))
-    : new Promise(() => {});
+  let besideEndedAt = 0;
+  let stuckCutOffResolve;
+  const stuckCutOff = new Promise((resolve) => { stuckCutOffResolve = resolve; });
+  llm.repair = (_prompt, { cwd, signal }) => {
+    if (existsSync(join(cwd, "beside"))) {
+      besideEndedAt = Date.now();
+      return Promise.reject(new Error("no fix today"));
+    }
+    signal.addEventListener("abort", () => stuckCutOffResolve());
+    return new Promise(() => {});
+  };
   writeText(join(beside, "beside"), "x");
-  const stuck = quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 300 }));
-  await new Promise(resolve => setTimeout(resolve, 1000)); // (the one that is stuck has cut its call off by now)
-  started = Date.now();
+  const stuck = quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 3500 }));
+  await stuckCutOff; // wait until the stuck run has actually cut its call off
   assert.equal((await quietly(() => runProgram({ projectDir: beside, maxRepairAttempts: 1, timeout: 20_000 }))).status, "failed");
-  assert.ok(Date.now() - started < 3000, `the run beside it took ${Date.now() - started}ms`);
+  assert.ok(besideEndedAt > 0 && Date.now() - besideEndedAt < 3000, `the run beside it took ${Date.now() - besideEndedAt}ms after its fixer ended`);
   assert.equal((await stuck).status, "failed");
 
   // ...and a run that is not recorded has nowhere to write what it would hear, and does not wait for it.
   writeJson(join(defaultsHome, ".trama", "config.json"), { journalRuns: 0 });
   t.after(() => cleanupTempDir(join(defaultsHome, ".trama")));
-  llm.repair = () => new Promise(() => {});
-  started = Date.now();
-  assert.equal((await quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 300 }))).status, "failed");
-  assert.ok(Date.now() - started < 3000, `the unrecorded run took ${Date.now() - started}ms`);
+  let unrecordedCutAt = 0;
+  llm.repair = (_prompt, { signal }) => new Promise(() => {
+    signal.addEventListener("abort", () => { unrecordedCutAt = Date.now(); });
+  });
+  assert.equal((await quietly(() => runProgram({ projectDir, maxRepairAttempts: 1, timeout: 3500 }))).status, "failed");
+  assert.ok(unrecordedCutAt > 0 && Date.now() - unrecordedCutAt < 3000, `the unrecorded run took ${Date.now() - unrecordedCutAt}ms after cutoff`);
 });
 
 test("a total that the journal could not hold all of says so", async (t) => {

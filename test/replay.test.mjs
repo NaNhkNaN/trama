@@ -1046,3 +1046,59 @@ await ctx.done({ wrote: true, s2 });
   const echoReplay = await replay(pEcho);
   assert.equal(echoReplay.same, true, `expected post-repair replay same===true when Stage-1 answer echoed projectDir, got ${JSON.stringify(echoReplay)}`);
 });
+
+test("replayProgram preserves ctx.making parity and pure dry-run replay never leaks trailing IPC calls to live handlers after leaving the record", async (t) => {
+  const { runProgram: runPublicProgram } = await import("../packages/runtime/dist/index.js");
+  // 1. `ctx.making: true` and `ctx.making: false` are both preserved faithfully across `replayProgram`!
+  const pMakeTrue = project(t, `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ making: ctx.making });\n`);
+  const rTrue = await runPublicProgram({ projectDir: pMakeTrue, making: true, maxRepairAttempts: 0 });
+  assert.deepEqual(rTrue, { status: "done", result: { making: true } });
+  const repTrue = await replayProgram({ projectDir: pMakeTrue });
+  assert.equal(repTrue.same, true, JSON.stringify(repTrue));
+  assert.deepEqual(repTrue.result, { status: "done", result: { making: true } });
+
+  const pMakeFalse = project(t, `import { ctx } from "@trama-dev/runtime";\nawait ctx.done({ making: ctx.making });\n`);
+  const rFalse = await runPublicProgram({ projectDir: pMakeFalse, making: false, maxRepairAttempts: 0 });
+  assert.deepEqual(rFalse, { status: "done", result: { making: false } });
+  const repFalse = await replayProgram({ projectDir: pMakeFalse });
+  assert.equal(repFalse.same, true, JSON.stringify(repFalse));
+  assert.deepEqual(repFalse.result, { status: "done", result: { making: false } });
+
+  // 2. Once a pure dry-run replay leaves its record (`state.left`), a second concurrent request while `programOver()` is still false must NOT fall through to live handlers!
+  const { EventEmitter } = await import("node:events");
+  const { createIPCServer } = await import("../packages/runtime/dist/ipc-server.js");
+  const { createReplay } = await import("../packages/runtime/dist/replay.js");
+  const dryReplay = createReplay({ run: "sample", attempt: 0, calls: [], state: {} });
+  let liveHits = 0;
+  let leftStops = 0;
+  dryReplay.whenLeft(() => { leftStops += 1; });
+  const server = createIPCServer({
+    token: "test-tok",
+    journal: { call: () => ({ seq: 1, end() {} }) },
+    programOver: () => false,
+    replaying: dryReplay,
+    usage() { liveHits += 1; return {}; },
+  });
+  const sendSyntheticUsage = () => {
+    const req = Object.assign(new EventEmitter(), {
+      method: "POST",
+      url: "/ctx/usage",
+      headers: { authorization: "Bearer test-tok" },
+    });
+    const res = Object.assign(new EventEmitter(), {
+      writeHead(code) { this.status = code; },
+      end() { this.writableEnded = true; },
+    });
+    server.emit("request", req, res);
+    req.emit("data", Buffer.from("{}"));
+    req.emit("end");
+    return res;
+  };
+  const first = sendSyntheticUsage();
+  const second = sendSyntheticUsage();
+  await new Promise(setImmediate);
+  assert.equal(leftStops, 1);
+  assert.equal(liveHits, 0, "trailing IPC request after dry-run LeftTheRecord must never reach live handler");
+  assert.equal(first.status, undefined);
+  assert.equal(second.status, undefined);
+});

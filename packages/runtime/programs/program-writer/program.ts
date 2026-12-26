@@ -57,6 +57,103 @@ const clip = (text: string, maxChars: number): string =>
 
 const qShell = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 
+const SENSITIVE_PATH_RE =
+  /(?:^|\/)(?:\.env(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts|.*\.(?:pem|key|p12|pfx|crt|cer|der|kdbx|keystore|jks|netrc|npmrc|pypirc)|[^/]*(?:secret|secrets|credential|credentials|auth|oauth|token|tokens|apikey|api[-_]?key|private[-_]?key|password|passwd|cookie|cookies|session|lock)[^/]*\.(?:json|ya?ml|toml|csv|txt|md|ini|cfg|conf|env|properties))$/i;
+
+function compileGitignoreMatcher(entries: Array<{ dir: string; content: string }>): (relPath: string) => boolean {
+  const rules: Array<{ dir: string; negated: boolean; regex: RegExp }> = [];
+  const globToRegExp = (pattern: string, anchored: boolean, dirOnly: boolean): RegExp => {
+    let re = "";
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i];
+      if (ch === "*") {
+        if (pattern[i + 1] === "*") {
+          if (pattern[i + 2] === "/") {
+            re += "(?:.+/)?";
+            i += 2;
+          } else {
+            re += ".*";
+            i += 1;
+          }
+        } else {
+          re += "[^/]*";
+        }
+      } else if (ch === "?") {
+        re += "[^/]";
+      } else if ("+^$.()|[]{}!\\".includes(ch)) {
+        re += `\\${ch}`;
+      } else {
+        re += ch;
+      }
+    }
+    const prefix = anchored ? "^" : "^(?:.+/)?";
+    const suffix = dirOnly ? "/.*$" : "(?:/.*)?$";
+    return new RegExp(`${prefix}${re}${suffix}`);
+  };
+  for (const { dir, content } of entries) {
+    for (const rawLine of content.split(/\r?\n/)) {
+      let line = rawLine.replace(/(?<!\\)\s+$/, "");
+      if (!line || line.startsWith("#")) continue;
+      if (line.startsWith("\\#") || line.startsWith("\\!")) line = line.slice(1);
+      let negated = false;
+      if (rawLine.startsWith("!")) {
+        negated = true;
+        line = line.slice(1);
+      }
+      const dirOnly = line.endsWith("/");
+      if (dirOnly) line = line.slice(0, -1);
+      const leadingSlash = line.startsWith("/");
+      if (leadingSlash) line = line.slice(1);
+      if (!line) continue;
+      const anchored = leadingSlash || line.includes("/");
+      rules.push({ dir, negated, regex: globToRegExp(line, anchored, dirOnly) });
+    }
+  }
+  return (relPath: string): boolean => {
+    let ignored = false;
+    for (const rule of rules) {
+      let sub = relPath;
+      if (rule.dir !== "") {
+        if (!relPath.startsWith(`${rule.dir}/`)) continue;
+        sub = relPath.slice(rule.dir.length + 1);
+      }
+      if (rule.regex.test(sub)) ignored = !rule.negated;
+    }
+    return ignored;
+  };
+}
+
+async function filterIgnoredAndSensitive(rawFiles: string[]): Promise<string[]> {
+  const std = new Set(["program.ts", "meta.json", "package.json", "state.json", ".gitignore", "README.md"]);
+  if (!rawFiles.some((f) => !std.has(f) && !/(?:^|\/)\./.test(f) && !SENSITIVE_PATH_RE.test(f))) {
+    return rawFiles.filter((f) => !SENSITIVE_PATH_RE.test(f));
+  }
+  const gitignoreFiles = rawFiles.filter((f) => f === ".gitignore" || f.endsWith("/.gitignore"));
+  const entries: Array<{ dir: string; content: string }> = [];
+  for (const gf of gitignoreFiles) {
+    try {
+      const content = await workspace.read(gf);
+      const dir = gf === ".gitignore" ? "" : gf.slice(0, -("/.gitignore".length));
+      entries.push({ dir, content });
+    } catch { /* ignore unreadable .gitignore */ }
+  }
+  const matchLocalIgnore = entries.length > 0 ? compileGitignoreMatcher(entries) : () => false;
+  const gitIgnored = new Set<string>();
+  if (rawFiles.length > 0) {
+    try {
+      const check = await workspace.shell(
+        `if [ -e .git ]; then printf '%s\\n' ${rawFiles.map(qShell).join(" ")} | git check-ignore --stdin 2>/dev/null || true; fi`,
+        { timeout: 5_000 },
+      );
+      for (const line of check.stdout.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed) gitIgnored.add(trimmed);
+      }
+    } catch { /* non-git directory or git absent */ }
+  }
+  return rawFiles.filter((f) => !gitIgnored.has(f) && !matchLocalIgnore(f) && !SENSITIVE_PATH_RE.test(f));
+}
+
 async function buildProjectDigest(signalText: string, charBudget: number): Promise<{ digest: string; hasSiblings: boolean }> {
   try {
     const listed = await workspace.shell(
@@ -64,13 +161,14 @@ async function buildProjectDigest(signalText: string, charBudget: number): Promi
       { timeout: 10_000 },
     );
     if (listed.exitCode !== 0) return { digest: "", hasSiblings: false };
-    const files = listed.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+    const rawFiles = listed.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
+    const files = await filterIgnoredAndSensitive(rawFiles);
     const ignored = new Set(["program.ts", "meta.json", "package.json", "state.json", ".gitignore", "README.md"]);
-    const siblings = files.filter((f) => !ignored.has(f) && !f.startsWith("."));
+    const siblings = files.filter((f) => !ignored.has(f) && !/(?:^|\/)\./.test(f));
     if (siblings.length === 0) return { digest: "", hasSiblings: false };
 
     const srcFiles = siblings.filter((f) => /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(f));
-    const dataFiles = siblings.filter((f) => /\.(?:json|ya?ml|toml|csv|txt|md)$/i.test(f) && !/(?:secret|credential|lock)/i.test(f));
+    const dataFiles = siblings.filter((f) => /\.(?:json|ya?ml|toml|csv|txt|md)$/i.test(f) && !SENSITIVE_PATH_RE.test(f));
     const words = new Set((signalText.toLowerCase().match(/[a-z][a-z0-9_]{2,}/g) ?? []));
 
     const srcTexts = new Map<string, string>();

@@ -20,7 +20,7 @@ import type { HistoryRun, HistoryVersion, ProjectHistory } from "@trama-dev/runt
 
 type Input = Record<string, unknown>;
 /** What a judge said of one run. (A score that was not given is none: 0.) */
-interface Verdict { ok: boolean; score: number; notes?: string; trace?: string; used?: { cost: number; tokens: number; calls: number } }
+interface Verdict { ok: boolean; score: number; notes?: string; trace?: string; crashed?: boolean; used?: { cost: number; tokens: number; calls: number } }
 /** What it said of some runs, together: how many were found good, of how many, and their mean score. */
 interface Tally { ok: number; of: number; score: number }
 
@@ -296,23 +296,20 @@ async function judgeIdentityKey(): Promise<string | undefined> {
 
 async function verdicts(history: ProjectHistory, tried?: number, again = 0): Promise<Verdict[][]> {
   const thisJudges = await theJudgeNow();
-  // Ensure baseline unversioned program is recorded once before quarantining heldBack copies when inputs is empty.
-  if (withTraces && tried === undefined && history.current === undefined && inputs.length === 0) {
-    // Let the first run record the baseline head if no shown inputs exist; otherwise shown inputs record it first.
-  }
   // The versions that are the program as it is now — or the version that is tried: the one it is, and any before it with the same text.
   const of = tried ?? history.current;
   const text = identity(history.versions.find((version) => version.version === of));
   const same = new Set(history.versions.filter((version) => text !== undefined && identity(version) === text).map((version) => version.version));
   const each: Verdict[][] = [], heard: Array<[string, string]> = [], heldHeard: Array<[string, Verdict]> = [];
   let jKey = await judgeIdentityKey();
+  let observedQuarantineIdentity: string | undefined;
   for (const [n, input] of all.entries()) {
     if (again > 0 && !decides(n)) { each.push([]); continue; }
     const isHeldBack = n >= inputs.length;
-    const quarantine = withTraces && isHeldBack && (of !== undefined || inputs.length > 0);
+    const quarantine = withTraces && isHeldBack;
     const liveHistory = quarantine && text === undefined ? await readHistory(dir, { runs: 0 }) : history;
     const activeOf = tried ?? liveHistory.current;
-    const activeText = text ?? identity(liveHistory.versions.find((v) => v.version === activeOf));
+    const activeText = text ?? identity(liveHistory.versions.find((v) => v.version === activeOf)) ?? observedQuarantineIdentity;
     const mark = await inputKey(input);
     const cachedHeld = quarantine && again === 0 && jKey !== undefined && activeText !== undefined
       ? (kept.heldBack?.[jKey]?.[activeText]?.[mark] ?? []).slice(-runs)
@@ -339,11 +336,12 @@ async function verdicts(history: ProjectHistory, tried?: number, again = 0): Pro
       const work = `work/v${activeOf ?? 0}-${n}-${found.length}${again > 0 ? `-again${again}` : ""}`;
       const make = async (work: string): Promise<{ ran: Awaited<ReturnType<typeof runProgram>>; trace?: string; used?: { cost: number; tokens: number; calls: number } }> => {
         const workspaceDir = await fresh(input, work);
-        if (quarantine && activeOf !== undefined) {
+        if (quarantine) {
           const qProj = `${work}-qproj`;
-          const versionSrc = join(dir, "history", `${String(activeOf).padStart(4, "0")}.ts`);
+          // Keep `history/` (versions & version contracts) inside the throwaway project copy while omitting `logs/` and `history/runs.jsonl`
+          // so `version: tried` preserves candidate contract semantics and even unversioned holdout-only baselines never touch `dir/logs/journal`.
           const prep = await tools.shell(
-            `rm -rf ${quoted(qProj)} && mkdir -p ${quoted(qProj)} && cp -R ${quoted(dir)}/. ${quoted(qProj)} && rm -rf ${quoted(join(qProj, "history"))} ${quoted(join(qProj, "logs"))} && if [ -f ${quoted(versionSrc)} ]; then cp ${quoted(versionSrc)} ${quoted(join(qProj, "program.ts"))}; fi`,
+            `rm -rf ${quoted(qProj)} && mkdir -p ${quoted(qProj)} && cp -R ${quoted(dir)}/. ${quoted(qProj)} && rm -rf ${quoted(join(qProj, "logs"))} ${quoted(join(qProj, "history", "runs.jsonl"))}`,
             { timeout: 600_000 },
           );
           if (prep.exitCode !== 0) {
@@ -354,9 +352,15 @@ async function verdicts(history: ProjectHistory, tried?: number, again = 0): Pro
           const qDir = join(process.cwd(), qProj);
           const went = await runProgram({
             projectDir: qDir, args: input, checkWith: judge, maxRepairAttempts: 0, making: false,
+            ...(tried !== undefined && { version: tried }),
             ...(workspaceDir !== undefined && { workspaceDir, workspaceMark: tasks.get(input)?.mark }),
           }).then((ran) => ({ ran }), (err: unknown) => ({ err }));
-          const qUsed = (await readHistory(qDir, { runs: 1 }).catch(() => ({ runs: [] }))).runs.at(-1)?.used;
+          const qHist = await readHistory(qDir, { runs: 1 }).catch(() => ({ runs: [], versions: [], current: undefined }));
+          const qUsed = qHist.runs.at(-1)?.used;
+          const qVer = tried ?? qHist.current;
+          if (observedQuarantineIdentity === undefined && qVer !== undefined) {
+            observedQuarantineIdentity = identity(qHist.versions.find((v) => v.version === qVer));
+          }
           if (workspaceDir !== undefined) await tools.shell(`rm -rf ${quoted(work)}`, { timeout: 600_000 }).catch(() => {});
           await tools.shell(`rm -rf ${quoted(qProj)}`, { timeout: 600_000 }).catch(() => {});
           if ("err" in went) return ctx.fail(`A run of ${project} could not be begun, started with ${JSON.stringify(input)}: ${(went.err as Error).message}`);
@@ -390,7 +394,7 @@ async function verdicts(history: ProjectHistory, tried?: number, again = 0): Pro
         if (tried !== undefined) throw Object.assign(new RunFailed(said), { shown: n < inputs.length, on: input });
         const v: Verdict = { ok: false, score: 0, notes: said, ...(trace !== undefined && { trace }), ...(used && { used }) };
         found.push(v);
-        if (quarantine) heldHeard.push([mark, { ok: false, score: 0, ...(used && { used }) }]);
+        if (quarantine) heldHeard.push([mark, { ok: false, score: 0, crashed: true, ...(used && { used }) }]);
       } else if (ran.check?.ok === undefined) throw new NoVerdict(ran.check?.error ?? "the run was not checked.");
       else {
         const v: Verdict = { ok: ran.check.ok, score: ran.check.score ?? 0, ...(!quarantine && { notes: ran.check.notes }), ...(trace !== undefined && { trace }), ...(used && { used }) };
@@ -410,7 +414,7 @@ async function verdicts(history: ProjectHistory, tried?: number, again = 0): Pro
   if (heldHeard.length > 0) {
     jKey ??= await judgeIdentityKey();
     const latestHist = await readHistory(dir, { runs: 0 });
-    const under = text ?? identity(latestHist.versions.find((v) => v.version === (tried ?? latestHist.current)));
+    const under = text ?? identity(latestHist.versions.find((v) => v.version === (tried ?? latestHist.current))) ?? observedQuarantineIdentity;
     if (jKey !== undefined && under !== undefined) {
       const bucket = (((kept.heldBack ??= {})[jKey] ??= {})[under] ??= {});
       for (const [mark, v] of heldHeard) bucket[mark] = [...(bucket[mark] ?? []), v].slice(-(runs * (1 + confirm)));
@@ -514,17 +518,40 @@ async function usesOf(tried: number): Promise<{ times?: number; of?: number }> {
   const marks: string[] = [];
   for (const input of all) marks.push(await inputKey(input));
   const counted = history.runs.filter((run) => run.version !== undefined && run.ended === undefined && run.status === "done" && marks.includes(runKey(run) ?? ""));
-  const of = atMostOf ?? (counted.length > 0 ? Math.min(...counted.map((run) => run.version!)) : undefined);
+  const jKey = withTraces ? await judgeIdentityKey() : undefined;
+  const qHeld = jKey !== undefined ? kept.heldBack?.[jKey] : undefined;
+  const quarantinedUsedFor = (versionText: string | undefined, mark: string) =>
+    versionText !== undefined && qHeld?.[versionText]?.[mark]
+      ? qHeld[versionText][mark].filter((v) => !v.crashed && v.used !== undefined).map((v) => v.used!)
+      : [];
+  const candidateBaseVersions = [
+    ...counted.map((run) => run.version!),
+    ...(qHeld !== undefined
+      ? history.versions
+          .filter((v) => {
+            const id = identity(v);
+            return id !== undefined && marks.some((m) => quarantinedUsedFor(id, m).length > 0);
+          })
+          .map((v) => v.version)
+      : []),
+  ];
+  const of = atMostOf ?? (candidateBaseVersions.length > 0 ? Math.min(...candidateBaseVersions) : undefined);
   if (of === undefined) return {};
+  const textOf = (version: number) => identity(history.versions.find((one) => one.version === version));
   const versionsOf = (version: number) => {
-    const text = identity(history.versions.find((one) => one.version === version));
+    const text = textOf(version);
     return new Set(history.versions.filter((one) => text !== undefined && identity(one) === text).map((one) => one.version));
   };
   const is = versionsOf(tried), was = versionsOf(of);
+  const isText = textOf(tried), wasText = textOf(of);
   const times: number[] = [];
   for (const mark of new Set(marks)) {
-    const usedBy = (versions: Set<number>) => counted.filter((run) => versions.has(run.version!) && runKey(run) === mark).map((run) => run.used);
-    const its = usedBy(is), theirs = usedBy(was);
+    const usedBy = (versions: Set<number>, versionText: string | undefined) => {
+      const fromHist = counted.filter((run) => versions.has(run.version!) && runKey(run) === mark).map((run) => run.used);
+      if (fromHist.length > 0) return fromHist;
+      return quarantinedUsedFor(versionText, mark);
+    };
+    const its = usedBy(is, isText), theirs = usedBy(was, wasText);
     if (its.length === 0 || theirs.length === 0) continue;
     const what = [...its, ...theirs].every((used) => used.cost > 0) ? "cost" : "tokens";
     const mean = (of: typeof its) => of.reduce((sum, used) => sum + used[what], 0) / of.length;
@@ -562,8 +589,10 @@ async function round(): Promise<Record<string, unknown>> {
     return { kept: false, why: `Nothing was changed: a check could not be made — ${told(err.message)}` };
   }
   const was = deciding(before), wasAll = tally(before), wasGood = partGood(before);
-  const from = baselineAt(initial, await readHistory(dir, { runs: 0 }))?.version;
-  if (from === undefined) {
+  const postBaseHist = await readHistory(dir, { runs: 0 });
+  const unversionedHoldoutOnly = withTraces && inputs.length === 0 && initial.current === undefined && postBaseHist.current === undefined;
+  let from = baselineAt(initial, postBaseHist)?.version;
+  if (from === undefined && !unversionedHoldoutOnly) {
     return { kept: false, before: was, each: eachOf(before), why: "The project changed or could not be identified while the baseline was being checked. No update was requested." };
   }
 
@@ -577,18 +606,18 @@ async function round(): Promise<Record<string, unknown>> {
   // mend. (No more than a writer hears of them anyway: what a version that was tried came to on what decides is told.)
   const held = before.slice(inputs.length).flat(), heldWanting = held.filter((verdict) => !verdict.ok).length;
   if (wanting.length === 0 && heldWanting === 0 && !ask) {
-    return { kept: false, from, before: was, each: eachOf(before), why: "Nothing was asked for: no run that may be shown was found wanting, and no `ask` says what else is wanted." };
+    return { kept: false, ...(from !== undefined && { from }), before: was, each: eachOf(before), why: "Nothing was asked for: no run that may be shown was found wanting, and no `ask` says what else is wanted." };
   }
   const checked = "Runs of the program as it is were checked, and these";
   const { tried, notJudged } = await writtenBefore(was);
   // (Where a price is said: which version it is of, and how far the program as it is has come of it already.)
-  const stands = atMost !== undefined ? await usesOf(from) : {};
+  const stands = atMost !== undefined && from !== undefined ? await usesOf(from) : {};
   let to: number;
   try {
     // (Written, and kept beside the program: the program is not replaced by what has not been judged.)
     ({ version: to } = await updateProject(project, [
       ask,
-      atMost !== undefined && `A run of the new version may use ${atMost} times what a run of version ${stands.of ?? from} uses of its model, at the most${stands.times !== undefined && stands.times !== 1 ? ` — and a run of the program as it is uses ${stands.times} times that` : ""}: a version that is the better and uses more than that is not kept.`,
+      atMost !== undefined && `A run of the new version may use ${atMost} times what a run of version ${stands.of ?? from ?? 1} uses of its model, at the most${stands.times !== undefined && stands.times !== 1 ? ` — and a run of the program as it is uses ${stands.times} times that` : ""}: a version that is the better and uses more than that is not kept.`,
       wanting.length > 0 && `${checked} were found wanting:\n${wanting.join("\n")}`,
       good.length > 0 && `${wanting.length > 0 ? "And these" : checked} were found good — what the judge said of each:\n${good.join("\n")}`,
       heldWanting > 0 && `Runs of the program as it is on inputs that are held back, and not shown here, decide: ${heldWanting} of ${held.length} ${heldWanting === 1 ? "was" : "were"} found wanting.`,
@@ -596,7 +625,7 @@ async function round(): Promise<Record<string, unknown>> {
       notJudged.length > 0 && `Written before, from the program as it is, and not judged: a run of each failed, and failed when it was made again. Whether that was the version's doing is not known — where it was, do not write that again:\n${notJudged.join("\n")}`,
     ].filter(Boolean).join("\n\n"), { install: false, ...(write !== undefined && { updateWith: write }) }));
   } catch (err) {
-    return { kept: false, from, before: was, each: eachOf(before), why: `No update came of the asking: ${told((err as Error).message)}` };
+    return { kept: false, ...(from !== undefined && { from }), before: was, each: eachOf(before), why: `No update came of the asking: ${told((err as Error).message)}` };
   }
 
   // After: how the new one does — run by its number, from beside the program. Decide — and where it passes and is to
@@ -608,8 +637,9 @@ async function round(): Promise<Record<string, unknown>> {
   const passes = () => isBetter() && (atMost === undefined || price.times === undefined || price.times <= atMost);
   try {
     const written = await readHistory(dir, { runs: 500 });
-    if (written.current !== from || written.versions.find(v => v.version === to)?.parent !== from) {
-      return { kept: false, from, to, before: was, each: eachOf(before), why: "The project changed before the candidate could be checked. Nothing was promoted." };
+    from ??= baselineAt(initial, written)?.version;
+    if (from === undefined || written.current !== from || written.versions.find(v => v.version === to)?.parent !== from) {
+      return { kept: false, ...(from !== undefined && { from }), to, before: was, each: eachOf(before), why: "The project changed before the candidate could be checked. Nothing was promoted." };
     }
     after = await verdicts(written, to);
     if (atMost !== undefined) price = await usesOf(to);
