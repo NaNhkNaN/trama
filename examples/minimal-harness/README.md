@@ -12,6 +12,6 @@ Unlike [`coding-harness`](../coding-harness) (which bundles batch file tools, st
 ## Usage
 
 ```sh
-cp -r examples/minimal-harness ~/.trama/projects/minimal-harness
+trama examples minimal-harness
 trama run minimal-harness --workspace /path/to/work --arg task="Implement and verify the specification"
 ```

@@ -1286,7 +1286,7 @@ if (given.project === undefined && given.check === undefined) {
         ? Math.max(4, retryCallsCap - auditReserveCalls)
         : Math.min(architectTurns, 12);
 
-      // --- Stage I Meta-Level Trajectory Exploration (`1..architectBranches` via Stage 3 `forkFrom`) ---
+      // --- Meta-Level Trajectory Exploration (`1..architectBranches` via `forkFrom`) ---
       interface BranchOutcome {
         label: string;
         ns: string;

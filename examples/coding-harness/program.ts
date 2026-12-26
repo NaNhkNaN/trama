@@ -1239,7 +1239,7 @@ let architectureContext = "", visibleContext = "";
 const fullSrcPreloaded = compactSrcContents.size > 0 && compactSrcContents.size === srcFiles.length && totalCompactSrcChars <= PRELOAD_SRC_CHAR_CAP;
 
 /**
- * $0 deterministic static risk-hint scanner over src/ (harvested from Trial 31 zero-hint evolution):
+ * $0 deterministic static risk-hint scanner over src/:
  * flags structural code patterns that frequently harbor silent, documented-but-untested defects
  * (falsy `||` coercion on numeric/string values, comparators without full tie-breaks, shallow copies
  * in snapshot/restore/clone paths, nested scans on hot paths, swallowed errors, and epoch/version fences).
@@ -1341,7 +1341,7 @@ function riskHints(
 }
 
 /**
- * $0 deterministic guarantee ledger (harvested from Trial 32 zero-hint evolution):
+ * $0 deterministic guarantee ledger:
  * maps each mandatory/invariant clause of ARCHITECTURE.md / README.md to its likely owning `src/` modules
  * via IDF-weighted camelCase/snake_case sub-word overlap across both `parsedMods` and `compactSrcContents`.
  */

@@ -1,5 +1,5 @@
 {
-  "description": "Prefix-replayed trajectory forking harness: runs a deep primary trunk trajectory, replays its prefix + workspace edits at $0.00 via Runtime Stage 3 (`forkFrom`) for post-patch adversarial verification or early parallel exploration, and settles via $0 disjoint patch union or clean-context pairwise diff arbitration.",
+  "description": "Prefix-replayed trajectory forking harness: runs a deep primary trunk trajectory, replays its prefix + workspace edits at $0.00 via `forkFrom` for post-patch adversarial verification or early parallel exploration, and settles via $0 disjoint patch union or clean-context pairwise diff arbitration.",
   "parameters": {
     "task?": "string: task instructions for the codebase in workspace",
     "worker?": "string: worker harness project name (default: coding-harness)",

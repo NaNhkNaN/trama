@@ -1,0 +1,5 @@
+{
+  "name": "minimal-harness",
+  "private": true,
+  "type": "module"
+}

@@ -1,6 +1,6 @@
 // Prefix-replayed trajectory forking harness (`examples/branch-harness`).
 //
-// Supports two trajectory-forking geometries over Runtime Stage 3 (`forkFrom`):
+// Supports two trajectory-forking geometries over `RunOptions.forkFrom`:
 //   1. "post-patch" (default): allocates deep sequential budget to the trunk
 //      (`branch-1`) so incremental models complete multi-fault repairs first,
 //      then replays the trunk's entire prefix + workspace writes at $0.00
