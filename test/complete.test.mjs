@@ -468,3 +468,81 @@ await ctx.done({ r2: r2.content.find((p) => p.type === "text")?.text ?? "" });
   assert.equal(rep.same, true);
   assert.deepEqual(rep.result, { status: "done", result: { r2: "stripped-thinking" } });
 });
+
+test("minimal-harness runs read/write/shell/finish over workspace, supports zero-call validation, replays prefixes via forkFrom with branchNote, and replays deterministically", async (t) => {
+  const { cpSync } = await import("node:fs");
+  const { replayProgram } = await import("../packages/runtime/dist/runner.js");
+  const projectDir = makeTempDir("trama-minimal-harness-proj-");
+  const workspaceDir = makeTempDir("trama-minimal-harness-work-");
+  const forkWorkDir = makeTempDir("trama-minimal-harness-fork-");
+  t.after(() => {
+    cleanupTempDir(projectDir);
+    cleanupTempDir(workspaceDir);
+    cleanupTempDir(forkWorkDir);
+  });
+  cpSync(join(REPO_ROOT, "examples", "minimal-harness"), projectDir, { recursive: true });
+  writeFileSync(join(workspaceDir, "spec.txt"), "TARGET=42\n");
+  cpSync(workspaceDir, forkWorkDir, { recursive: true });
+
+  // Zero-call standalone validation and dryRun both settle cleanly with 0 LLM calls.
+  let modelCalls = 0;
+  standIn(t, async (request, call) => {
+    modelCalls += 1;
+    call.used(took(100));
+    const msgs = request.context.messages;
+    if (msgs.length === 1) {
+      return reply([{ type: "toolCall", id: "t1", name: "read", arguments: { path: "spec.txt" } }], "toolUse");
+    }
+    const branchMsg = msgs.find((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("USE_ALT_84"));
+    if (msgs.filter((m) => m.role === "assistant").length === 1) {
+      const val = branchMsg ? "84" : "42";
+      return reply([
+        { type: "toolCall", id: "t2", name: "write", arguments: { path: "out.mjs", content: `export const ans = ${val};\n` } },
+        { type: "toolCall", id: "t3", name: "shell", arguments: { command: "node -e 'import(\"./out.mjs\").then(m => console.log(m.ans))'" } },
+      ], "toolUse");
+    }
+    const lastTool = [...msgs].reverse().find((m) => m.role === "toolResult");
+    const txt = Array.isArray(lastTool?.content) ? lastTool.content.map((p) => p.text).join("") : String(lastTool?.content ?? "");
+    return reply([{ type: "toolCall", id: "t4", name: "finish", arguments: { summary: `verified:${txt.trim()}` } }], "toolUse");
+  });
+
+  const zeroVal = await runProgram({ projectDir, budget: { calls: 0 }, maxRepairAttempts: 0, timeout: 20_000 });
+  assert.deepEqual(zeroVal, { status: "done", result: { summary: "no-task", turns: 0 } });
+  const dryVal = await runProgram({ projectDir, workspaceDir, args: { task: "Build out.mjs", dryRun: true }, budget: { calls: 0 }, maxRepairAttempts: 0, timeout: 20_000 });
+  assert.deepEqual(dryVal, { status: "done", result: { summary: "dry-run", turns: 0 } });
+  assert.equal(modelCalls, 0);
+
+  // Full 3-turn workspace run.
+  const trunk = await runProgram({
+    projectDir,
+    workspaceDir,
+    args: { task: "Implement out.mjs from spec.txt" },
+    budget: { calls: 4 },
+    maxRepairAttempts: 0,
+    timeout: 20_000,
+  });
+  assert.equal(trunk.status, "done");
+  assert.equal(trunk.result.turns, 3);
+  assert.match(trunk.result.summary, /verified:exit 0\s+42/);
+  assert.equal(modelCalls, 3);
+  const trunkRunId = readdirSync(join(projectDir, "logs", "journal")).sort().at(-1).replace(/\.jsonl$/, "");
+
+  // Fork after Turn 1 (replaying Turn 1 read at $0 / 0 live calls) and inject branchNote at Turn 2.
+  const forked = await runProgram({
+    projectDir,
+    workspaceDir: forkWorkDir,
+    forkFrom: { run: trunkRunId, modelCalls: 1 },
+    args: { task: "Implement out.mjs from spec.txt", branchNote: "USE_ALT_84", branchAtTurn: 2 },
+    budget: { calls: 2 },
+    maxRepairAttempts: 0,
+    timeout: 20_000,
+  });
+  assert.equal(forked.status, "done");
+  assert.equal(forked.result.turns, 3);
+  assert.match(forked.result.summary, /verified:exit 0\s+84/);
+  assert.equal(modelCalls, 5); // Only 2 live calls charged for the 3-turn forked run!
+
+  const rep = await replayProgram({ projectDir });
+  assert.equal(rep.same, true);
+  assert.equal(rep.result.status, "done");
+});

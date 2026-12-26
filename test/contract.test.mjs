@@ -287,12 +287,13 @@ test("a version's line has a mark of what the project took and gave when the ver
 
 test("the examples say what they are for, take and give — those a runner starts in a role among them: each is read as it is written", async () => {
   const said = {};
-  for (const name of ["coding-harness", "code-auditor", "improve-by-check", "improve-system", "check-by-command", "check-by-cases", "repair-harness"]) {
+  for (const name of ["coding-harness", "minimal-harness", "branch-harness", "code-auditor", "improve-by-check", "improve-system", "check-by-command", "check-by-cases", "repair-harness"]) {
     said[name] = await describeProject(join(REPO_ROOT, "examples", name));
     assert.ok(typeof said[name].description === "string" && said[name].description.length > 40, name);
     assert.equal(said[name].schema.returns.type, "object", name);
   }
   assert.deepEqual(Object.keys(said["coding-harness"].parameters), ["task?", "turns?", "forgetAt?", "model?", "programs?", "auditWith?", "auditModel?", "auditBudget?", "auditWhen?", "branchNote?", "branchAtTurn?", "reviewPatchedTree?", "partitionIndex?", "partitionCount?", "falsifyFirst?", "verifyCommand?", "dryRun?"]);
+  assert.deepEqual(Object.keys(said["minimal-harness"].parameters), ["task?", "turns?", "model?", "branchNote?", "branchAtTurn?", "dryRun?"]);
   assert.deepEqual(Object.keys(said["code-auditor"].parameters), ["focus?", "model?", "maxChars?", "dryRun?"]);
   assert.deepEqual([said["improve-by-check"].schema.parameters.required, Object.keys(said["improve-by-check"].parameters).length], [["project", "check"], 14]);
   // What a runner itself starts — a checker, a fixer — says what one is handed: what the runner hands beside that, one day, is left out and not refused.

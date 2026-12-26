@@ -1,0 +1,21 @@
+{
+  "description": "A minimal, zero-heuristic programmable workspace harness over agent.complete: gives a model read, write, shell, and finish tools with budget awareness and forkFrom branch-note support.",
+  "types": [],
+  "parameters": {
+    "task?": "string: task instruction to carry out in the workspace",
+    "turns?": "number: maximum model turns before stopping (default 20)",
+    "model?": "string: optional provider/model override",
+    "branchNote?": "string: optional directive injected at branchAtTurn after a prefix-replayed trajectory fork",
+    "branchAtTurn?": "number: 1-based turn index at which branchNote is appended (default 2)",
+    "dryRun?": "boolean: validate contract and exit without calling a model"
+  },
+  "returns": {
+    "summary": "string",
+    "turns": "number"
+  },
+  "input": {
+    "prompt": "",
+    "args": {}
+  },
+  "createdAt": "2026-12-26T00:00:00.000Z"
+}
