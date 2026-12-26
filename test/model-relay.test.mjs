@@ -1695,10 +1695,12 @@ const withAllKinds = (it) => it.put(it.agentDir, "models.json", JSON.stringify({
 } }));
 /** A model's server that answers each kind as its kind is answered — after `late(kind)` ms, or never where that is undefined. */
 const ofAllKinds = (late = () => 0) => (request, stream, _nth, path) => {
-  const kind = path.endsWith("/systemone") ? "classifier" : request.stream === false ? "image" : "chat";
+  const kind = path.endsWith("/systemone") ? "classifier" : path.endsWith("/images") || request.stream === false ? "image" : "chat";
   const answer = () => {
     if (kind === "classifier") return stream.whole({ answers: { how: { type: "choice", choice: "standard", probabilities: { standard: 0.9, complex: 0.1 }, confidence: 0.9 } }, usage: { input_tokens: 300, output_tokens: 5 } });
-    if (kind === "image") return stream.whole({ id: "made", usage: { prompt_tokens: 40, completion_tokens: 2000 }, choices: [{ message: { content: "", images: [{ image_url: { url: "data:image/png;base64,AAAA" } }] } }] });
+    if (kind === "image") return stream.whole(path.endsWith("/images")
+      ? { id: "made", usage: { prompt_tokens: 40, completion_tokens: 2000 }, data: [{ b64_json: "AAAA", media_type: "image/png" }] }
+      : { id: "made", usage: { prompt_tokens: 40, completion_tokens: 2000 }, choices: [{ message: { content: "", images: [{ image_url: { url: "data:image/png;base64,AAAA" } }] } }] });
     stream.says({ role: "assistant", content: "hello from the fake" });
     stream.says({}, "stop");
     stream.done();
@@ -1719,7 +1721,7 @@ const ASKS_ALL_KINDS_AT = (event, options = "{}") => `pi.on("${event}", async (_
 const IMAGE = 2040, JUDGED = 305;
 
 test("a model that makes images and one that classifies are asked by the call's runner as any model is: counted as their replies come, said before they are asked, and asked where the extension is where it has a hand in it", async (t) => {
-  const kinds = (it, from) => it.paths.slice(from).map((path, at) => [path.endsWith("/systemone") ? "classifier" : it.requests[from + at].stream === false ? "image" : "chat", keyOf(it.headers[from + at])]);
+  const kinds = (it, from) => it.paths.slice(from).map((path, at) => [path.endsWith("/systemone") ? "classifier" : path.endsWith("/images") || it.requests[from + at].stream === false ? "image" : "chat", keyOf(it.headers[from + at])]);
   const RUNNER = "Bearer the second", HOST = "Bearer the first";
   // (Who asks the agent's model, and who the other two: a session where an extension has a hand in every request asks
   // all its models itself; a request that goes with a hook of its asker's is that one request.)

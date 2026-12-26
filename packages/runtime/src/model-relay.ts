@@ -440,7 +440,12 @@ export function createModelRelay(): ModelRelay & { close(): Promise<void> } {
     },
     async close() {
       for (const stop of asking) stop.abort();
-      await letGoOf(sessions);
+      const closing = models;
+      models = undefined;
+      await Promise.all([
+        letGoOf(sessions),
+        closing?.then((found) => found.dispose()).catch(() => {}),
+      ]);
       sessions.clear();
     },
   };

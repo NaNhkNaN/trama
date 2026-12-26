@@ -366,7 +366,7 @@ export const HOOKS = ["onPayload", "onResponse", "onProviderStreamEvent"];
  * is set up by a function more has its agent's requests asked where the call
  * is served, until it is named here.
  */
-export const LOOPS = ["beforeToolCall", "afterToolCall", "finishTurn", "prepareRequest", "prepareNextTurn", "convertToLlm", "transformContext", "getSteeringMessages", "getFollowUpMessages"];
+export const LOOPS = ["beforeToolCall", "afterToolCall", "missingToolError", "finishTurn", "prepareRequest", "prepareNextTurn", "convertToLlm", "transformContext", "getSteeringMessages", "getFollowUpMessages"];
 
 /**
  * What a provider is asked by, of what it has: whether what comes of it comes
@@ -512,7 +512,12 @@ function watch(models: Models, asking: Asking): void {
       // (Asked no more.)
       if (asking.stopped?.()) return { provider: refusing(model, options), model, options: options ?? {} };
       const headers = { changed: false };
-      const prepared = await prepare(model, seeing(options, headers));
+      // pi 1.11+ combines `options.signal` with `ModelRuntime`'s lifetime via `AbortSignal.any` inside `prepareRequest`;
+      // normalize non-native duck-typed extension signals through `stoppable` for preparation and release once ready.
+      const preparing = stoppable(seeing(options, headers));
+      const prepared = await prepare(model, preparing.options).finally(preparing.release);
+      if (options?.signal === undefined) delete (prepared.options as { signal?: unknown }).signal;
+      else (prepared.options as { signal?: unknown }).signal = options.signal;
       return {
         ...prepared,
         provider: new Proxy(prepared.provider as Provider, {
@@ -1107,7 +1112,10 @@ export class PiAdapter implements AgentBackend {
           if (beginning) await within(beginning, EXTENSION_LEAVE_MS);
           await this.letGoOf(session, asked);
         } else {
-          sessionPromise.then(({ session: late }) => late.dispose()).catch(() => {});
+          sessionPromise.then(
+            ({ session: late }) => { late.dispose(); return modelRuntime.dispose(); },
+            () => modelRuntime.dispose(),
+          ).catch(() => {});
         }
       } finally {
         asking.gone = true;
@@ -1137,6 +1145,7 @@ export class PiAdapter implements AgentBackend {
       asking?.cut.abort();
       if (asking && asked.extensions) await allEnded(asking);
       session.dispose();
+      await asking?.models.dispose().catch(() => {});
     }
   }
 
