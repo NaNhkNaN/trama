@@ -326,10 +326,11 @@ const mine: Tool[] = [
         if (!Array.isArray(paths) || paths.length === 0) throw new Error("paths must be a non-empty list of file paths.");
         const unique = [...new Set(paths)];
         const selected = unique.slice(0, 16);
-        const texts = await Promise.all(selected.map(async (p) => {
-          try { return { text: await codebase.read(p) }; }
-          catch (err) { return { error: (err as Error).message }; }
-        }));
+        const texts: Array<{ text?: string; error?: string }> = [];
+        for (const p of selected) {
+          try { texts.push({ text: await codebase.read(p) }); }
+          catch (err) { texts.push({ error: (err as Error).message }); }
+        }
         let remaining = READ_MANY_TOTAL_CAP;
         const out = texts.map(({ text, error }, idx) => {
           const p = selected[idx];
@@ -710,27 +711,22 @@ if (ADAPTIVE && srcFiles.length > 0 && srcFiles.length <= BARREL_GRAPH_LIMIT) {
   };
 
   if (totalSrcBytes <= INLINE_GRAPH_BYTE_CAP) {
-    for (let i = 0; i < toScan.length; i += 16) {
-      const batch = toScan.slice(i, i + 16);
-      const loaded = await Promise.all(batch.map(async (p) => {
-        try { return { path: p, text: await codebase.read(p) }; }
-        catch { return undefined; }
-      }));
-      for (const item of loaded) {
-        if (!item) continue;
-        const { path, text } = item;
-        const isSrc = path.startsWith("src/");
-        if (isSrc && isCompactCount) {
-          compactSrcContents.set(path, text);
-          totalCompactSrcChars += text.length;
-          for (const raw of text.split("\n")) {
-            const line = raw.trim();
-            if (line.length < 22 || line.startsWith("//") || line.startsWith("*") || line.startsWith("import ")) continue;
-            lineOwners.set(line, lineOwners.has(line) ? null : path);
-          }
+    // Issue IPC reads sequentially over the persistent keep-alive bridge socket so journal call order is 100% deterministic for `trama replay` and strict `forkFrom` prefix replay across multi-core hosts.
+    for (const path of toScan) {
+      let text: string;
+      try { text = await codebase.read(path); }
+      catch { continue; }
+      const isSrc = path.startsWith("src/");
+      if (isSrc && isCompactCount) {
+        compactSrcContents.set(path, text);
+        totalCompactSrcChars += text.length;
+        for (const raw of text.split("\n")) {
+          const line = raw.trim();
+          if (line.length < 22 || line.startsWith("//") || line.startsWith("*") || line.startsWith("import ")) continue;
+          lineOwners.set(line, lineOwners.has(line) ? null : path);
         }
-        parseModDeclarations(path, text, true);
       }
+      parseModDeclarations(path, text, true);
     }
   } else {
     // Large-repo lightweight declaration scan: extract only import/export lines in one shell call (bounded stdout, no full-file journal bloat).

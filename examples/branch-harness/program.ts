@@ -414,10 +414,8 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
       probes: string[],
     ): Promise<{ decisive: number; scoreA: number; scoreB: number; vecA: boolean[]; vecB: boolean[] }> => {
       if (probes.length === 0) return { decisive: 0, scoreA: 0, scoreB: 0, vecA: [], vecB: [] };
-      const [vecA, vecB] = await Promise.all([
-        runProbesOnDir(candA.dir, probes, "A"),
-        runProbesOnDir(candB.dir, probes, "B"),
-      ]);
+      const vecA = await runProbesOnDir(candA.dir, probes, "A");
+      const vecB = await runProbesOnDir(candB.dir, probes, "B");
       let decisive = 0, scoreA = 0, scoreB = 0;
       for (let i = 0; i < probes.length; i++) {
         if (vecA[i] !== vecB[i]) {
@@ -477,17 +475,16 @@ if (DRY_RUN || (!hasWs && given.task === undefined)) {
             if (rd) { archDoc = rd.slice(0, 12_000); break; }
           }
         }
-        const [diffA, deltaAB, importSheet, branchProbeEvidence] = await Promise.all([
-          candidateDiff(candA, targetDir, initialSums, 9_000),
-          candidateDiff(candB, candA.dir, candA.sums, 14_000),
-          useFalsifyProbes ? buildPublicImportCheatSheet(candA, candB) : Promise.resolve(""),
-          useFalsifyProbes && candB.specProbe
-            ? Promise.all([
-                runSingleProbeDetailed(candA.dir, candB.specProbe, "bpA"),
-                runSingleProbeDetailed(candB.dir, candB.specProbe, "bpB"),
-              ]).then(([ra, rb]) => ({ ra, rb, code: candB.specProbe! }))
-            : Promise.resolve(undefined),
-        ]);
+        const diffA = await candidateDiff(candA, targetDir, initialSums, 9_000);
+        const deltaAB = await candidateDiff(candB, candA.dir, candA.sums, 14_000);
+        const importSheet = useFalsifyProbes ? await buildPublicImportCheatSheet(candA, candB) : "";
+        const branchProbeEvidence = useFalsifyProbes && candB.specProbe
+          ? {
+              ra: await runSingleProbeDetailed(candA.dir, candB.specProbe, "bpA"),
+              rb: await runSingleProbeDetailed(candB.dir, candB.specProbe, "bpB"),
+              code: candB.specProbe,
+            }
+          : undefined;
         const branchProbeBlock = branchProbeEvidence
           ? `[Branch-synthesized reproducer probe differential ($0 executed — verify against ARCHITECTURE.md that this probe tests only genuine documented guarantees and not invented assumptions)]\n` +
             `- Candidate A (${candA.name}): ${branchProbeEvidence.ra.output}\n` +

@@ -4,6 +4,10 @@ Both packages (`@trama-dev/runtime`, `@trama-dev/cli`) are released together und
 
 ## Unreleased
 
+### Fixed
+
+- Sequentialize multi-file IPC bridge calls in `coding-harness` (`read_many` and startup module-graph scanning), `branch-harness` (arbiter diffs and probes), and `improve-by-check` (cached trace digests) over the persistent keep-alive bridge socket so multi-core kernel socket scheduling cannot reorder recorded journal calls during `trama replay` or strict `forkFrom` prefix replay.
+
 ### Internal
 
 - Synchronize `t.mock.timers` activation with `session_shutdown` in `test/agent.test.mjs` ("an extension that does not answer when it is told its session is over…") so real-clock `performance.now()` jitter during request teardown on busy CI runners cannot race the mocked 5,000 ms timer.

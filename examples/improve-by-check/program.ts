@@ -314,23 +314,26 @@ async function verdicts(history: ProjectHistory, tried?: number, again = 0): Pro
     const cachedHeld = quarantine && again === 0 && jKey !== undefined && activeText !== undefined
       ? (kept.heldBack?.[jKey]?.[activeText]?.[mark] ?? []).slice(-runs)
       : [];
-    const found: Verdict[] = quarantine ? [...cachedHeld] : again > 0 || of === undefined ? [] : await Promise.all(
-      history.runs
+    const found: Verdict[] = [];
+    if (quarantine) {
+      found.push(...cachedHeld);
+    } else if (again === 0 && of !== undefined) {
+      const matchingRuns = history.runs
         .filter((run) => run.version !== undefined && same.has(run.version) && run.ended === undefined && runKey(run) === mark)
         .flatMap((run) => {
           const said = run.check;
           return said && thisJudges(said) && said.ok !== undefined ? [{ run: run.run, ok: said.ok, score: said.score ?? 0, notes: whole(said.notes, text, mark) }] : [];
         })
-        .slice(-runs)
-        .map(async (item): Promise<Verdict> => {
-          let trace: string | undefined;
-          if (withTraces && !isHeldBack && item.run) {
-            const d = await summarizeJournal(dir, { run: item.run }).catch(() => null);
-            if (d) trace = formatRunDigest(d);
-          }
-          return { ok: item.ok, score: item.score, ...(item.notes !== undefined && { notes: item.notes }), ...(trace !== undefined && { trace }) };
-        }),
-    );
+        .slice(-runs);
+      for (const item of matchingRuns) {
+        let trace: string | undefined;
+        if (withTraces && !isHeldBack && item.run) {
+          const d = await summarizeJournal(dir, { run: item.run }).catch(() => null);
+          if (d) trace = formatRunDigest(d);
+        }
+        found.push({ ok: item.ok, score: item.score, ...(item.notes !== undefined && { notes: item.notes }), ...(trace !== undefined && { trace }) });
+      }
+    }
     while (found.length < runs) {
       // (Not fixed where it fails: a fix would be another version, in the middle of what is held against each other.)
       const work = `work/v${activeOf ?? 0}-${n}-${found.length}${again > 0 ? `-again${again}` : ""}`;
